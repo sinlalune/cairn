@@ -40,9 +40,8 @@ import {
   TRUNK_BASE_CANDIDATES,
   duplicatePathIdentityFindings,
   gitOrNull,
-  parseWrites,
   pathRecordFiles,
-  readFrontmatter,
+  readPathDeclaration,
   resolveScopeSection,
   writesOverlaps
 } from './cairn-check.mjs'
@@ -269,19 +268,17 @@ function git(args) {
 /** Every path record, discovered via the shared helper, with its writes. */
 function allPaths() {
   const dir = join(REPO, PATH_DIR)
-  return pathRecordFiles(dir).map((file) => {
-    const text = readFileSync(join(dir, file), 'utf8')
-    const folder = file.endsWith('/index.md') ? `${PATH_DIR}/${file.slice(0, -'/index.md'.length)}` : null
-    return { front: metadataOf(readFrontmatter(text)?.data), text, writes: parseWrites(text), file: `${PATH_DIR}/${file}`, folder }
-  })
+  return pathRecordFiles(dir).map((file) => readPathDeclaration(dir, file))
 }
 
 function main() {
   const argv = process.argv
   const branch = resolveAuditBranch(argv, gitOrNull(['rev-parse', '--abbrev-ref', 'HEAD']) ?? 'HEAD')
   const paths = allPaths()
+  const invalid = paths.filter((entry) => entry.parseError).map((entry) => `${entry.file}: ${entry.parseError}`)
   const duplicates = duplicatePathIdentityFindings(paths)
-  if (duplicates.length > 0) {
+  if (invalid.length > 0 || duplicates.length > 0) {
+    for (const error of invalid) console.error(`cairn-audit — invalid path declaration: ${error}`)
     for (const error of duplicates) console.error(`cairn-audit — duplicate path identity: ${error}`)
     process.exit(1)
   }

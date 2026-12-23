@@ -2695,7 +2695,7 @@ test('record-integrity distinguishes a large valid record, a proven rewrite, and
     assert.equal(rewriteFindings[0].outcome, 'fail')
     assert.match(rewriteFindings[0].message, /no longer preserves its adding blob as a prefix/)
 
-    // 3. Unreadable adding blob is reported inconclusive, never as a rewrite.
+    // 3. Unreadable adding blob is reported inconclusive per file, never as a rewrite.
     write(small, `${smallBody}appended line\n`)
     const objectPath = join(dir, '.git', 'objects', smallBlob.slice(0, 2), smallBlob.slice(2))
     chmodSync(objectPath, 0o644)
@@ -2703,7 +2703,83 @@ test('record-integrity distinguishes a large valid record, a proven rewrite, and
     const unreadableFindings = JSON.parse(runCheck()).findings.filter((f) => f.rule === 'record-integrity')
     assert.equal(unreadableFindings.length, 1)
     assert.equal(unreadableFindings[0].outcome, 'inconclusive')
-    assert.match(unreadableFindings[0].message, /cannot determine/)
+    assert.match(unreadableFindings[0].message, /CP-LARGE-001\/steps\/S02\.md: unreadable protected record/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('exact record bytes, concurrent non-masking unreadable findings, and working-tree EISDIR', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-check-bytes-'))
+  try {
+    applyPlan(planInstall(defaultOptions()), dir)
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim()
+    const write = (rel, text) => {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true })
+      writeFileSync(join(dir, rel), text, 'utf8')
+    }
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    git('add', '.')
+    git('commit', '-m', 'install')
+
+    const s1 = `${PATH_DIR}/CP-BYTE-001/steps/S01.md`
+    const s2 = `${PATH_DIR}/CP-BYTE-001/steps/S02.md`
+    const s3 = `${PATH_DIR}/CP-BYTE-001/steps/S03.md`
+    const s4 = `${PATH_DIR}/CP-BYTE-001/steps/S04.md`
+    const s1Body = '  leading and trailing space  \r\nline 2\n'
+    const s2Body = '# s2\noriginal\n'
+    const s3Body = '# s3\noriginal\n'
+    const s4Body = '# s4\noriginal\n'
+    write(s1, s1Body)
+    write(s2, s2Body)
+    write(s3, s3Body)
+    write(s4, s4Body)
+    git('add', '.')
+    git('commit', '-m', 'add byte steps')
+    const base = git('rev-parse', 'HEAD')
+    const s2Blob = git('rev-parse', `HEAD:${s2}`)
+
+    const runCheck = () => {
+      try {
+        return execFileSync(process.execPath, ['tools/cairn-check.mjs', '--base', base, '--json'], {
+          cwd: dir, encoding: 'utf8', stdio: 'pipe'
+        })
+      } catch (error) {
+        return error.stdout
+      }
+    }
+
+    // 1. Trimming final LF, leading spaces, or converting CRLF->LF must fail.
+    for (const mutated of [
+      s1Body.slice(0, -1),
+      s1Body.trimStart(),
+      s1Body.replace('\r\n', '\n')
+    ]) {
+      write(s1, mutated)
+      const findings = JSON.parse(runCheck()).findings.filter((f) => f.rule === 'record-integrity')
+      assert.equal(findings.length, 1)
+      assert.equal(findings[0].outcome, 'fail')
+      assert.match(findings[0].message, /S01\.md no longer preserves its adding blob as a prefix/)
+    }
+
+    // 2. Exact append preserving spaces, CRLF, and final LF passes.
+    write(s1, `${s1Body}appended\n`)
+    assert.deepEqual(JSON.parse(runCheck()).findings.filter((f) => f.rule === 'record-integrity'), [])
+
+    // 3. Unreadable adding blob (S02) AND unreadable working-tree dir (S04) do NOT mask proven rewrite (S03).
+    write(s2, `${s2Body}appended\n`)
+    write(s3, '# s3\nrewritten\n')
+    const objectPath = join(dir, '.git', 'objects', s2Blob.slice(0, 2), s2Blob.slice(2))
+    chmodSync(objectPath, 0o644)
+    rmSync(objectPath)
+    rmSync(join(dir, s4))
+    mkdirSync(join(dir, s4))
+    const mixed = JSON.parse(runCheck()).findings.filter((f) => f.rule === 'record-integrity')
+    assert.ok(mixed.some((f) => f.outcome === 'inconclusive' && f.message.includes('S02.md: unreadable protected record')))
+    assert.ok(mixed.some((f) => f.outcome === 'inconclusive' && f.message.includes('S04.md: unreadable protected record') && f.message.includes('EISDIR')))
+    assert.ok(mixed.some((f) => f.outcome === 'fail' && f.message.includes('S03.md no longer preserves its adding blob as a prefix')))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

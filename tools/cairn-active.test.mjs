@@ -310,3 +310,28 @@ test('cairn-active writes the register\'s cells and --check reports a stale one'
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('cairn-active refuses malformed declarations before rewriting ACTIVE.md', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-active-malformed-'))
+  try {
+    applyPlan(planInstall(defaultOptions()), dir)
+    const active = join(dir, 'project/coding-paths/ACTIVE.md')
+    const before = readFileSync(active, 'utf8')
+    const bad = join(dir, 'project/coding-paths/CP-BAD-001/index.md')
+    mkdirSync(dirname(bad), { recursive: true })
+    writeFileSync(bad, '# missing frontmatter\n', 'utf8')
+    assert.throws(
+      () => execFileSync(process.execPath, ['tools/cairn-active.mjs'], { cwd: dir, encoding: 'utf8', stdio: 'pipe' }),
+      (error) => error.status === 1 && /invalid path declaration.*CP-BAD-001\/index\.md/.test(error.stderr)
+    )
+    // Malformed declaration refuses before rewriting ACTIVE.md (including empty cairn: block).
+    writeFileSync(bad, '---\ntitle: bad\ncairn:\n---\n', 'utf8')
+    assert.throws(
+      () => execFileSync(process.execPath, ['tools/cairn-active.mjs'], { cwd: dir, encoding: 'utf8', stdio: 'pipe' }),
+      (error) => error.status === 1 && /invalid path declaration.*CP-BAD-001\/index\.md/.test(error.stderr)
+    )
+    assert.equal(readFileSync(active, 'utf8'), before, 'ACTIVE.md must not be rewritten on empty metadata block')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -36,8 +36,11 @@ import {
   PATHS_BEGIN,
   PATHS_END,
   duplicatePathIdentityFindings,
+  isValidPathFront,
   pathRecordFiles,
+  readFileState,
   readFrontmatter,
+  readPathDeclaration,
   unmetDependencies
 } from './cairn-check.mjs'
 import { REPO, metadataOf } from './cairn-config.mjs'
@@ -153,7 +156,14 @@ function journalDates(dir) {
   return new Map(readdirSync(dir)
     .filter((file) => /^\d{4}-\d{2}-\d{2}-.+\.md$/.test(file))
     .sort()
-    .map((file) => [metadataOf(readFrontmatter(readFileSync(join(dir, file), 'utf8'))?.data)?.path, file.slice(0, 10)])
+    .map((file) => {
+      const state = readFileState(join(dir, file))
+      if (state.status !== 'ok') {
+        console.error(`cairn-active — unreadable journal entry ${file}: ${state.error ?? state.status}`)
+        return [null, file.slice(0, 10)]
+      }
+      return [metadataOf(readFrontmatter(state.text)?.data)?.path, file.slice(0, 10)]
+    })
     .filter(([id]) => id)
     .map(([id, date]) => [String(id), date]))
 }
@@ -197,9 +207,19 @@ export function spliceBlock(text, body) {
  *  one parse: the statuses map below already holds exactly that set, and a
  *  second loop over the same files would be the same reading written twice. */
 export function collectPaths(files) {
-  const records = files.map(({ name, file, text }) => {
-    const parsed = readFrontmatter(text)
-    return { name, file: file ?? name, parsed, front: metadataOf(parsed?.data) }
+  const invalid = []
+  const records = files.map((entry) => {
+    const label = entry.file ?? entry.name
+    if (entry.parseError) {
+      invalid.push(`${label}: ${entry.parseError}`)
+      return { name: entry.name, file: label, parsed: entry.parsed ?? null, front: null }
+    }
+    const parsed = entry.parsed !== undefined ? entry.parsed : readFrontmatter(entry.text)
+    const front = entry.front !== undefined ? entry.front : metadataOf(parsed?.data)
+    if (!parsed || parsed.error || !isValidPathFront(front)) {
+      invalid.push(`${label}: ${parsed?.error ?? (!parsed ? 'missing or malformed frontmatter' : 'missing or malformed metadata block (expected id and status)')}`)
+    }
+    return { name: entry.name, file: label, parsed, front }
   })
   const duplicates = duplicatePathIdentityFindings(records)
   // Every record's state, live or not: a dependency on a `done` path is met,
@@ -219,22 +239,19 @@ export function collectPaths(files) {
       waitsOn: unmetDependencies(front, statuses)
     })
   }
-  return { live, registered: statuses.size, statuses, duplicates }
+  return { live, registered: statuses.size, statuses, duplicates, invalid }
 }
 
 function main() {
   const check = process.argv.includes('--check')
-  const files = pathRecordFiles()
-    .map((file) => ({
-      name: file.endsWith('/index.md') ? file.slice(0, -'/index.md'.length) : file.replace(/\.md$/, ''),
-      file: `${PATH_DIR}/${file}`,
-      text: readFileSync(join(REPO, PATH_DIR, file), 'utf8')
-    }))
+  const dir = join(REPO, PATH_DIR)
+  const files = pathRecordFiles(dir).map((file) => readPathDeclaration(dir, file))
 
   const active = join(REPO, ACTIVE_FILE)
   const current = readFileSync(active, 'utf8')
-  const { live, registered, statuses, duplicates } = collectPaths(files)
-  if (duplicates.length > 0) {
+  const { live, registered, statuses, duplicates, invalid } = collectPaths(files)
+  if (invalid.length > 0 || duplicates.length > 0) {
+    for (const error of invalid) console.error(`cairn-active — invalid path declaration: ${error}`)
     for (const error of duplicates) console.error(`cairn-active — duplicate path identity: ${error}`)
     process.exit(1)
   }

@@ -394,6 +394,15 @@ test('mixed tree reads trial records, refuses duplicates, and never writes into 
       (error) => error.status === 1 && /duplicate path identity/.test(error.stderr)
     )
     assert.equal(existsSync(join(dir, `project/coding-paths/CP-STD-002/closing-${head}.md`)), false)
+
+    // Malformed declaration refuses before scaffolding anything.
+    rmSync(join(dir, 'project/coding-paths/CP-STD-002.md'))
+    write('project/coding-paths/CP-BAD-004/index.md', '# no frontmatter\n')
+    assert.throws(
+      () => run('--branch', 'path/cp-std-002', '--subject', head),
+      (error) => error.status === 1 && /invalid path declaration.*CP-BAD-004\/index\.md/.test(error.stderr)
+    )
+    assert.equal(existsSync(join(dir, `project/coding-paths/CP-STD-002/closing-${head}.md`)), false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

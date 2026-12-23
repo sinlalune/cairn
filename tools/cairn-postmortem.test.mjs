@@ -522,6 +522,27 @@ test('mixed tree reads flat, folder, and numbered-prefix trial records and repor
     })
     assert.equal(dup.status, 0)
     assert.match(dup.stderr, /duplicate path identity: id "CP-STD-002"/)
+
+    // Malformed declaration is surfaced on stderr, and stripping final LF is reported as a rewrite.
+    rmSync(join(dir, 'project/coding-paths/CP-STD-002.md'))
+    write('project/coding-paths/CP-BAD-004/index.md', '# no frontmatter\n')
+    write('project/coding-paths/CP-STD-002/steps/S01.md', '# step\nexact line\n')
+    commit('add step')
+    write('project/coding-paths/CP-STD-002/steps/S01.md', '# step\nexact line')
+    const trimmed = spawnSync(process.execPath, ['tools/cairn-postmortem.mjs', '--path', 'CP-STD-002'], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, GITHUB_TOKEN: '', GH_TOKEN: '' }
+    })
+    assert.equal(trimmed.status, 0)
+    assert.match(trimmed.stderr, /invalid path declaration: project\/coding-paths\/CP-BAD-004\/index\.md/)
+    assert.match(trimmed.stdout, /S01\.md no longer carries it as a prefix/)
+
+    // Deleted committed step record is still discovered and reported as rewritten.
+    rmSync(join(dir, 'project/coding-paths/CP-STD-002/steps/S01.md'))
+    const deleted = spawnSync(process.execPath, ['tools/cairn-postmortem.mjs', '--path', 'CP-STD-002'], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, GITHUB_TOKEN: '', GH_TOKEN: '' }
+    })
+    assert.equal(deleted.status, 0)
+    assert.match(deleted.stdout, /S01\.md no longer carries it as a prefix/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

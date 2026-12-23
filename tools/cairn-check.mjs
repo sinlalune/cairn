@@ -1753,6 +1753,7 @@ export function evaluate({
   closureStateFor,
   previousPaths = new Map(),
   immutableMutations = [],
+  unreadableRecords = [],
   relocations = [],
   supersessions = [],
   integrationStateFor = null,
@@ -2166,6 +2167,11 @@ export function evaluate({
     // new step. The claim is checked against the blobs the record really
     // carries, because a supersession nobody verifies is a sentence that
     // clears any edit.
+    for (const item of unreadableRecords) {
+      add('blocking', 'record-integrity',
+        `${item.file}: unreadable protected record (${item.reason}) — provide a readable file and complete record history to verify append-only preservation`,
+        'inconclusive')
+    }
     const claims = new Map(supersessions.map((claim) => [claim.file, claim]))
     for (const file of immutableMutations) {
       if (!isImmutableRecord(file) || relocated.has(file)) continue
@@ -2603,27 +2609,39 @@ function git(args) {
   return execFileSync('git', args, { cwd: REPO, encoding: 'utf8' }).trim()
 }
 
-/** Raw stdout — for output whose LEADING whitespace is data, not padding. */
-/** Same, but a failure is an ANSWER (`null`), not an exception: a detached
- *  HEAD has no symbolic ref, and that fact is what the caller needs. */
-export function gitOrNull(args) {
+/** Raw untrimmed stdout — for blob comparisons where leading/trailing bytes
+ *  are data, not padding. Failure returns `null` rather than throwing. */
+export function gitRawOrNull(args) {
   try {
-    // stderr is PIPED, not inherited: "ref HEAD is not a symbolic ref" is the
-    // expected answer in a detached checkout, and printing it as an error
-    // above a clean verdict teaches people to ignore the output.
     return execFileSync('git', args, {
       cwd: REPO,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe']
-    }).trim()
+    })
   } catch {
     return null
   }
 }
 
+/** Same, trimmed for metadata/ref/hash answers: a detached HEAD has no
+ *  symbolic ref, and that fact is what the caller needs. */
+export function gitOrNull(args) {
+  const out = gitRawOrNull(args)
+  return out == null ? null : out.trim()
+}
+
+export function readFileState(path) {
+  try {
+    return { status: 'ok', text: readFileSync(path, 'utf8') }
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { status: 'missing', text: null }
+    return { status: 'unreadable', text: null, error: error?.code ?? error?.message ?? 'unreadable' }
+  }
+}
+
 function gitRaw(args) {
-  return execFileSync('git', args, { cwd: REPO, encoding: 'utf8' })
+  return execFileSync('git', args, { cwd: REPO, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
 }
 
 /** Does this name resolve to a commit? Four readings spelled the same
@@ -2955,8 +2973,9 @@ function verbatimRelocations(ref) {
   const out = []
   for (const [from, to] of pairs) {
     if (!from || !to || !isStepRecordRelocation(from, to)) continue
-    const before = gitOrNull(['show', `${ref}:${from}`])
-    const after = existsSync(join(REPO, to)) ? readFileSync(join(REPO, to), 'utf8') : null
+    const before = gitRawOrNull(['show', `${ref}:${from}`])
+    const afterState = readFileState(join(REPO, to))
+    const after = afterState.status === 'ok' ? afterState.text : null
     if (before != null && after != null && isVerbatimRelocation(before, after)) out.push([from, to])
   }
   return out
@@ -3020,8 +3039,14 @@ export function stepRecordOrigin(file) {
  */
 function appendOnlyStepRecordMutations(files) {
   const mutations = []
+  const unreadable = []
   for (const file of [...new Set(files.filter(isAppendOnlyStepRecord))]) {
-    const after = existsSync(join(REPO, file)) ? readFileSync(join(REPO, file), 'utf8') : null
+    const afterState = readFileState(join(REPO, file))
+    if (afterState.status === 'unreadable') {
+      unreadable.push({ file, reason: `working-tree read failed: ${afterState.error}` })
+      continue
+    }
+    const after = afterState.status === 'ok' ? afterState.text : null
     const origin = stepRecordOrigin(file)
 
     if (!origin) {
@@ -3030,18 +3055,22 @@ function appendOnlyStepRecordMutations(files) {
       const tracked = gitOrNull(['ls-files', '--error-unmatch', '--', file]) != null
       const stagedAddition = Boolean(gitOrNull([
         'diff', '--cached', '--diff-filter=A', '--name-only', '--', file
-      ])?.trim())
+      ]))
       if (after != null && (!tracked || stagedAddition)) continue
-      return null
+      unreadable.push({ file, reason: 'adding commit could not be resolved' })
+      continue
     }
 
-    const before = gitOrNull(['show', `${origin.commit}:${origin.file}`])
-    if (before == null) return null
+    const before = gitRawOrNull(['show', `${origin.commit}:${origin.file}`])
+    if (before == null) {
+      unreadable.push({ file, reason: `adding blob ${origin.commit}:${origin.file} could not be read` })
+      continue
+    }
     if (!preservesAppendOnlyRecord(before, after, origin.file !== file)) {
       mutations.push(file)
     }
   }
-  return mutations
+  return { mutations, unreadable }
 }
 
 function immutableRecordMutations(ref, changed = []) {
@@ -3053,8 +3082,10 @@ function immutableRecordMutations(ref, changed = []) {
   const strict = [...new Set([...committed, ...working])]
     .filter((file) => !isAppendOnlyStepRecord(file))
   const steps = appendOnlyStepRecordMutations(changed)
-  if (steps == null) return null
-  return [...new Set([...strict, ...steps])]
+  return {
+    mutations: [...new Set([...strict, ...steps.mutations])],
+    unreadable: steps.unreadable
+  }
 }
 
 function walk(dir, out = []) {
@@ -3227,7 +3258,9 @@ function scopeDigestOf(scopeRef) {
     ? file
     : existsSync(join(REPO, local)) ? local : null
   if (!target) return undefined
-  const section = resolveScopeSection(readFileSync(join(REPO, target), 'utf8'), anchor)
+  const state = readFileState(join(REPO, target))
+  if (state.status !== 'ok') return undefined
+  const section = resolveScopeSection(state.text, anchor)
   return section == null ? null : scopeDigest(section)
 }
 
@@ -3270,9 +3303,9 @@ function redactionIndex() {
   return {
     has: (marker) => ids.has(marker),
     markersIn: (file) => {
-      const absolute = join(REPO, file)
-      if (!file.endsWith('.md') || !existsSync(absolute)) return []
-      return redactionMarkers(readFileSync(absolute, 'utf8'))
+      if (!file.endsWith('.md')) return []
+      const state = readFileState(join(REPO, file))
+      return state.status === 'ok' ? redactionMarkers(state.text) : []
     }
   }
 }
@@ -3471,10 +3504,15 @@ function loadJournal() {
   try {
     return readdirSync(join(REPO, JOURNAL_DIR))
       .filter((file) => file.endsWith('.md') && file !== 'index.md' && file !== 'log.md')
-      .map((file) => ({
-        ...(metadataOf(readFrontmatter(readFileSync(join(REPO, JOURNAL_DIR, file), 'utf8'))?.data) ?? {}),
-        __file: `${JOURNAL_DIR}/${file}`
-      }))
+      .map((file) => {
+        const state = readFileState(join(REPO, JOURNAL_DIR, file))
+        if (state.status !== 'ok') return null
+        return {
+          ...(metadataOf(readFrontmatter(state.text)?.data) ?? {}),
+          __file: `${JOURNAL_DIR}/${file}`
+        }
+      })
+      .filter(Boolean)
   } catch {
     return []
   }
@@ -3498,8 +3536,8 @@ function addedRecordDates(changed, ref) {
     .filter(isImmutableRecord)
     .filter((file) => !ref || gitOrNull(['cat-file', '-e', `${ref}:${file}`]) === null)
     .map((file) => {
-      const absolute = join(REPO, file)
-      const text = existsSync(absolute) ? readFileSync(absolute, 'utf8') : null
+      const state = readFileState(join(REPO, file))
+      const text = state.status === 'ok' ? state.text : null
       return {
         file,
         named: filenameDate(file),
@@ -3536,7 +3574,9 @@ function closingRecord(pathId, subjectCommit = null, paths = loadPaths()) {
   if (!existsSync(join(REPO, dir))) return null
   const file = closingRecordIn(readdirSync(join(REPO, dir)), dir, subjectCommit)
   if (!file) return null
-  const text = readFileSync(join(REPO, file), 'utf8')
+  const state = readFileState(join(REPO, file))
+  if (state.status !== 'ok') return null
+  const text = state.text
   return { ...(metadataOf(readFrontmatter(text)?.data) ?? {}), __file: file, __fill: fillErrors(text) }
 }
 
@@ -3546,7 +3586,11 @@ function loadAdrs() {
     .filter((file) => file.startsWith('ADR-') && file.endsWith('.md'))
     .map((file) => {
       const rel = `${ADR_DIR}/${file}`
-      const text = readFileSync(join(REPO, rel), 'utf8')
+      const state = readFileState(join(REPO, rel))
+      if (state.status !== 'ok') {
+        return { file: rel, front: null, bodyStatus: null, parseError: `unreadable decision record (${state.error ?? state.status})` }
+      }
+      const text = state.text
       const parsed = readFrontmatter(text)
       return {
         file: rel,
@@ -3590,8 +3634,12 @@ export function pathRecordFiles(dir = join(REPO, PATH_DIR)) {
  */
 function pathWorkUnits(file) {
   const files = [file, ...stepFiles(file)]
-  const units = files.flatMap((rel) =>
-    parseWorkUnits(readFileSync(join(REPO, rel), 'utf8')).map((unit) => ({ ...unit, __file: rel })))
+  const units = files.flatMap((rel) => {
+    const state = readFileState(join(REPO, rel))
+    return state.status === 'ok'
+      ? parseWorkUnits(state.text).map((unit) => ({ ...unit, __file: rel }))
+      : []
+  })
   return units.sort((a, b) =>
     (Number.parseInt(a.unit, 10) || 0) - (Number.parseInt(b.unit, 10) || 0))
 }
@@ -3614,28 +3662,59 @@ function lastStepFile(file) {
   return `S${last}`
 }
 
+export function isValidPathFront(front) {
+  return Boolean(front && typeof front === 'object' && !Array.isArray(front) &&
+    typeof front.id === 'string' && front.id.length > 0 &&
+    typeof front.status === 'string' && front.status.length > 0)
+}
+
+export function readPathDeclaration(dir, file) {
+  const rel = `${PATH_DIR}/${file}`
+  const folder = file.endsWith('/index.md') ? `${PATH_DIR}/${file.slice(0, -'/index.md'.length)}` : null
+  const name = file.endsWith('/index.md') ? file.slice(0, -'/index.md'.length) : file.replace(/\.md$/, '')
+  const state = readFileState(join(dir, file))
+  if (state.status !== 'ok') {
+    return {
+      name,
+      file: rel,
+      folder,
+      text: '',
+      parsed: null,
+      front: null,
+      writes: [],
+      governs: [],
+      parseError: `unreadable path declaration (${state.error ?? state.status})`
+    }
+  }
+  const parsed = readFrontmatter(state.text)
+  const front = metadataOf(parsed?.data)
+  const parseError = !parsed
+    ? 'missing or malformed frontmatter'
+    : parsed.error ?? (!isValidPathFront(front) ? 'missing or malformed metadata block (expected id and status)' : null)
+  return {
+    name,
+    file: rel,
+    folder,
+    text: state.text,
+    parsed,
+    front,
+    writes: parseWrites(state.text),
+    governs: Array.isArray(front?.governs) ? front.governs : [],
+    parseError
+  }
+}
+
 function loadPaths() {
-  return pathRecordFiles()
-    .map((file) => {
-      const rel = `${PATH_DIR}/${file}`
-      const text = readFileSync(join(REPO, rel), 'utf8')
-      const parsed = readFrontmatter(text)
-      const front = metadataOf(parsed?.data)
-      return {
-        file: rel,
-        front,
-        writes: parseWrites(text),
-        governs: Array.isArray(front?.governs) ? front.governs : [],
-        parseError: parsed?.error ?? null
-      }
-    })
+  const dir = join(REPO, PATH_DIR)
+  return pathRecordFiles(dir).map((file) => readPathDeclaration(dir, file))
 }
 
 /** The opening acceptance a path carries in its own record, by id. */
 function openingRecord(pathId, paths) {
   const path = paths.find((entry) => entry.front?.id === pathId)
   if (!path) return null
-  return openingFromRecord(readFileSync(join(REPO, path.file), 'utf8'))
+  const state = readFileState(join(REPO, path.file))
+  return state.status === 'ok' ? openingFromRecord(state.text) : null
 }
 
 /** Schema + link integrity over the whole corpus, not just the diff: these
@@ -3679,7 +3758,9 @@ function corpusFindings(previousRef = null, changed = [], viewCurrent = null) {
     const corpusDocs = markdownCorpus()
     for (const doc of corpusDocs) {
       if (doc.startsWith(`${CONCEPTS_DIR}/`)) continue
-      const text = stripCode(readFileSync(join(REPO, doc), 'utf8'))
+      const state = readFileState(join(REPO, doc))
+      if (state.status !== 'ok') continue
+      const text = stripCode(state.text)
       for (const target of conceptLinkTargets(text, doc, CONCEPTS_DIR)) linked.add(target)
     }
     for (const orphan of orphanConcepts(conceptFiles, linked)) {
@@ -3770,7 +3851,9 @@ function corpusFindings(previousRef = null, changed = [], viewCurrent = null) {
   const exempt = (doc) => (CAIRN_CONFIG.linkExemptions ?? [])
     .some(({ path }) => doc === path || doc.startsWith(slash(path)))
   for (const doc of markdownCorpus().filter((file) => !exempt(file))) {
-    const text = stripCode(readFileSync(join(REPO, doc), 'utf8'))
+    const state = readFileState(join(REPO, doc))
+    if (state.status !== 'ok') continue
+    const text = stripCode(state.text)
     for (const match of text.matchAll(/\[[^\]]*\]\((\.[^)#\s]+)(?:#[^)\s]*)?\)/g)) {
       const target = resolve(REPO, dirname(doc), match[1].replace(/\\/g, ''))
       if (!existsSync(target)) {
@@ -3856,6 +3939,7 @@ async function main() {
   // trunk. Born-sliced step records do not depend on this
   // ref at all: their adding blob is stable and appendOnlyStepRecordMutations
   // follows it directly.
+  const recordCheck = immutableRecordMutations(previousRef, changed)
   const findings = [
     ...corpusFindings(previousRef, changed, viewCurrent),
     ...evaluate({
@@ -3870,11 +3954,15 @@ async function main() {
       lastStepFor: lastStepFile,
       registrationBaseState: pathRegistrationBaseState(trunkRef, branch, paths),
       remoteCheckpoint: pathRemoteCheckpoint(branch),
-      checkpointFor: (file) => checkpointCommit(readFileSync(join(REPO, file), 'utf8')),
+      checkpointFor: (file) => {
+        const state = readFileState(join(REPO, file))
+        return state.status === 'ok' ? checkpointCommit(state.text) : null
+      },
       closureFor: (id, subject) => closingRecord(id, subject, paths),
       closureStateFor: pathClosureState,
       previousPaths: previousPathStates(paths, previousRef),
-      immutableMutations: immutableRecordMutations(previousRef, changed),
+      immutableMutations: recordCheck?.mutations ?? null,
+      unreadableRecords: recordCheck?.unreadable ?? [],
       relocations: verbatimRelocations(previousRef),
       supersessions: declaredSupersessions(workUnits),
       integrationStateFor: (file, id) => integrationState(file, previousRef, id),
@@ -3883,7 +3971,10 @@ async function main() {
       baseRequested,
       baseIsHead,
       workUnits,
-      reviewFor: (file) => reviewSection(readFileSync(join(REPO, file), 'utf8')),
+      reviewFor: (file) => {
+        const state = readFileState(join(REPO, file))
+        return state.status === 'ok' ? reviewSection(state.text) : null
+      },
       // Judged against the SAME comparison every other changed-file rule uses,
       // so the local default and the CI command see one set of added records.
       addedRecords: addedRecordDates(changed, previousRef),
