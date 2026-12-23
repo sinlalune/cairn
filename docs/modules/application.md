@@ -339,8 +339,11 @@ Relevant reader, compatibility, and fixture suites:
 [`cairn-active.test.mjs`](../../tools/cairn-active.test.mjs),
 [`cairn-audit.test.mjs`](../../tools/cairn-audit.test.mjs),
 [`cairn-postmortem.test.mjs`](../../tools/cairn-postmortem.test.mjs),
-[`cairn-fixture.test.mjs`](../../tools/cairn-fixture.test.mjs), and
-[`cairn-pilot.test.mjs`](../../tools/cairn-pilot.test.mjs).
+[`cairn-fixture.test.mjs`](../../tools/cairn-fixture.test.mjs),
+[`cairn-pilot.test.mjs`](../../tools/cairn-pilot.test.mjs), and
+[`cairn-protected-closure.test.mjs`](../../tools/cairn-protected-closure.test.mjs)
+(currently the pinned `940708e04bc891c158c09d128e4c8c1190fd3921` baseline suite
+for `CP-CAIRN-020`, with candidate-checker deltas marked pending).
 
 ## Testing
 

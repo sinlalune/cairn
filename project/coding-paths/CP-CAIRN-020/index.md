@@ -152,26 +152,26 @@ Reviewed and accepted by `sinlalune` in the chat on `2026-12-23T15:49:13Z` (incl
 
 ## Steps
 
-- **S01** — not started; created by the first unit on `path/cp-cairn-020` after registration lands on `origin/main`
+- **[S01](./steps/S01.md)** — reproducible baseline before rule changes — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : registration commit on register/cp-cairn-020 (pending registration-only merge into origin/main)
-unit   : 0
+commit : d70c380dce22b1956d68a8ec8911f4d0c666cc2f
+unit   : 1
 base   : 940708e04bc891c158c09d128e4c8c1190fd3921
-trunk  : 940708e04bc891c158c09d128e4c8c1190fd3921
+trunk  : d70c380dce22b1956d68a8ec8911f4d0c666cc2f
 ```
 
 ### Next action
 
-Land the metadata-only bootstrap registration PR from `register/cp-cairn-020` into `origin/main` as a merge commit (never squash or rebase-merge) after green CI and independent purity verification, confirm `git merge-base --is-ancestor register/cp-cairn-020 origin/main`, then create and publish `path/cp-cairn-020` in its dedicated worktree and start `S01` with `cairn-unit`.
+Start `S02` with `cairn-unit` to switch `cairn.config.json` and `project/coding-paths/binding.md` to `transport.registration: pull-request` and begin hardening the closure rules in `tools/cairn-check.mjs` against the reproducible baseline in `tools/cairn-protected-closure.test.mjs`.
 
 ### Blockers
 
-None (awaiting independent purity and CI verification on the registration PR before merge).
+None.
 
 ### Reading order
 
