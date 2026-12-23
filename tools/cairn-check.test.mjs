@@ -19,7 +19,7 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -2334,6 +2334,15 @@ test('a marker with no redaction record behind it is advised, not blocked', () =
   const bad = run(['docs/other.md'], 'path/cp-ex-010', [A_PATH], { redactionRecordExists: index })
   assert.ok(rules(bad, 'advisory').includes('redaction'))
   assert.ok(!rules(bad, 'blocking').includes('redaction'))
+
+  const unreadableIndex = {
+    has: () => false,
+    markersIn: (file) => (file === 'README.md' ? { unreadable: 'EACCES' } : [])
+  }
+  const unreadable = run(['README.md'], 'path/cp-ex-010', [A_PATH], { redactionRecordExists: unreadableIndex })
+  assert.ok(unreadable.some((f) =>
+    f.level === 'advisory' && f.outcome === 'inconclusive' && f.rule === 'redaction' &&
+    f.message.includes('README.md') && f.message.includes('EACCES')))
 })
 
 /* ------------------------------------------------------------------ *
@@ -2780,6 +2789,129 @@ test('exact record bytes, concurrent non-masking unreadable findings, and workin
     assert.ok(mixed.some((f) => f.outcome === 'inconclusive' && f.message.includes('S02.md: unreadable protected record')))
     assert.ok(mixed.some((f) => f.outcome === 'inconclusive' && f.message.includes('S04.md: unreadable protected record') && f.message.includes('EISDIR')))
     assert.ok(mixed.some((f) => f.outcome === 'fail' && f.message.includes('S03.md no longer preserves its adding blob as a prefix')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('unreadable required markdown reads are blocking inconclusive without redundant reads or false orphans', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-check-unreadable-md-'))
+  try {
+    applyPlan(planInstall(defaultOptions()), dir)
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim()
+    const write = (rel, text) => {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true })
+      writeFileSync(join(dir, rel), text, 'utf8')
+    }
+    const configPath = join(dir, 'cairn.config.json')
+    const config = JSON.parse(readFileSync(configPath, 'utf8'))
+    config.linkExemptions = [{ path: 'docs/exempt.md', reason: 'fixture exemption' }]
+    writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8')
+
+    const conceptDir = config.roots.concepts
+    const conceptRel = `${conceptDir}/only-from-app.md`
+    write(conceptRel, '# Only from app\n')
+    write('docs/modules/application.md', `# App\n\nSee [concept](../../${conceptRel}).\n`)
+    write('docs/exempt.md', '# Exempt\n\n[broken](./does-not-exist.md)\n')
+    write('docs/other.md', '# Other\n')
+    write('README.md', '# Readme\n')
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    git('add', '.')
+    git('commit', '-m', 'install')
+    const base = git('rev-parse', 'HEAD')
+    write('docs/other.md', '# Other\n\nValid change.\n')
+    git('add', 'docs/other.md')
+    git('commit', '-m', 'valid doc update')
+
+    const runWithDenied = (deniedRel) => {
+      const script = `
+        import fs from 'node:fs'
+        import { syncBuiltinESMExports } from 'node:module'
+        import { resolve } from 'node:path'
+        import { pathToFileURL } from 'node:url'
+        const target = resolve(${JSON.stringify(deniedRel)})
+        const orig = fs.readFileSync
+        let hits = 0
+        fs.readFileSync = function (p, ...args) {
+          if (resolve(String(p)) === target) {
+            hits++
+            const err = new Error('EACCES: permission denied, open ' + target)
+            err.code = 'EACCES'
+            throw err
+          }
+          return orig.call(this, p, ...args)
+        }
+        syncBuiltinESMExports()
+        process.on('exit', (code) => {
+          process.stderr.write('META:' + JSON.stringify({ hits, code }))
+        })
+        const checker = resolve('tools/cairn-check.mjs')
+        process.argv = [process.execPath, checker, '--base', ${JSON.stringify(base)}, '--json']
+        await import(pathToFileURL(checker).href)
+      `
+      const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+        cwd: dir, encoding: 'utf8', stdio: 'pipe'
+      })
+      return { exitCode: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '' }
+    }
+
+    const parseMeta = (stderr) => {
+      const idx = stderr.indexOf('META:')
+      assert.ok(idx >= 0, `expected META line in stderr: ${stderr}`)
+      return JSON.parse(stderr.slice(idx + 5))
+    }
+
+    // 1. Valid readable corpus passes (and linkExemptions preserves exempt broken link).
+    const ok = runWithDenied('__never_exists__.md')
+    assert.equal(ok.exitCode, 0, ok.stdout)
+    const okJson = JSON.parse(ok.stdout)
+    assert.equal(okJson.findings.filter((f) => f.level === 'blocking').length, 0)
+
+    // 2. Denied docs/modules/application.md (in changed + corpus + only linker of concept)
+    //    must fail inconclusive once with 1 read, no false concept-orphan, and not mask broken link in docs/other.md.
+    write('docs/modules/application.md', `# App\n\nUpdated. See [concept](../../${conceptRel}).\n`)
+    write('docs/other.md', '# Other\n\n[broken](./missing.md)\n')
+    const appDenied = runWithDenied('docs/modules/application.md')
+    assert.equal(appDenied.exitCode, 1)
+    const appMeta = parseMeta(appDenied.stderr)
+    assert.equal(appMeta.hits, 1)
+    const appFindings = JSON.parse(appDenied.stdout).findings
+    const appUnreadable = appFindings.filter((f) => f.message.includes('docs/modules/application.md'))
+    assert.equal(appUnreadable.length, 1)
+    assert.equal(appUnreadable[0].level, 'blocking')
+    assert.equal(appUnreadable[0].outcome, 'inconclusive')
+    assert.match(appUnreadable[0].message, /EACCES/)
+    assert.ok(!appFindings.some((f) => f.rule === 'concept-orphan' && f.outcome !== 'inconclusive'))
+    assert.ok(appFindings.some((f) => f.rule === 'links' && f.outcome !== 'inconclusive' && f.message.includes('docs/other.md')))
+
+    // 3. Denied concept file inside wiki (skipped by concept-orphan) must fire blocking inconclusive under links with 1 read.
+    write('docs/other.md', '# Other\n')
+    const conceptDenied = runWithDenied(conceptRel)
+    assert.equal(conceptDenied.exitCode, 1)
+    assert.equal(parseMeta(conceptDenied.stderr).hits, 1)
+    const conceptFindings = JSON.parse(conceptDenied.stdout).findings
+    const conceptUnreadable = conceptFindings.filter((f) => f.message.includes(conceptRel))
+    assert.equal(conceptUnreadable.length, 1)
+    assert.equal(conceptUnreadable[0].rule, 'links')
+    assert.equal(conceptUnreadable[0].level, 'blocking')
+    assert.equal(conceptUnreadable[0].outcome, 'inconclusive')
+    assert.match(conceptUnreadable[0].message, /EACCES/)
+
+    // 4. Denied changed markdown file outside markdownCorpus (README.md) is reported as advisory inconclusive under redaction (preserving its advisory-only rule level) with 1 read.
+    write('docs/other.md', '# Other\n')
+    write('README.md', '# Readme\n\nUpdated.\n')
+    const readmeDenied = runWithDenied('README.md')
+    assert.equal(readmeDenied.exitCode, 0)
+    assert.equal(parseMeta(readmeDenied.stderr).hits, 1)
+    const readmeFindings = JSON.parse(readmeDenied.stdout).findings
+    const readmeUnreadable = readmeFindings.filter((f) => f.message.includes('README.md'))
+    assert.equal(readmeUnreadable.length, 1)
+    assert.equal(readmeUnreadable[0].rule, 'redaction')
+    assert.equal(readmeUnreadable[0].level, 'advisory')
+    assert.equal(readmeUnreadable[0].outcome, 'inconclusive')
+    assert.match(readmeUnreadable[0].message, /EACCES/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

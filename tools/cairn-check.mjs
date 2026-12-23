@@ -2581,8 +2581,14 @@ export function evaluate({
   // than blocks.
   if (redactionRecordExists) {
     for (const file of changed) {
-      const markers = redactionRecordExists.markersIn?.(file) ?? []
-      for (const marker of markers) {
+      const result = redactionRecordExists.markersIn?.(file) ?? []
+      if (result.unreadable) {
+        add('advisory', 'redaction',
+          `${file}: unreadable markdown file (${result.unreadable}) — restore read access to inspect redaction markers`,
+          'inconclusive')
+        continue
+      }
+      for (const marker of result) {
         if (!redactionRecordExists.has(marker)) {
           add('advisory', 'redaction',
             `${file} carries [redacted: ${marker}] with no redaction record of that id — redaction is a ceremony that names its authority, not an edit wearing one's clothes`)
@@ -3292,7 +3298,7 @@ function trunkDeltaSinceBase(trunkRef) {
 }
 
 /** Redaction records and the markers that must point at one. */
-function redactionIndex() {
+function redactionIndex(readDoc, reportedUnreadable) {
   const ids = new Set()
   if (existsSync(join(REPO, PROJECT_DIR))) {
     for (const file of walk(PROJECT_DIR, [])) {
@@ -3304,8 +3310,13 @@ function redactionIndex() {
     has: (marker) => ids.has(marker),
     markersIn: (file) => {
       if (!file.endsWith('.md')) return []
-      const state = readFileState(join(REPO, file))
-      return state.status === 'ok' ? redactionMarkers(state.text) : []
+      const state = readDoc(file)
+      if (state.status === 'ok') return redactionMarkers(state.text)
+      if (state.status === 'unreadable' && !reportedUnreadable.has(file)) {
+        reportedUnreadable.add(file)
+        return { unreadable: state.error ?? state.status }
+      }
+      return []
     }
   }
 }
@@ -3732,9 +3743,20 @@ function activeViewCurrent() {
   }
 }
 
-function corpusFindings(previousRef = null, changed = [], viewCurrent = null) {
+function corpusFindings(previousRef, changed, viewCurrent, readDoc, reportedUnreadable) {
   const findings = []
   const corpus = loadPaths()
+  const corpusDocs = markdownCorpus()
+  const reportUnreadable = (doc, state, rule, check) => {
+    if (reportedUnreadable.has(doc)) return
+    reportedUnreadable.add(doc)
+    findings.push({
+      level: 'blocking',
+      outcome: 'inconclusive',
+      rule,
+      message: `${doc}: unreadable markdown file (${state.error ?? state.status}) — restore read access to verify ${check}`
+    })
+  }
 
   // Concept wiki: an orphan blocks, growth is only reported. See orphanConcepts.
   const conceptDir = join(REPO, CONCEPTS_DIR)
@@ -3755,20 +3777,27 @@ function corpusFindings(previousRef = null, changed = [], viewCurrent = null) {
     // Measured before choosing it: all 71 pre-existing concepts are linked from
     // normative or learning text, so the strict reading fails none of them.
     const linked = new Set()
-    const corpusDocs = markdownCorpus()
+    let conceptsInconclusive = false
     for (const doc of corpusDocs) {
       if (doc.startsWith(`${CONCEPTS_DIR}/`)) continue
-      const state = readFileState(join(REPO, doc))
+      const state = readDoc(doc)
+      if (state.status === 'unreadable') {
+        conceptsInconclusive = true
+        reportUnreadable(doc, state, 'concept-orphan', 'concept references')
+        continue
+      }
       if (state.status !== 'ok') continue
       const text = stripCode(state.text)
       for (const target of conceptLinkTargets(text, doc, CONCEPTS_DIR)) linked.add(target)
     }
-    for (const orphan of orphanConcepts(conceptFiles, linked)) {
-      findings.push({
-        level: 'blocking',
-        rule: 'concept-orphan',
-        message: `${CONCEPTS_DIR}/${orphan}: no document outside the wiki links this concept — a word nobody needed is where vocabulary bloat begins; link it where it is used, or remove it`
-      })
+    if (!conceptsInconclusive) {
+      for (const orphan of orphanConcepts(conceptFiles, linked)) {
+        findings.push({
+          level: 'blocking',
+          rule: 'concept-orphan',
+          message: `${CONCEPTS_DIR}/${orphan}: no document outside the wiki links this concept — a word nobody needed is where vocabulary bloat begins; link it where it is used, or remove it`
+        })
+      }
     }
     // Growth is DIFF-SCOPED, like ledger-size and for the same reason: it speaks
     // to whoever is adding a concept, in the change where they add it. A corpus
@@ -3850,8 +3879,12 @@ function corpusFindings(previousRef = null, changed = [], viewCurrent = null) {
   // its links resolved elsewhere, and says why in the configuration.
   const exempt = (doc) => (CAIRN_CONFIG.linkExemptions ?? [])
     .some(({ path }) => doc === path || doc.startsWith(slash(path)))
-  for (const doc of markdownCorpus().filter((file) => !exempt(file))) {
-    const state = readFileState(join(REPO, doc))
+  for (const doc of corpusDocs.filter((file) => !exempt(file))) {
+    const state = readDoc(doc)
+    if (state.status === 'unreadable') {
+      reportUnreadable(doc, state, 'links', 'relative links')
+      continue
+    }
     if (state.status !== 'ok') continue
     const text = stripCode(state.text)
     for (const match of text.matchAll(/\[[^\]]*\]\((\.[^)#\s]+)(?:#[^)\s]*)?\)/g)) {
@@ -3939,9 +3972,15 @@ async function main() {
   // trunk. Born-sliced step records do not depend on this
   // ref at all: their adding blob is stable and appendOnlyStepRecordMutations
   // follows it directly.
+  const docCache = new Map()
+  const readDoc = (file) => {
+    if (!docCache.has(file)) docCache.set(file, readFileState(join(REPO, file)))
+    return docCache.get(file)
+  }
+  const unreadableDocs = new Set()
   const recordCheck = immutableRecordMutations(previousRef, changed)
   const findings = [
-    ...corpusFindings(previousRef, changed, viewCurrent),
+    ...corpusFindings(previousRef, changed, viewCurrent, readDoc, unreadableDocs),
     ...evaluate({
       changed,
       stateChanged,
@@ -3985,7 +4024,7 @@ async function main() {
       previousFronts: previousFrontStates(paths, previousRef),
       journalEntries: loadJournal(),
       trunkDelta: pathForBranch?.front?.status === 'ready' ? trunkDeltaSinceBase(trunkRef) : [],
-      redactionRecordExists: redactionIndex(),
+      redactionRecordExists: redactionIndex(readDoc, unreadableDocs),
       provisionalInCandidate: pathForBranch
         ? unresolvedProvisionalCommits(pathForBranch, trunkRef)
         : [],

@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-019
   route: full
   status: running
-  current_step: S03
+  current_step: S04
   base_commit: 8e38d98ccfd5f87d57c1ee500396020ca7390b27
   branch: path/cp-cairn-019
   assigned_writer: cairn-unit
@@ -126,21 +126,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-23 (`Accepter ce pé
 - **[S01](./steps/S01.md)** — reproducible 1.2 correction baseline — COMPLETE
 - **[S02](./steps/S02.md)** — cross-reader compatibility and integrity hardening — COMPLETE
 - **[S03](./steps/S03.md)** — exact record bytes, non-masking unreadable findings, and malformed-declaration guards — COMPLETE
+- **[S04](./steps/S04.md)** — blocking inconclusive reporting for unreadable required markdown reads — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : ea94d2a634bffb3547648218e80823cdd643a932 — S02 commit on origin/path/cp-cairn-019
-unit   : 03
+commit : d8eab80b3eb54963f329190b1c51f5a29205d833 — S03 commit on origin/path/cp-cairn-019
+unit   : 04
 base   : 8e38d98ccfd5f87d57c1ee500396020ca7390b27
 trunk  : 8e38d98ccfd5f87d57c1ee500396020ca7390b27
 ```
 
 ### Next action
 
-Start S04: fictional pristine and locally customized 1.2.0 update-through-closure fixtures (including preview vs actual effect comparison and incompatible active-path hold demonstration) on `path/cp-cairn-019`.
+Start S05: fictional pristine and locally customized 1.2.0 update-through-closure fixtures (including preview vs actual effect comparison and incompatible active-path hold demonstration) on `path/cp-cairn-019`.
 
 ### Blockers
 
