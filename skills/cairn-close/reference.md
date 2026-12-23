@@ -109,7 +109,11 @@ git merge-base --is-ancestor <C> HEAD
 
 Set `status: done` and `resolution: completed`, keep `subject_commit: <C>`,
 regenerate `ACTIVE.md`, write `project/log/YYYY-MM-DD-cp-example-001.md`, run
-the gate, and land that commit through the transport.
+the gate, and land that commit through the transport. Once `done` is committed,
+`cairn-check` verifies the journal entry and closure delta from the commit's
+exact Git tree — an untracked or uncommitted working-tree journal will not
+satisfy a committed closure missing it, dirty product edits remain refused, and
+shallow or truncated history reports `inconclusive` rather than a false verdict.
 
 **`manual-git`**: construct the integration unit from a clean trunk checkout:
 

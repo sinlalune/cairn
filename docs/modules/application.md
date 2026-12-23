@@ -320,13 +320,7 @@ and a non-circular journal entry (`trunk_before` instead of a self-SHA) land
 inside the merge commit itself, gated against the pre-merge trunk `--base` (and
 likewise in `cairn-pilot.mjs` for `manual-git` without changing `pull-request`
 semantics). An adverse check confirms a committed `manual-git` merge missing its
-journal entry is refused by `journal-entry`. On every arriving `done`,
-`journal-entry` also validates the new matching journal entry's exact
-`cairn.subject_commit`, and on `pull-request` validates
-`cairn.integration_commit` as the first-parent trunk commit that actually
-brought candidate `C` onto the trunk (supporting delayed closures while keeping
-`manual-git` non-circular journals and existing historical entries valid;
-unavailable git or journal evidence is reported as `inconclusive`). Pre-update evaluation runs the
+journal entry is refused by `journal-entry`. On every arriving `done`, `journal-entry` reads committed closure evidence from the closure commit's exact Git tree (`loadJournalAt(commit)` and committed-only `closureDeltaFiles(commit, parents)`), requiring the new journal entry to persist byte-identical at `HEAD`, keeping dirty-tree refusals via `pendingWorkingFiles()` on `acceptance` and preserving legitimate pending pre-commit checks when no `done` commit exists yet. Non-array `closureFiles` (`null` or `undefined`) is reported as `inconclusive` with no fallback to historical journal matches. It validates the new matching journal entry's exact `cairn.subject_commit`, and on `pull-request` validates `cairn.integration_commit` as the first-parent trunk commit that actually brought candidate `C` onto the trunk — verifying `trunkPoint` unconditionally against actual trunk candidates (`TRUNK_BASE_CANDIDATES`), supporting delayed closures, preserving `manual-git` non-circular journals and existing historical entries, and reporting shallow/truncated history or unreadable git/journal evidence as `inconclusive`. Pre-update evaluation runs the
 candidate tools from a disposable copy of the repository because
 `tools/cairn-config.mjs` resolves `REPO` from `import.meta.url`.
 

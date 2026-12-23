@@ -2065,14 +2065,16 @@ export function evaluate({
     const legacy = migrationExempt.has(id)
     const record = pullRequest ? null : (closureFor?.(id, path.front.subject_commit) ?? null)
     const allowed = closureAllowedFiles(path, record)
-    if (integration?.closureFiles === null) {
+    if (integration && !Array.isArray(integration.closureFiles)) {
       add(legacy ? 'advisory' : 'blocking', 'acceptance',
         `${path.file}: cannot isolate the closure delta for ${integration.commit ?? 'this change'} — record done as a plain commit or a 2-parent manual-git merge so the closure surface can be verified`,
         legacy ? undefined : 'inconclusive')
     } else {
+      const committedFiles = integration?.closureFiles ?? []
+      const pendingFiles = integration?.pendingFiles ?? []
       const filesToCheck = !onPath && branch !== TRUNK_BRANCH && integration?.commit
-        ? [...new Set([...(integration.closureFiles ?? []), ...stateChanged])]
-        : (integration?.closureFiles ?? [])
+        ? [...new Set([...committedFiles, ...pendingFiles, ...stateChanged])]
+        : [...new Set([...committedFiles, ...pendingFiles])]
       const forbidden = filesToCheck.filter((file) => !allowed(file))
       if (forbidden.length > 0) {
         add(legacy ? 'advisory' : 'blocking', 'acceptance',
@@ -2132,7 +2134,11 @@ export function evaluate({
     if (path.front?.status === 'done' && stateChanged.includes(path.file)) {
       const arriving = arrivingDone.includes(path)
       const id = String(path.front?.id ?? '')
-      if (arriving && journalEntries == null) {
+      const integration = integrationOf.get(path.file)
+      const activeEntries = integration?.commit && integration.journalEntries !== undefined
+        ? integration.journalEntries
+        : journalEntries
+      if (arriving && activeEntries == null) {
         add('blocking', 'journal-entry',
           `${path.file} reaches done, and the journal could not be read to check for its entry — provide ${JOURNAL_DIR}/ and rerun the gate; missing evidence is not a pass`,
           'inconclusive')
@@ -2144,24 +2150,28 @@ export function evaluate({
         // present, by whoever is merging, and every listed path can produce one.
         // Exempting them would grandfather a requirement they can satisfy today,
         // which is a bypass rather than a migration.
-        const matches = matchingJournalEntries(journalEntries, id)
-        const closureFiles = integrationOf.get(path.file)?.closureFiles
-        if (closureFiles === null) {
+        const closureFiles = integration?.closureFiles
+        if (integration && !Array.isArray(closureFiles)) {
           add('blocking', 'journal-entry',
             `${path.file}: cannot isolate the closure delta to verify its new journal entry — record done as a plain commit or a 2-parent manual-git merge and rerun`,
             'inconclusive')
         } else {
-          const closureSet = Array.isArray(closureFiles) ? new Set(closureFiles) : null
-          const relevant = closureSet && matches.some((entry) => entry.__file)
-            ? matches.filter((entry) => entry.__file && closureSet.has(entry.__file))
+          const matches = matchingJournalEntries(activeEntries, id)
+          const relevant = Array.isArray(closureFiles)
+            ? matches.filter((entry) => entry.__file && closureFiles.includes(entry.__file))
             : matches
           if (relevant.length === 0) {
             add('blocking', 'journal-entry',
               `${path.file} reaches done with no journal entry declaring \`${METADATA_NAMESPACE}.path: ${id}\` — write one file under ${JOURNAL_DIR}/ in this same change, with the id under the metadata block and nowhere else`)
           } else {
             for (const entry of relevant) {
+              if (entry.__mutatedAfterClosure) {
+                add('blocking', 'journal-entry',
+                  `${path.file}: journal entry ${entry.__file} declaring \`${METADATA_NAMESPACE}.path: ${id}\` was altered or deleted after closure commit ${integration.commit} — restore the committed journal entry and rerun the gate`)
+                continue
+              }
               const intState = pullRequest && isObjectId(path.front?.subject_commit) && isObjectId(entry?.integration_commit)
-                ? journalIntegrationStateFor?.(path.front.subject_commit, entry.integration_commit, integrationOf.get(path.file)?.commit ?? null) ?? null
+                ? journalIntegrationStateFor?.(path.front.subject_commit, entry.integration_commit, integration?.commit ?? null) ?? null
                 : null
               for (const err of journalReferenceErrors(entry, {
                 expectedSubject: path.front?.subject_commit,
@@ -2999,13 +3009,16 @@ export function recordFrontAt(commit, shapes) {
  * and the shape is read by the run that does see it: the integrating request's,
  * which compares the trunk with the commit that would land.
  */
-function closureDeltaFiles(commit, parents) {
+function pendingWorkingFiles() {
   const raw = gitRaw(['status', '--porcelain', '-z', '--untracked-files=all'])
-  const pending = [...new Set([...porcelainPaths(raw), ...porcelainMutations(raw)])]
-  if (!commit) return pending
+  return [...new Set([...porcelainPaths(raw), ...porcelainMutations(raw)])]
+}
+
+function closureDeltaFiles(commit, parents) {
+  if (!commit) return pendingWorkingFiles()
   if (parents.length === 1) {
-    const committed = gitRaw(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', commit]).split('\0').filter(Boolean)
-    return [...new Set([...committed, ...pending])]
+    const raw = gitRawOrNull(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', commit])
+    return raw == null ? null : [...new Set(raw.split('\0').filter(Boolean))]
   }
   if (parents.length === 2 && INTEGRATION_TRANSPORT !== 'pull-request') {
     let out = ''
@@ -3021,8 +3034,8 @@ function closureDeltaFiles(commit, parents) {
     }
     const cleanTree = out.split(/\r?\n/, 1)[0]?.trim()
     if (cleanTree && /^[0-9a-f]{40,64}$/.test(cleanTree)) {
-      const committed = gitRaw(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', cleanTree, commit]).split('\0').filter(Boolean)
-      return [...new Set([...committed, ...pending])]
+      const raw = gitRawOrNull(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', cleanTree, commit])
+      return raw == null ? null : [...new Set(raw.split('\0').filter(Boolean))]
     }
   }
   return null
@@ -3071,6 +3084,8 @@ function integrationState(file, ref, id) {
     // commit's parent-to-be.
     readyBehind: (commit ? parents : ['HEAD']).some((parent) => statusAt(parent) === 'ready'),
     closureFiles: closureDeltaFiles(commit, parents),
+    pendingFiles: commit ? pendingWorkingFiles() : [],
+    journalEntries: commit ? loadJournalAt(commit) : undefined,
     closureBefore: beforeRev ? recordFrontAt(beforeRev, shapes) : null,
     closureAfter: commit ? recordFrontAt(commit, shapes) : null,
     openingBefore: beforeRev ? openingFromRecord(recordTextAt(beforeRev, shapes) ?? '') : undefined
@@ -3455,6 +3470,10 @@ function redactionIndex(readDoc, reportedUnreadable) {
   }
 }
 
+function isShallowRepo() {
+  return gitOrNull(['rev-parse', '--is-shallow-repository']) === 'true'
+}
+
 /** Is one commit reachable from the other? `null` when Git cannot decide. */
 function ancestorState(a, b) {
   try {
@@ -3653,36 +3672,62 @@ export function journalRecords(entries, pathId) {
 }
 
 function journalIntegrationState(subject, integration, closureCommit, { branch = null, previousRef = null } = {}) {
-  const trunkPoint = branch && branch !== TRUNK_BRANCH && previousRef
-    ? gitOrNull(['rev-parse', '--verify', `${previousRef}^{commit}`])
+  const shallow = isShallowRepo()
+  const trunkRefs = [...new Set(TRUNK_BASE_CANDIDATES
+    .map((candidate) => gitOrNull(['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`]))
+    .filter(Boolean))]
+  const onDeclaredTrunk = branch === TRUNK_BRANCH
+  const trunkPoint = !onDeclaredTrunk
+    ? (previousRef ? gitOrNull(['rev-parse', '--verify', `${previousRef}^{commit}`]) : null)
     : closureCommit
       ? gitOrNull(['log', '--format=%P', '-1', closureCommit])?.split(/\s+/).filter(Boolean)[0] ?? null
       : gitOrNull(['rev-parse', '--verify', 'HEAD^{commit}'])
   if (!trunkPoint) {
     return { state: 'unavailable', reason: 'cannot resolve the trunk commit preceding closure' }
   }
+  if (trunkRefs.length === 0) {
+    return { state: 'unavailable', reason: `no trunk ref (${TRUNK_BASE_CANDIDATES.join(' or ')}) is available to verify ${integration}` }
+  }
+  let firstParents = null
+  let unreadable = false
+  for (const trunkRef of trunkRefs) {
+    const trunkLine = gitOrNull(['rev-list', '--first-parent', trunkRef])
+    if (trunkLine == null) { unreadable = true; continue }
+    const lines = trunkLine.split('\n')
+    const idx = lines.indexOf(trunkPoint)
+    if (idx !== -1) { firstParents = lines.slice(idx); break }
+  }
+  if (!firstParents) {
+    if (shallow || unreadable) {
+      return { state: 'unavailable', reason: `cannot verify whether ${trunkPoint} is on the ${TRUNK_BRANCH} first-parent line` }
+    }
+    return { state: 'not-on-trunk', reason: `${trunkPoint} is not on the ${TRUNK_BRANCH} first-parent line` }
+  }
   const resolved = gitOrNull(['rev-parse', '--verify', `${integration}^{commit}`])
   if (!resolved || resolved !== integration) {
     return { state: 'unavailable', reason: `${integration} does not resolve to an available commit object` }
   }
-  const firstParents = gitOrNull(['rev-list', '--first-parent', trunkPoint])
-  if (firstParents == null) {
-    return { state: 'unavailable', reason: `cannot read first-parent trunk history from ${trunkPoint}` }
-  }
-  if (!firstParents.split('\n').includes(integration)) {
+  if (!firstParents.includes(integration)) {
+    if (shallow) {
+      return { state: 'unavailable', reason: `repository history is shallow; cannot verify whether ${integration} is on the trunk first-parent line preceding closure` }
+    }
     return { state: 'not-on-trunk', reason: `${integration} is not on the trunk first-parent line preceding closure` }
   }
   const containsC = ancestorState(subject, integration)
-  if (containsC === null) {
+  if (containsC === null || (containsC === false && shallow)) {
     return { state: 'unavailable', reason: `cannot verify whether ${integration} contains ${subject}` }
   }
   if (!containsC) {
     return { state: 'missing-candidate', reason: `${integration} does not contain candidate ${subject}` }
   }
-  const intParents = gitOrNull(['log', '--format=%P', '-1', integration])?.split(/\s+/).filter(Boolean) ?? []
+  const rawParents = gitOrNull(['log', '--format=%P', '-1', integration])
+  if (rawParents == null) {
+    return { state: 'unavailable', reason: `cannot read parents of ${integration}` }
+  }
+  const intParents = rawParents.split(/\s+/).filter(Boolean)
   if (intParents.length > 0) {
     const parentContainsC = ancestorState(subject, intParents[0])
-    if (parentContainsC === null) {
+    if (parentContainsC === null || (parentContainsC === false && shallow)) {
       return { state: 'unavailable', reason: `cannot verify whether first parent ${intParents[0]} of ${integration} already contained ${subject}` }
     }
     if (parentContainsC) {
@@ -3716,6 +3761,47 @@ export function journalReferenceErrors(entry, { expectedSubject, pullRequest = t
     })
   }
   return errors
+}
+
+function treeBlobsAt(commit) {
+  const raw = gitRawOrNull(['ls-tree', '-z', commit, `${JOURNAL_DIR}/`])
+  if (raw == null) {
+    return gitOrNull(['rev-parse', '--verify', `${commit}^{commit}`]) ? new Map() : null
+  }
+  const blobs = new Map()
+  for (const row of raw.split('\0').filter(Boolean)) {
+    const tab = row.indexOf('\t')
+    if (tab === -1) continue
+    const [mode, type, oid] = row.slice(0, tab).trim().split(/\s+/)
+    const file = row.slice(tab + 1)
+    if (type !== 'blob' || !mode) continue
+    blobs.set(file, oid)
+  }
+  return blobs
+}
+
+function loadJournalAt(commit) {
+  const commitBlobs = treeBlobsAt(commit)
+  if (commitBlobs == null) return null
+  const headCommit = gitOrNull(['rev-parse', '--verify', 'HEAD^{commit}'])
+  if (!headCommit) return null
+  const sameAsHead = headCommit === commit
+  const headBlobs = sameAsHead ? commitBlobs : treeBlobsAt(headCommit)
+  if (headBlobs == null) return null
+  const entries = []
+  for (const [file, oid] of commitBlobs) {
+    const name = file.slice(JOURNAL_DIR.length + 1)
+    if (!name.endsWith('.md') || name === 'index.md' || name === 'log.md' || name.includes('/')) continue
+    const text = gitRawOrNull(['show', `${commit}:${file}`])
+    if (text == null) return null
+    const mutatedAfterClosure = !sameAsHead && headBlobs.get(file) !== oid
+    entries.push({
+      ...(metadataOf(readFrontmatter(text)?.data) ?? {}),
+      __file: file,
+      ...(mutatedAfterClosure ? { __mutatedAfterClosure: true } : {})
+    })
+  }
+  return entries
 }
 
 function loadJournal() {

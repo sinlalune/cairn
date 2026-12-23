@@ -116,6 +116,7 @@ function toVerdict(ok, parsed) {
   return {
     ok,
     blocking: findings.filter((f) => f.level === 'blocking').map((f) => f.rule),
+    inconclusive: findings.filter((f) => f.level === 'blocking' && f.outcome === 'inconclusive').map((f) => f.rule),
     advisory: findings.filter((f) => f.level === 'advisory').map((f) => f.rule),
     messages: findings.filter((f) => f.level === 'blocking').map((f) => `${f.rule}: ${f.message}`)
   }
@@ -990,5 +991,133 @@ test('candidate delta: refuse wrong journal subject_commit and integration_commi
   assert.equal(mergeCand.ok, false, 'pull-request closure merge carrying done must remain refused in S03')
   assert.ok(mergeCand.blocking.includes('acceptance'), `expected acceptance on closure merge, got: ${mergeCand.messages.join('; ')}`)
 })
+test('delta (S04): exact Git-tree closure evidence, non-trunk rejection, detached range, and shallow history inconclusive', () => {
+  // 1. Committed D without journal, then untracked journal restored in working tree:
+  //    baseline falsely accepts; candidate reads committed tree and refuses.
+  const untrackedJournal = makeMergedCandidateRepo()
+  write(untrackedJournal.dir, RECORD, recordText({ base: untrackedJournal.base, digest: digestOf(untrackedJournal.dir), status: 'done', resolution: 'completed', subject: untrackedJournal.candidate, stepLinked: true }))
+  runNode(untrackedJournal.dir, 'tools/cairn-active.mjs')
+  commit(untrackedJournal.dir, `Close ${PATH_ID} without journal`, [RECORD, 'project/coding-paths/ACTIVE.md'])
+  const withoutJournalCand = checkCandidate(untrackedJournal.dir, '--branch', 'main', '--base', untrackedJournal.merged)
+  assert.equal(withoutJournalCand.ok, false, 'committed D without journal must fail')
+  assert.ok(withoutJournalCand.blocking.includes('journal-entry'), `expected journal-entry, got: ${withoutJournalCand.messages.join('; ')}`)
+  write(untrackedJournal.dir, JOURNAL, journalText({ id: PATH_ID, subject: untrackedJournal.candidate, integration: untrackedJournal.merged }))
+  const baseUntracked = check(untrackedJournal.dir, '--branch', 'main', '--base', untrackedJournal.merged)
+  assert.equal(baseUntracked.ok, true, `expected baseline false success with untracked journal, got: ${baseUntracked.messages.join('; ')}`)
+  const withUntrackedCand = checkCandidate(untrackedJournal.dir, '--branch', 'main', '--base', untrackedJournal.merged)
+  assert.equal(withUntrackedCand.ok, false, 'candidate must not accept untracked journal for committed D')
+  assert.ok(withUntrackedCand.blocking.includes('journal-entry'), `expected journal-entry with untracked journal, got: ${withUntrackedCand.messages.join('; ')}`)
+
+  // 2. Committed D with wrong journal subject_commit, then fixed uncommitted in working tree:
+  //    candidate reads committed blob and refuses.
+  const editedJournal = makeMergedCandidateRepo()
+  makeIsolatedClosure(editedJournal, ({ dir, administrative, merged }) => {
+    write(dir, JOURNAL, journalText({ id: PATH_ID, subject: administrative, integration: merged }))
+  })
+  write(editedJournal.dir, JOURNAL, journalText({ id: PATH_ID, subject: editedJournal.candidate, integration: editedJournal.merged }))
+  const editedCand = checkCandidate(editedJournal.dir, '--branch', 'main', '--base', editedJournal.merged)
+  assert.equal(editedCand.ok, false, 'candidate must judge committed journal blob, not working-tree edit')
+  assert.ok(editedCand.blocking.includes('journal-entry'), `expected journal-entry on dirty journal fix, got: ${editedCand.messages.join('; ')}`)
+
+  // 3. Historical journal entry already on trunk matching path id, committed D omits new journal:
+  //    candidate refuses with no fallback to historical matches.
+  const historical = makeMergedCandidateRepo()
+  const oldJournal = `project/log/2026-01-01-${PATH_ID.toLowerCase()}.md`
+  git(historical.dir, 'checkout', '-q', '-b', 'later/old-journal', historical.merged)
+  write(historical.dir, oldJournal, journalText({ id: PATH_ID, subject: historical.candidate, integration: historical.merged }))
+  commit(historical.dir, 'Pre-existing historical journal', [oldJournal])
+  git(historical.dir, 'checkout', '-q', 'main')
+  git(historical.dir, 'merge', '-q', '--no-ff', '-m', 'Merge historical journal', 'later/old-journal')
+  const trunkWithOldJournal = git(historical.dir, 'rev-parse', 'HEAD')
+  git(historical.dir, 'push', '-q', 'origin', 'main')
+  write(historical.dir, RECORD, recordText({ base: historical.base, digest: digestOf(historical.dir), status: 'done', resolution: 'completed', subject: historical.candidate, stepLinked: true }))
+  runNode(historical.dir, 'tools/cairn-active.mjs')
+  commit(historical.dir, `Close ${PATH_ID} relying on historical journal`, [RECORD, 'project/coding-paths/ACTIVE.md'])
+  const historicalCand = checkCandidate(historical.dir, '--branch', 'main', '--base', trunkWithOldJournal)
+  assert.equal(historicalCand.ok, false, 'candidate must not fall back to historical journal match')
+  assert.ok(historicalCand.blocking.includes('journal-entry'), `expected journal-entry with historical match, got: ${historicalCand.messages.join('; ')}`)
+
+  // 4. Legitimate pending pre-commit check (uncommitted done + ACTIVE.md + valid untracked journal) passes.
+  const pending = makeMergedCandidateRepo()
+  write(pending.dir, RECORD, recordText({ base: pending.base, digest: digestOf(pending.dir), status: 'done', resolution: 'completed', subject: pending.candidate, stepLinked: true }))
+  runNode(pending.dir, 'tools/cairn-active.mjs')
+  write(pending.dir, JOURNAL, journalText({ id: PATH_ID, subject: pending.candidate, integration: pending.merged }))
+  const pendingCand = checkCandidate(pending.dir, '--branch', 'main')
+  assert.equal(pendingCand.ok, true, `legitimate pending pre-commit closure must pass, got: ${pendingCand.messages.join('; ')}`)
+
+  // 5. Non-trunk close/* branch forked from unmerged A on path/* with --base path/* and integration_commit=C:
+  //    candidate refuses side-branch ref as not-on-trunk.
+  const sideBranch = makeProtectedRepo({ protectMain: true })
+  const sideReg = registerViaPr(sideBranch.dir)
+  git(sideBranch.dir, 'checkout', '-q', '-b', BRANCH, sideReg.registrationMerge)
+  write(sideBranch.dir, 'src/app.js', 'export const app = true\n')
+  write(sideBranch.dir, 'docs/modules/application.md', readFileSync(join(sideBranch.dir, 'docs/modules/application.md'), 'utf8') + '\nExports `app`.\n')
+  write(sideBranch.dir, STEP, stepText())
+  write(sideBranch.dir, RECORD, recordText({ base: sideReg.base, digest: digestOf(sideBranch.dir), stepLinked: true }))
+  commit(sideBranch.dir, `${PATH_ID} S01`, ['src/app.js', 'docs/modules/application.md', RECORD, STEP])
+  const sideC = git(sideBranch.dir, 'rev-parse', 'HEAD')
+  write(sideBranch.dir, RECORD, recordText({ base: sideReg.base, digest: digestOf(sideBranch.dir), status: 'ready', subject: sideC, stepLinked: true }))
+  runNode(sideBranch.dir, 'tools/cairn-active.mjs')
+  const sideA = commit(sideBranch.dir, `Close ${PATH_ID} candidate ${sideC}`, [RECORD, 'project/coding-paths/ACTIVE.md'])
+  git(sideBranch.dir, 'checkout', '-q', '-b', CLOSE_BRANCH, sideA)
+  write(sideBranch.dir, RECORD, recordText({ base: sideReg.base, digest: digestOf(sideBranch.dir), status: 'done', resolution: 'completed', subject: sideC, stepLinked: true }))
+  runNode(sideBranch.dir, 'tools/cairn-active.mjs')
+  write(sideBranch.dir, JOURNAL, journalText({ id: PATH_ID, subject: sideC, integration: sideC }))
+  commit(sideBranch.dir, 'Side-branch closure from unmerged A', [RECORD, JOURNAL, 'project/coding-paths/ACTIVE.md'])
+  const sideCand = checkCandidate(sideBranch.dir, '--branch', CLOSE_BRANCH, '--base', BRANCH)
+  assert.equal(sideCand.ok, false, 'non-trunk close/* branch must not treat unmerged A/C as trunk')
+  assert.ok(sideCand.blocking.includes('journal-entry'), `expected journal-entry on non-trunk base, got: ${sideCand.messages.join('; ')}`)
+  assert.ok(!sideCand.inconclusive.includes('journal-entry'), `non-trunk base must be proven failure, not inconclusive: ${sideCand.messages.join('; ')}`)
+
+  // 6. Detached HEAD spanning M..D (M -> X -> D) with --base M and integration_commit=X:
+  //    candidate refuses both extra commit (acceptance) and non-trunk X (journal-entry).
+  const detached = makeMergedCandidateRepo()
+  git(detached.dir, 'checkout', '-q', '--detach', detached.merged)
+  write(detached.dir, 'docs/notes/mid.md', '# Mid commit X\n')
+  const midX = commit(detached.dir, 'Intermediate commit X', ['docs/notes/mid.md'])
+  write(detached.dir, RECORD, recordText({ base: detached.base, digest: digestOf(detached.dir), status: 'done', resolution: 'completed', subject: detached.candidate, stepLinked: true }))
+  runNode(detached.dir, 'tools/cairn-active.mjs')
+  write(detached.dir, JOURNAL, journalText({ id: PATH_ID, subject: detached.candidate, integration: midX }))
+  commit(detached.dir, `Detached done ${PATH_ID}`, [RECORD, JOURNAL, 'project/coding-paths/ACTIVE.md'])
+  const detachedCand = checkCandidate(detached.dir, '--base', detached.merged)
+  assert.equal(detachedCand.ok, false, 'detached range M -> X -> D must be refused')
+  assert.ok(detachedCand.blocking.includes('acceptance'), `expected acceptance on detached M..D, got: ${detachedCand.messages.join('; ')}`)
+  assert.ok(detachedCand.blocking.includes('journal-entry'), `expected journal-entry on intermediate X, got: ${detachedCand.messages.join('; ')}`)
+
+  // 7. Shallow clone where integration_commit M lies behind the shallow boundary:
+  //    candidate reports inconclusive specifically for shallow history, not a proven failure.
+  const shallowSrc = makeMergedCandidateRepo()
+  git(shallowSrc.dir, 'checkout', '-q', '-b', 'later/shallow', shallowSrc.merged)
+  write(shallowSrc.dir, 'docs/notes/later.md', '# Later\n')
+  commit(shallowSrc.dir, 'Later commit L', ['docs/notes/later.md'])
+  git(shallowSrc.dir, 'checkout', '-q', 'main')
+  git(shallowSrc.dir, 'merge', '-q', '--no-ff', '-m', 'Merge later L', 'later/shallow')
+  const laterL = git(shallowSrc.dir, 'rev-parse', 'HEAD')
+  write(shallowSrc.dir, RECORD, recordText({ base: shallowSrc.base, digest: digestOf(shallowSrc.dir), status: 'done', resolution: 'completed', subject: shallowSrc.candidate, stepLinked: true }))
+  runNode(shallowSrc.dir, 'tools/cairn-active.mjs')
+  write(shallowSrc.dir, JOURNAL, journalText({ id: PATH_ID, subject: shallowSrc.candidate, integration: shallowSrc.merged }))
+  commit(shallowSrc.dir, `Close ${PATH_ID}`, [RECORD, JOURNAL, 'project/coding-paths/ACTIVE.md'])
+  const shallowDir = trackDir(mkdtempSync(join(tmpdir(), 'cairn-shallow-closure-')))
+  execFileSync('git', ['clone', '--quiet', '--depth', '2', '--branch', 'main', `file://${shallowSrc.dir}`, shallowDir], { env: GIT_ENV })
+  const shallowCand = checkCandidate(shallowDir, '--branch', 'main', '--base', laterL)
+  assert.equal(shallowCand.ok, false, 'shallow closure with truncated history must not silently pass')
+  assert.ok(shallowCand.inconclusive.includes('journal-entry'), `expected inconclusive journal-entry on shallow history, got: ${shallowCand.messages.join('; ')}`)
+  assert.ok(shallowCand.messages.some((m) => /shallow|cannot verify|does not resolve/i.test(m)), `expected shallow/unavailable reason, got: ${shallowCand.messages.join('; ')}`)
+
+  // 8. Post-closure deletion of a second broken journal entry committed in D is caught via blob persistence at HEAD.
+  const postDel = makeMergedCandidateRepo()
+  const extraJournal = `project/log/${TODAY}-${PATH_ID.toLowerCase()}-extra.md`
+  makeIsolatedClosure(postDel, ({ dir, candidate, administrative, merged }) => {
+    write(dir, extraJournal, journalText({ id: PATH_ID, subject: administrative, integration: merged }))
+    write(dir, JOURNAL, journalText({ id: PATH_ID, subject: candidate, integration: merged }))
+  })
+  rmSync(join(postDel.dir, extraJournal))
+  commit(postDel.dir, 'Delete extra broken journal after D', [extraJournal])
+  const postDelCand = checkCandidate(postDel.dir, '--branch', CLOSE_BRANCH, '--base', postDel.merged)
+  assert.equal(postDelCand.ok, false, 'post-closure deletion of a journal committed in D must fail')
+  assert.ok(postDelCand.blocking.includes('journal-entry'), `expected journal-entry on post-closure delete, got: ${postDelCand.messages.join('; ')}`)
+  assert.ok(postDelCand.messages.some((m) => /altered or deleted after closure commit/.test(m)), `expected post-closure mutation message, got: ${postDelCand.messages.join('; ')}`)
+})
+
 test.todo('candidate delta: admit faithful single-path closure merge on unchanged base and refuse merge-time edits, moved trunk base, and withdrawn ready decision')
 test.todo('candidate delta: verify fresh-clone concordance of path record, journal entry, and ACTIVE.md on disposable trunk')

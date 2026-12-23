@@ -1640,7 +1640,7 @@ test('the integrating commit is one commit for one path', () => {
   const inOneCommit = 'f'.repeat(40)
   const two = run([first.file, second.file], 'main', [first, second], {
     ...integrating,
-    integrationStateFor: () => ({ commit: inOneCommit, merge: false, readyBehind: true })
+    integrationStateFor: () => ({ commit: inOneCommit, merge: false, readyBehind: true, closureFiles: [] })
   })
   assert.ok(messages(two, 'acceptance', 'blocking')
     .some((m) => new RegExp(`CP-EX-010, CP-EX-011 reach done in ${inOneCommit}`).test(m)),
@@ -1651,7 +1651,7 @@ test('the integrating commit is one commit for one path', () => {
   // to do what they did.
   const apart = run([first.file, second.file], 'main', [first, second], {
     ...integrating,
-    integrationStateFor: (file) => ({ commit: file === first.file ? 'a'.repeat(40) : 'b'.repeat(40), merge: false, readyBehind: true })
+    integrationStateFor: (file) => ({ commit: file === first.file ? 'a'.repeat(40) : 'b'.repeat(40), merge: false, readyBehind: true, closureFiles: [] })
   })
   assert.deepEqual(messages(apart, 'acceptance', 'blocking'), [])
 
@@ -1660,7 +1660,7 @@ test('the integrating commit is one commit for one path', () => {
     ...integrating,
     stateChanged: [first.file],
     previousPaths: new Map([[first.file, { ...first.front, status: 'ready' }]]),
-    integrationStateFor: () => ({ commit: 'f'.repeat(40), merge: false })
+    integrationStateFor: () => ({ commit: 'f'.repeat(40), merge: false, closureFiles: [] })
   })
   assert.deepEqual(messages(one, 'acceptance', 'blocking'), [])
 
@@ -1669,7 +1669,7 @@ test('the integrating commit is one commit for one path', () => {
     ...integrating,
     stateChanged: [first.file],
     previousPaths: new Map([[first.file, { ...first.front, status: 'ready' }]]),
-    integrationStateFor: () => ({ commit: 'f'.repeat(40), merge: true })
+    integrationStateFor: () => ({ commit: 'f'.repeat(40), merge: true, closureFiles: [] })
   })
   assert.ok(messages(merged, 'acceptance', 'blocking').some((m) => /merge/.test(m)),
     `findings were ${JSON.stringify(messages(merged, 'acceptance', 'blocking'))}`)
@@ -2115,6 +2115,22 @@ test('an unreadable journal is inconclusive, not a pass', () => {
   const entry = found.filter((f) => f.rule === 'journal-entry')
   assert.equal(entry.length, 1)
   assert.equal(entry[0].outcome, 'inconclusive')
+})
+
+test('undefined or null closureFiles is inconclusive on journal-entry and acceptance with no historical fallback', () => {
+  const done = donePath()
+  for (const closureFiles of [null, undefined]) {
+    const found = run([done.file], TRUNK_BRANCH, [done], {
+      stateChanged: [done.file],
+      previousPaths: new Map([[done.file, { ...A_PATH.front, status: 'ready' }]]),
+      integrationStateFor: () => ({ commit: 'f'.repeat(40), merge: false, readyBehind: true, closureFiles }),
+      journalEntries: [{ path: done.front.id, subject_commit: CANDIDATE, integration_commit: '2'.repeat(40), __file: 'project/log/old.md' }]
+    })
+    const journalFinding = found.find((f) => f.rule === 'journal-entry')
+    const acceptFinding = found.find((f) => f.rule === 'acceptance')
+    assert.equal(journalFinding?.outcome, 'inconclusive', `expected inconclusive journal-entry for closureFiles=${String(closureFiles)}`)
+    assert.equal(acceptFinding?.outcome, 'inconclusive', `expected inconclusive acceptance for closureFiles=${String(closureFiles)}`)
+  }
 })
 
 /* ------------------------------------------------------------------ *
