@@ -7,14 +7,14 @@ timestamp: 2026-12-23T00:00:00Z
 cairn:
   id: CP-CAIRN-019
   route: full
-  status: ready
+  status: done
   current_step: S07
   base_commit: 8e38d98ccfd5f87d57c1ee500396020ca7390b27
   branch: path/cp-cairn-019
   assigned_writer: cairn-unit
   depends_on: []
   subject_commit: 8117763ccf69a4977d6e72acd5e5c5589e4899f2
-  resolution: null
+  resolution: completed
   writes:
     - tools/cairn-check.mjs
     - tools/cairn-check.test.mjs
