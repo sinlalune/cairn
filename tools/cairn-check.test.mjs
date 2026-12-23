@@ -19,7 +19,11 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { applyPlan, defaultOptions, planInstall } from './cairn.mjs'
 import {
   adrFrontmatterErrors,
   closingAcceptanceErrors,
@@ -48,6 +52,7 @@ import {
   parseWrites,
   parseWorkUnits,
   pathFrontmatterErrors,
+  pathRecordFiles,
   porcelainPaths,
   porcelainMutations,
   readFrontmatter,
@@ -2329,6 +2334,15 @@ test('a marker with no redaction record behind it is advised, not blocked', () =
   const bad = run(['docs/other.md'], 'path/cp-ex-010', [A_PATH], { redactionRecordExists: index })
   assert.ok(rules(bad, 'advisory').includes('redaction'))
   assert.ok(!rules(bad, 'blocking').includes('redaction'))
+
+  const unreadableIndex = {
+    has: () => false,
+    markersIn: (file) => (file === 'README.md' ? { unreadable: 'EACCES' } : [])
+  }
+  const unreadable = run(['README.md'], 'path/cp-ex-010', [A_PATH], { redactionRecordExists: unreadableIndex })
+  assert.ok(unreadable.some((f) =>
+    f.level === 'advisory' && f.outcome === 'inconclusive' && f.rule === 'redaction' &&
+    f.message.includes('README.md') && f.message.includes('EACCES')))
 })
 
 /* ------------------------------------------------------------------ *
@@ -2604,4 +2618,470 @@ test('there is one invocation form: no opt-out narrows the comparison', () => {
   // never answered for).
   assert.deepEqual(resolveBase({ flag: '0'.repeat(40), branch: TRUNK_BRANCH, refExists: () => false }), { base: '0'.repeat(40), source: 'flag' })
   assert.deepEqual(resolveBase({ branch: TRUNK_BRANCH, refExists: () => true }), { base: null, source: 'trunk-work' })
+})
+
+test('pathRecordFiles discovers flat, folder, and read-only numbered-prefix trial folders without unrelated files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-paths-'))
+  try {
+    writeFileSync(join(dir, 'CP-LEGACY-001.md'), '# flat')
+    mkdirSync(join(dir, 'CP-STD-002'), { recursive: true })
+    writeFileSync(join(dir, 'CP-STD-002', 'index.md'), '# std')
+    mkdirSync(join(dir, '001-CP-TRIAL-003'), { recursive: true })
+    writeFileSync(join(dir, '001-CP-TRIAL-003', 'index.md'), '# trial')
+    mkdirSync(join(dir, '002-notes'), { recursive: true })
+    writeFileSync(join(dir, '002-notes', 'index.md'), '# ignored')
+    writeFileSync(join(dir, '002-CP-FLAT.md'), '# ignored flat')
+    mkdirSync(join(dir, 'CP-EMPTY'), { recursive: true })
+
+    assert.deepEqual(pathRecordFiles(dir), [
+      '001-CP-TRIAL-003/index.md',
+      'CP-LEGACY-001.md',
+      'CP-STD-002/index.md'
+    ])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('numbered-prefix trial folders keep identity validation and record-integrity protection', () => {
+  const front = { id: 'CP-TRIAL-003', status: 'running', branch: 'path/cp-trial-003', base_commit: '7aa3b1d' }
+  assert.deepEqual(pathFrontmatterErrors(front, `${PATH_DIR}/001-CP-TRIAL-003/index.md`), [])
+  assert.ok(pathFrontmatterErrors(front, `${PATH_DIR}/001-CP-WRONG-009/index.md`)
+    .some((e) => e.includes("does not match the record's own name")))
+
+  assert.ok(isAppendOnlyStepRecord(`${PATH_DIR}/001-CP-TRIAL-003/steps/S01.md`))
+  assert.ok(!isAppendOnlyStepRecord(`${PATH_DIR}/001-CP-TRIAL-003/steps/index.md`))
+  assert.ok(isImmutableRecord(`${PATH_DIR}/001-CP-TRIAL-003/closing-${'a'.repeat(40)}.md`))
+  assert.ok(!isImmutableRecord(`${PATH_DIR}/001-CP-TRIAL-003/index.md`))
+})
+
+test('record-integrity distinguishes a large valid record, a proven rewrite, and an unreadable adding blob', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-integrity-'))
+  try {
+    applyPlan(planInstall(defaultOptions()), dir)
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim()
+    const write = (rel, text) => {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true })
+      writeFileSync(join(dir, rel), text, 'utf8')
+    }
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    git('add', '.')
+    git('commit', '-m', 'install')
+
+    const large = `${PATH_DIR}/CP-LARGE-001/steps/S01.md`
+    const small = `${PATH_DIR}/CP-LARGE-001/steps/S02.md`
+    const body = `# large step\n${'x'.repeat(1_100_000)}\n`
+    const smallBody = '# small step\noriginal line\n'
+    write(large, body)
+    write(small, smallBody)
+    git('add', '.')
+    git('commit', '-m', 'add steps')
+    const base = git('rev-parse', 'HEAD')
+    const smallBlob = git('rev-parse', `HEAD:${small}`)
+
+    const runCheck = () => {
+      try {
+        return execFileSync(process.execPath, ['tools/cairn-check.mjs', '--base', base, '--json'], {
+          cwd: dir, encoding: 'utf8', stdio: 'pipe'
+        })
+      } catch (error) {
+        return error.stdout
+      }
+    }
+
+    // 1. Valid >1 MiB append passes record-integrity (not ENOBUFS/inconclusive).
+    write(large, `${body}appended line\n`)
+    const largeFindings = JSON.parse(runCheck()).findings.filter((f) => f.rule === 'record-integrity')
+    assert.deepEqual(largeFindings, [])
+
+    // 2. Proven rewrite of earlier byte fails as a rewrite, not inconclusive.
+    write(large, body)
+    write(small, '# small step\nrewritten line\n')
+    const rewriteFindings = JSON.parse(runCheck()).findings.filter((f) => f.rule === 'record-integrity')
+    assert.equal(rewriteFindings.length, 1)
+    assert.equal(rewriteFindings[0].outcome, 'fail')
+    assert.match(rewriteFindings[0].message, /no longer preserves its adding blob as a prefix/)
+
+    // 3. Unreadable adding blob is reported inconclusive per file, never as a rewrite.
+    write(small, `${smallBody}appended line\n`)
+    const objectPath = join(dir, '.git', 'objects', smallBlob.slice(0, 2), smallBlob.slice(2))
+    chmodSync(objectPath, 0o644)
+    rmSync(objectPath)
+    const unreadableFindings = JSON.parse(runCheck()).findings.filter((f) => f.rule === 'record-integrity')
+    assert.equal(unreadableFindings.length, 1)
+    assert.equal(unreadableFindings[0].outcome, 'inconclusive')
+    assert.match(unreadableFindings[0].message, /CP-LARGE-001\/steps\/S02\.md: unreadable protected record/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('exact record bytes, concurrent non-masking unreadable findings, and working-tree EISDIR', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-check-bytes-'))
+  try {
+    applyPlan(planInstall(defaultOptions()), dir)
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim()
+    const write = (rel, text) => {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true })
+      writeFileSync(join(dir, rel), text, 'utf8')
+    }
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    git('add', '.')
+    git('commit', '-m', 'install')
+
+    const s1 = `${PATH_DIR}/CP-BYTE-001/steps/S01.md`
+    const s2 = `${PATH_DIR}/CP-BYTE-001/steps/S02.md`
+    const s3 = `${PATH_DIR}/CP-BYTE-001/steps/S03.md`
+    const s4 = `${PATH_DIR}/CP-BYTE-001/steps/S04.md`
+    const s1Body = '  leading and trailing space  \r\nline 2\n'
+    const s2Body = '# s2\noriginal\n'
+    const s3Body = '# s3\noriginal\n'
+    const s4Body = '# s4\noriginal\n'
+    write(s1, s1Body)
+    write(s2, s2Body)
+    write(s3, s3Body)
+    write(s4, s4Body)
+    git('add', '.')
+    git('commit', '-m', 'add byte steps')
+    const base = git('rev-parse', 'HEAD')
+    const s2Blob = git('rev-parse', `HEAD:${s2}`)
+
+    const runCheck = () => {
+      try {
+        return execFileSync(process.execPath, ['tools/cairn-check.mjs', '--base', base, '--json'], {
+          cwd: dir, encoding: 'utf8', stdio: 'pipe'
+        })
+      } catch (error) {
+        return error.stdout
+      }
+    }
+
+    // 1. Trimming final LF, leading spaces, or converting CRLF->LF must fail.
+    for (const mutated of [
+      s1Body.slice(0, -1),
+      s1Body.trimStart(),
+      s1Body.replace('\r\n', '\n')
+    ]) {
+      write(s1, mutated)
+      const findings = JSON.parse(runCheck()).findings.filter((f) => f.rule === 'record-integrity')
+      assert.equal(findings.length, 1)
+      assert.equal(findings[0].outcome, 'fail')
+      assert.match(findings[0].message, /S01\.md no longer preserves its adding blob as a prefix/)
+    }
+
+    // 2. Exact append preserving spaces, CRLF, and final LF passes.
+    write(s1, `${s1Body}appended\n`)
+    assert.deepEqual(JSON.parse(runCheck()).findings.filter((f) => f.rule === 'record-integrity'), [])
+
+    // 3. Unreadable adding blob (S02) AND unreadable working-tree dir (S04) do NOT mask proven rewrite (S03).
+    write(s2, `${s2Body}appended\n`)
+    write(s3, '# s3\nrewritten\n')
+    const objectPath = join(dir, '.git', 'objects', s2Blob.slice(0, 2), s2Blob.slice(2))
+    chmodSync(objectPath, 0o644)
+    rmSync(objectPath)
+    rmSync(join(dir, s4))
+    mkdirSync(join(dir, s4))
+    const mixed = JSON.parse(runCheck()).findings.filter((f) => f.rule === 'record-integrity')
+    assert.ok(mixed.some((f) => f.outcome === 'inconclusive' && f.message.includes('S02.md: unreadable protected record')))
+    assert.ok(mixed.some((f) => f.outcome === 'inconclusive' && f.message.includes('S04.md: unreadable protected record') && f.message.includes('EISDIR')))
+    assert.ok(mixed.some((f) => f.outcome === 'fail' && f.message.includes('S03.md no longer preserves its adding blob as a prefix')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('unreadable required markdown reads are blocking inconclusive without redundant reads or false orphans', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-check-unreadable-md-'))
+  try {
+    applyPlan(planInstall(defaultOptions()), dir)
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim()
+    const write = (rel, text) => {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true })
+      writeFileSync(join(dir, rel), text, 'utf8')
+    }
+    const configPath = join(dir, 'cairn.config.json')
+    const config = JSON.parse(readFileSync(configPath, 'utf8'))
+    config.linkExemptions = [{ path: 'docs/exempt.md', reason: 'fixture exemption' }]
+    writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8')
+
+    const conceptDir = config.roots.concepts
+    const conceptRel = `${conceptDir}/only-from-app.md`
+    write(conceptRel, '# Only from app\n')
+    write('docs/modules/application.md', `# App\n\nSee [concept](../../${conceptRel}).\n`)
+    write('docs/exempt.md', '# Exempt\n\n[broken](./does-not-exist.md)\n')
+    write('docs/other.md', '# Other\n')
+    write('README.md', '# Readme\n')
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    git('add', '.')
+    git('commit', '-m', 'install')
+    const base = git('rev-parse', 'HEAD')
+    write('docs/other.md', '# Other\n\nValid change.\n')
+    git('add', 'docs/other.md')
+    git('commit', '-m', 'valid doc update')
+
+    const runWithDenied = (deniedRel) => {
+      const script = `
+        import fs from 'node:fs'
+        import { syncBuiltinESMExports } from 'node:module'
+        import { resolve } from 'node:path'
+        import { pathToFileURL } from 'node:url'
+        const target = resolve(${JSON.stringify(deniedRel)})
+        const orig = fs.readFileSync
+        let hits = 0
+        fs.readFileSync = function (p, ...args) {
+          if (resolve(String(p)) === target) {
+            hits++
+            const err = new Error('EACCES: permission denied, open ' + target)
+            err.code = 'EACCES'
+            throw err
+          }
+          return orig.call(this, p, ...args)
+        }
+        syncBuiltinESMExports()
+        process.on('exit', (code) => {
+          process.stderr.write('META:' + JSON.stringify({ hits, code }))
+        })
+        const checker = resolve('tools/cairn-check.mjs')
+        process.argv = [process.execPath, checker, '--base', ${JSON.stringify(base)}, '--json']
+        await import(pathToFileURL(checker).href)
+      `
+      const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+        cwd: dir, encoding: 'utf8', stdio: 'pipe'
+      })
+      return { exitCode: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '' }
+    }
+
+    const parseMeta = (stderr) => {
+      const idx = stderr.indexOf('META:')
+      assert.ok(idx >= 0, `expected META line in stderr: ${stderr}`)
+      return JSON.parse(stderr.slice(idx + 5))
+    }
+
+    // 1. Valid readable corpus passes (and linkExemptions preserves exempt broken link).
+    const ok = runWithDenied('__never_exists__.md')
+    assert.equal(ok.exitCode, 0, ok.stdout)
+    const okJson = JSON.parse(ok.stdout)
+    assert.equal(okJson.findings.filter((f) => f.level === 'blocking').length, 0)
+
+    // 2. Denied docs/modules/application.md (in changed + corpus + only linker of concept)
+    //    must fail inconclusive once with 1 read, no false concept-orphan, and not mask broken link in docs/other.md.
+    write('docs/modules/application.md', `# App\n\nUpdated. See [concept](../../${conceptRel}).\n`)
+    write('docs/other.md', '# Other\n\n[broken](./missing.md)\n')
+    const appDenied = runWithDenied('docs/modules/application.md')
+    assert.equal(appDenied.exitCode, 1)
+    const appMeta = parseMeta(appDenied.stderr)
+    assert.equal(appMeta.hits, 1)
+    const appFindings = JSON.parse(appDenied.stdout).findings
+    const appUnreadable = appFindings.filter((f) => f.message.includes('docs/modules/application.md'))
+    assert.equal(appUnreadable.length, 1)
+    assert.equal(appUnreadable[0].level, 'blocking')
+    assert.equal(appUnreadable[0].outcome, 'inconclusive')
+    assert.match(appUnreadable[0].message, /EACCES/)
+    assert.ok(!appFindings.some((f) => f.rule === 'concept-orphan' && f.outcome !== 'inconclusive'))
+    assert.ok(appFindings.some((f) => f.rule === 'links' && f.outcome !== 'inconclusive' && f.message.includes('docs/other.md')))
+
+    // 3. Denied concept file inside wiki (skipped by concept-orphan) must fire blocking inconclusive under links with 1 read.
+    write('docs/other.md', '# Other\n')
+    const conceptDenied = runWithDenied(conceptRel)
+    assert.equal(conceptDenied.exitCode, 1)
+    assert.equal(parseMeta(conceptDenied.stderr).hits, 1)
+    const conceptFindings = JSON.parse(conceptDenied.stdout).findings
+    const conceptUnreadable = conceptFindings.filter((f) => f.message.includes(conceptRel))
+    assert.equal(conceptUnreadable.length, 1)
+    assert.equal(conceptUnreadable[0].rule, 'links')
+    assert.equal(conceptUnreadable[0].level, 'blocking')
+    assert.equal(conceptUnreadable[0].outcome, 'inconclusive')
+    assert.match(conceptUnreadable[0].message, /EACCES/)
+
+    // 4. Denied changed markdown file outside markdownCorpus (README.md) is reported as advisory inconclusive under redaction (preserving its advisory-only rule level) with 1 read.
+    write('docs/other.md', '# Other\n')
+    write('README.md', '# Readme\n\nUpdated.\n')
+    const readmeDenied = runWithDenied('README.md')
+    assert.equal(readmeDenied.exitCode, 0)
+    assert.equal(parseMeta(readmeDenied.stderr).hits, 1)
+    const readmeFindings = JSON.parse(readmeDenied.stdout).findings
+    const readmeUnreadable = readmeFindings.filter((f) => f.message.includes('README.md'))
+    assert.equal(readmeUnreadable.length, 1)
+    assert.equal(readmeUnreadable[0].rule, 'redaction')
+    assert.equal(readmeUnreadable[0].level, 'advisory')
+    assert.equal(readmeUnreadable[0].outcome, 'inconclusive')
+    assert.match(readmeUnreadable[0].message, /EACCES/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('numbered-prefix witnesses are never admitted as new live registrations across manual-git, pull-request, working-tree, committed --base, and path-branch cases', () => {
+  const mkRepo = (registration = 'manual-git') => {
+    const dir = mkdtempSync(join(tmpdir(), 'cairn-witness-reg-'))
+    const opts = defaultOptions()
+    opts.registration = registration
+    applyPlan(planInstall(opts), dir)
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim()
+    const write = (rel, text) => {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true })
+      writeFileSync(join(dir, rel), text, 'utf8')
+    }
+    const runActive = () => execFileSync(process.execPath, [join(dir, 'tools/cairn-active.mjs')], { cwd: dir, encoding: 'utf8', stdio: 'pipe' })
+    const runCheck = (args = []) => {
+      const res = spawnSync(process.execPath, [join(dir, 'tools/cairn-check.mjs'), ...args, '--json'], {
+        cwd: dir, encoding: 'utf8', stdio: 'pipe'
+      })
+      return { exitCode: res.status, json: JSON.parse(res.stdout) }
+    }
+    const rec = ({ id, status, branch = null, base = null, rel = null }) => {
+      const lines = [
+        '---',
+        'type: Cairn Coding Path',
+        `title: ${id}`,
+        'description: fixture path record.',
+        'tags: [coding-path]',
+        'timestamp: 2026-12-23T00:00:00Z',
+        'cairn:',
+        `  id: ${id}`,
+        '  route: lightweight',
+        `  status: ${status}`,
+        '  current_step: null',
+        ...(base ? [`  base_commit: ${base}`] : []),
+        ...(branch ? [`  branch: ${branch}`] : []),
+        '  assigned_writer: cairn-unit',
+        '  depends_on: []',
+        '  subject_commit: null',
+        ...(status === 'done' ? ['  resolution: completed'] : []),
+        '  writes:',
+        '    - docs/modules/application.md',
+        '---',
+        '',
+        `# ${id}`,
+        '',
+        '## Definition of done',
+        '',
+        '- Fixture item.',
+        ''
+      ]
+      if (status === 'running' && rel) {
+        const tmp = join(dir, rel)
+        mkdirSync(dirname(tmp), { recursive: true })
+        writeFileSync(tmp, lines.join('\n'), 'utf8')
+        const digest = execFileSync(process.execPath, [
+          join(dir, 'tools/cairn-check.mjs'), '--scope-digest', `${rel}#definition-of-done`
+        ], { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim()
+        lines.push(
+          '## Opening acceptance',
+          '',
+          '```yaml',
+          'decision: accepted',
+          'accepted_by: owner',
+          'accepted_roles: [initiator, reviewer]',
+          'accepted_at: 2026-12-23T00:00:00Z',
+          `scope_ref: ${rel}#definition-of-done`,
+          `scope_digest: ${digest}`,
+          '```',
+          ''
+        )
+      }
+      return lines.join('\n')
+    }
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    git('add', '.')
+    git('commit', '-m', 'install')
+    return { dir, git, write, runActive, runCheck, rec }
+  }
+
+  const hasWitnessRefusal = (res, file, pattern = /read-only numbered-prefix compatibility input/) =>
+    res.exitCode === 1 &&
+    res.json.findings.some((f) =>
+      f.level === 'blocking' &&
+      f.rule === 'registration' &&
+      f.message.includes(file) &&
+      pattern.test(f.message))
+
+  // 1. manual-git (including this repo's manual registration + pull-request integration):
+  const manual = mkRepo('manual-git')
+  try {
+    const installHead = manual.git('rev-parse', 'HEAD')
+    // Seed existing mixed records: flat done, numbered-prefix done witness, valid 1.2 folder running.
+    manual.write(`${PATH_DIR}/CP-LEGACY-001.md`, manual.rec({ id: 'CP-LEGACY-001', status: 'done' }))
+    manual.write(`${PATH_DIR}/001-CP-WITNESS-003/index.md`, manual.rec({ id: 'CP-WITNESS-003', status: 'done' }))
+    manual.write(`${PATH_DIR}/002-CP-DRAFT-006/index.md`, manual.rec({ id: 'CP-DRAFT-006', status: 'draft' }))
+    manual.runActive()
+    manual.git('add', '.')
+    manual.git('commit', '-m', 'seed existing mixed records')
+
+    const beforeLive = manual.git('rev-parse', 'HEAD')
+    manual.write(`${PATH_DIR}/CP-LIVE-002/index.md`, manual.rec({
+      id: 'CP-LIVE-002', status: 'running', branch: 'path/cp-live-002', base: beforeLive,
+      rel: `${PATH_DIR}/CP-LIVE-002/index.md`
+    }))
+    manual.runActive()
+    manual.git('add', '.')
+    manual.git('commit', '-m', 'register valid 1.2 path')
+
+    const validTrunk = manual.runCheck(['--base', beforeLive])
+    assert.equal(validTrunk.exitCode, 0, JSON.stringify(validTrunk.json.findings, null, 2))
+
+    // Valid 1.2 path branch passes alongside mixed existing records.
+    manual.git('checkout', '-b', 'path/cp-live-002')
+    const validBranch = manual.runCheck(['--base', 'main'])
+    assert.equal(validBranch.exitCode, 0, JSON.stringify(validBranch.json.findings, null, 2))
+    manual.git('checkout', 'main')
+
+    // Bypass 1: working-tree untracked numbered-prefix running record on main.
+    const wtFile = `${PATH_DIR}/002-CP-WT-004/index.md`
+    manual.write(wtFile, manual.rec({
+      id: 'CP-WT-004', status: 'running', branch: 'path/cp-wt-004', base: installHead
+    }))
+    assert.ok(hasWitnessRefusal(manual.runCheck(), wtFile))
+    rmSync(join(manual.dir, `${PATH_DIR}/002-CP-WT-004`), { recursive: true, force: true })
+
+    // Bypass 2: committed numbered-prefix running record on main (--base).
+    const baseBeforeBypass = manual.git('rev-parse', 'HEAD')
+    const commitFile = `${PATH_DIR}/002-CP-COMMIT-005/index.md`
+    manual.write(commitFile, manual.rec({
+      id: 'CP-COMMIT-005', status: 'running', branch: 'path/cp-commit-005', base: baseBeforeBypass
+    }))
+    manual.runActive()
+    manual.git('add', '.')
+    manual.git('commit', '-m', 'attempt numbered registration on main')
+    assert.ok(hasWitnessRefusal(manual.runCheck(['--base', baseBeforeBypass]), commitFile))
+
+    // Bypass 3: path branch pointing at that numbered-prefix record on main is still not registered.
+    manual.git('checkout', '-b', 'path/cp-commit-005')
+    assert.ok(hasWitnessRefusal(manual.runCheck(['--base', 'main']), commitFile, /not registered as running on the trunk/))
+    manual.git('checkout', 'main')
+
+    // Bypass 4: promoting an existing numbered-prefix draft witness to running.
+    const promoFile = `${PATH_DIR}/002-CP-DRAFT-006/index.md`
+    manual.write(promoFile, manual.rec({
+      id: 'CP-DRAFT-006', status: 'running', branch: 'path/cp-draft-006', base: baseBeforeBypass
+    }))
+    assert.ok(hasWitnessRefusal(manual.runCheck(), promoFile))
+  } finally {
+    rmSync(manual.dir, { recursive: true, force: true })
+  }
+
+  // 2. pull-request registration transport:
+  const pr = mkRepo('pull-request')
+  try {
+    const base = pr.git('rev-parse', 'HEAD')
+    pr.git('checkout', '-b', 'register/cp-pr-007')
+    const prFile = `${PATH_DIR}/002-CP-PR-007/index.md`
+    pr.write(prFile, pr.rec({
+      id: 'CP-PR-007', status: 'running', branch: 'path/cp-pr-007', base
+    }))
+    pr.runActive()
+    pr.git('add', '.')
+    pr.git('commit', '-m', 'attempt numbered PR registration')
+    assert.ok(hasWitnessRefusal(pr.runCheck(['--base', 'main']), prFile))
+  } finally {
+    rmSync(pr.dir, { recursive: true, force: true })
+  }
 })

@@ -31,7 +31,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { applyPlan, defaultOptions, planInstall } from './cairn.mjs'
+import { applyPlan, defaultOptions, planInstall, readLock } from './cairn.mjs'
 
 const CHECK = 'tools/cairn-check.mjs'
 const TODAY = new Date().toISOString().slice(0, 10)
@@ -88,9 +88,16 @@ function summarise(verdict) {
   }
 }
 
+/** The bullet lines currently rendered inside the generated live view. */
+function activeLines(dir) {
+  const text = readFileSync(join(dir, 'project/coding-paths/ACTIVE.md'), 'utf8')
+  const match = text.match(/<!-- cairn:paths:begin -->\n([\s\S]*?)\n<!-- cairn:paths:end -->/)
+  return match ? match[1].split('\n').filter(Boolean) : []
+}
+
 /** Files under the project plane that a commit touched: the protocol's cost. */
 function protocolFiles(dir, commitId, projectRoot) {
-  return git(dir, 'diff-tree', '--no-commit-id', '--name-only', '-r', commitId)
+  return git(dir, 'diff-tree', '-c', '--no-commit-id', '--name-only', '-r', commitId)
     .split('\n').filter((f) => f.startsWith(`${projectRoot}/`) || f === 'cairn.lock.json')
 }
 
@@ -280,14 +287,14 @@ No.
 Candidate accepted for administrative closure and exact integration.
 `
 
-const journal = ({ subject, merged }) => `---
+const journal = ({ subject, merged, trunkBefore }) => `---
 type: Cairn Journal Entry
 title: ${PATH_ID} — the pilot's one constant, integrated
 timestamp: ${TODAY}T11:00:00Z
 cairn:
   path: ${PATH_ID}
   subject_commit: ${subject}
-  integration_commit: ${merged}
+  ${trunkBefore ? `trunk_before: ${trunkBefore}` : `integration_commit: ${merged}`}
   outcome: completed
 ---
 
@@ -305,7 +312,7 @@ export function runPilot({ transport = 'pull-request', keep = false } = {}) {
   const stage = (name, expectOk, commitId, extra = {}) => {
     const verdict = gate(dir, ...(extra.args ?? []))
     const files = commitId ? protocolFiles(dir, commitId, 'project') : []
-    stages.push({ name, ok: verdict.ok, blocking: verdict.blocking, advisory: verdict.advisory, protocolFiles: files })
+    stages.push({ name, ok: verdict.ok, blocking: verdict.blocking, advisory: verdict.advisory, active: activeLines(dir), protocolFiles: files })
     if (verdict.ok !== expectOk) {
       throw new Error(`pilot: at "${name}" the gate ${verdict.ok ? 'passed' : 'failed'} where it should ${expectOk ? 'pass' : 'fail'} — blocking: ${verdict.blocking.join(', ') || 'none'}`)
     }
@@ -316,6 +323,9 @@ export function runPilot({ transport = 'pull-request', keep = false } = {}) {
     applyPlan(planInstall({ ...defaultOptions(), profile: 'ci', transport, registrationTransport: transport }), dir)
     git(dir, 'init', '-q', '-b', 'main')
     const install = commit(dir, 'Install Cairn', ['-A'])
+    const lock = readLock(dir)
+    const provenance = { source: 'workspace-installer', release: lock.release, sourceCommit: lock.sourceCommit }
+    const installed = git(dir, 'ls-tree', '-r', '--name-only', install).split('\n').filter(Boolean).sort()
     git(dir, 'init', '-q', '--bare', remote)
     git(dir, 'remote', 'add', 'origin', remote)
     git(dir, 'push', '-q', '-u', 'origin', 'main')
@@ -389,26 +399,42 @@ export function runPilot({ transport = 'pull-request', keep = false } = {}) {
     stage('ready', true, administrative, { args: ['--base', 'origin/main'] })
     if (git(dir, 'rev-list', '--count', `${candidate}..HEAD`) !== '1') throw new Error('pilot: more than one commit after the candidate')
 
-    // 7. Integration: the merge (the forge's, simulated locally on pull-request),
-    //    then the integrating commit with `done` and the journal entry.
+    // 7. Integration: on manual-git the `--no-ff` merge itself carries `done`,
+    //    the live view and a non-circular journal entry; on pull-request the
+    //    merge lands the candidate and a separate trunk commit records `done`.
     git(dir, 'checkout', '-q', 'main')
-    git(dir, 'merge', '-q', '--no-ff', '--no-edit', BRANCH)
-    const merged = git(dir, 'rev-parse', 'HEAD')
+    const trunkBefore = git(dir, 'rev-parse', 'HEAD')
+    const manual = transport === 'manual-git'
+    git(dir, 'merge', '-q', '--no-ff', manual ? '--no-commit' : '--no-edit', BRANCH)
+    const preMerge = manual ? null : git(dir, 'rev-parse', 'HEAD')
     write(dir, RECORD, readFileSync(join(dir, RECORD), 'utf8').replace('  status: ready\n', '  status: done\n').replace('  resolution: null\n', '  resolution: completed\n'))
     node(dir, 'tools/cairn-active.mjs')
-    write(dir, `project/log/${TODAY}-${PATH_ID.toLowerCase()}.md`, journal({ subject: candidate, merged }))
-    const beforeDone = gate(dir)
-    if (!beforeDone.ok) throw new Error(`pilot: the integrating unit failed its gate — ${beforeDone.blocking.join(', ')}`)
+    write(dir, `project/log/${TODAY}-${PATH_ID.toLowerCase()}.md`, journal({ subject: candidate, ...(manual ? { trunkBefore } : { merged: preMerge }) }))
+    if (!manual) {
+      const beforeDone = gate(dir)
+      if (!beforeDone.ok) throw new Error(`pilot: the integrating unit failed its gate — ${beforeDone.blocking.join(', ')}`)
+    }
     const integrating = commit(dir, `Integrate ${PATH_ID}`, [RECORD, 'project/coding-paths/ACTIVE.md', `project/log/${TODAY}-${PATH_ID.toLowerCase()}.md`])
+    const merged = manual ? integrating : preMerge
     git(dir, 'push', '-q', 'origin', 'main')
     if (git(dir, 'merge-base', '--is-ancestor', candidate, 'origin/main') !== '') throw new Error('pilot: the candidate is not reachable from the remote trunk')
-    stage('done', true, integrating)
+    stage('done', true, integrating, manual ? { args: ['--base', trunkBefore] } : {})
 
     const distinct = new Set(stages.flatMap((s) => s.protocolFiles))
     return {
       transport,
       dir: keep ? dir : null,
+      provenance,
+      installed,
       stages,
+      closure: {
+        candidate,
+        administrative,
+        merged,
+        integrating,
+        closingFile: transport === 'manual-git' ? closingFile : null,
+        confirmations: 'scripted'
+      },
       perUnit: stages.find((s) => s.name === 'unit pushed').protocolFiles.length,
       lifecycle: distinct.size,
       files: [...distinct].sort()
@@ -424,10 +450,14 @@ export function runPilot({ transport = 'pull-request', keep = false } = {}) {
 function main(argv) {
   const transport = argv.includes('--transport') ? argv[argv.indexOf('--transport') + 1] : 'pull-request'
   const result = runPilot({ transport, keep: argv.includes('--keep') })
+  if (argv.includes('--json')) return console.log(JSON.stringify(result, null, 2))
   console.log(`cairn-pilot — install to done on ${transport}: green at every gate`)
+  console.log(`  provenance: ${result.provenance.source} · release ${result.provenance.release} · sourceCommit ${result.provenance.sourceCommit} · installed ${result.installed.length} file(s)`)
   for (const s of result.stages) {
-    console.log(`  ${s.name.padEnd(12)} ${s.ok ? 'OK' : 'FAIL'}${s.advisory.length ? ` (${s.advisory.join(', ')})` : ''}${s.protocolFiles.length ? ` — protocol files: ${s.protocolFiles.join(', ')}` : ''}`)
+    console.log(`  ${s.name.padEnd(12)} ${s.ok ? 'OK' : 'FAIL'}${s.advisory.length ? ` (${s.advisory.join(', ')})` : ''} — active: ${s.active.join('; ')}${s.protocolFiles.length ? ` — protocol files: ${s.protocolFiles.join(', ')}` : ''}`)
   }
+  console.log(`  closure: candidate ${result.closure.candidate} · administrative ${result.closure.administrative} · merged ${result.closure.merged} · integrating ${result.closure.integrating}${result.closure.closingFile ? ` · closingFile ${result.closure.closingFile}` : ''}`)
+  console.log(`  confirmations: ${result.closure.confirmations} (opening acceptance, review line, and closing decision are fixture text, not human input)`)
   console.log(`  one lightweight unit writes ${result.perUnit} protocol file(s); the whole lifecycle touches ${result.lifecycle}: ${result.files.join(', ')}`)
   if (result.dir) console.log(`  kept at ${result.dir}`)
 }

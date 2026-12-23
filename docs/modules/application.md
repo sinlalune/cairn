@@ -15,14 +15,14 @@ covers: dependency-free Node scripts that evaluate the protocol the
 | Tool | Does |
 | :-- | :-- |
 | `cairn-config.mjs` | validates `cairn.config.json` against `cairn-config.schema.json` before any rule runs; holds the two GitHub functions the post-mortem and the installer import, since it loads no configuration on import and the kit ships it |
-| `cairn-check.mjs` | the checker: every blocking and advisory rule, reported by exit code |
-| `cairn-active.mjs` | regenerates the live view of running paths and the roadmap register's state cells — a path's from its `status:`, dated from its journal entry when done; a milestone's from the paths its row names and the table under the heading ending with its short name — or checks the view is current, exiting 1 when it is not, and says a stale cell without refusing it, since neither closing commit may carry the register; reports a roadmap register still carrying the installer's row while any path is registered |
-| `cairn-audit.mjs` | scaffolds the closing review of one exact candidate: on `pull-request` the request's description, in the order the template gives, with the definition of done read item by item from the record, plain or boxed; on `manual-git` the closing record in the path folder. In both, the coherence section opens on the line naming its reader, carries under each of the first three questions what the tool can see — the decision records the diff touches, the running paths whose `writes:` meet this one's, the architecture pages changed with no record beside them — and asks a deferral for its file under the backlog |
-| `cairn-postmortem.mjs` | the mechanical half of a post-mortem; facts only, and no reading of it reaches an exit code |
+| `cairn-check.mjs` | the checker: every blocking and advisory rule, reported by exit code; discovers the two normative layouts ([paths](../../spec/reference/paths.md), [path template](../../spec/reference/path-template.md)) plus read-only `<digits>-CP-*/index.md` compatibility witness inputs for identity, collision, and integrity checks without admitting witnesses as new live registrations; compares append-only and relocated record blobs byte-for-byte and reports unreadable step records and required Markdown reads as `inconclusive` rather than masking mutations or emitting false orphans/passes |
+| `cairn-active.mjs` | regenerates the live view of running paths and the roadmap register's state cells — a path's from its `status:`, dated from its journal entry when done; a milestone's from the paths its row names and the table under the heading ending with its short name — or checks the view is current, exiting 1 when it is not, and says a stale cell without refusing it, since neither closing commit may carry the register; reports a roadmap register still carrying the installer's row while any path is registered; refuses to write on malformed/unreadable declarations or duplicate ids/branches to preserve existing single-identity requirements |
+| `cairn-audit.mjs` | scaffolds the closing review of one exact candidate: on `pull-request` the request's description, in the order the template gives, with the definition of done read item by item from the record, plain or boxed; on `manual-git` the closing record in the path folder (refusing read-only `<digits>-CP-*/` witness folders and malformed/unreadable declarations or duplicate ids/branches before writing, preserving existing requirements). In both, the coherence section opens on the line naming its reader, carries under each of the first three questions what the tool can see — the decision records the diff touches, the running paths whose `writes:` meet this one's, the architecture pages changed with no record beside them — and asks a deferral for its file under the backlog |
+| `cairn-postmortem.mjs` | the mechanical half of a post-mortem; facts only, and no reading of it reaches an exit code; reads the two normative layouts and read-only `<digits>-CP-*/index.md` compatibility witness inputs, preserving exact step bytes and surfacing unreadable files, malformed declarations, or duplicate ids/branches on stderr without throwing |
 | `cairn-rules.mjs` | regenerates the rule catalogue and the rule-to-requirement linkage on the [conformance page](../../spec/reference/conformance.md); this repository's, not installed |
 | `cairn.mjs` | the `cairn` command: `init` installs the thin kit, `status` reads the lock, `update` rewrites every pristine file and prints what the release changes in an edited one (`--take <path>` hands over the release's version of one), `adopt` turns a lock-less installation into one; the package's, not installed |
-| `cairn-pilot.mjs` | the greenfield pilot as a command: drives a throwaway repository from `init` to `done` on one transport — on `pull-request`, the registration too, through a `register/` branch and a merge that keeps its commit — green at every gate, and counts the protocol files each stage writes; this repository's, not installed |
-| `*.test.mjs` | the tools' own suite, run by `npm run cairn-test`: the pure half of every rule against `evaluate()`, and one adversarial fixture per blocking rule against a real installed repository |
+| `cairn-pilot.mjs` | the greenfield pilot as a command: drives a throwaway repository from `init` to `done` on one transport — on `pull-request`, the registration too, through a `register/` branch and a merge that keeps its commit — green at every gate, and reports provenance, installed inventory, live-view lines, closure commits, scripted confirmation marker, and protocol files written; this repository's, not installed |
+| `*.test.mjs` | the tools' own suite, run by `npm run cairn-test`: the pure half of every rule against `evaluate()`, and adversarial fixtures against real installed repositories |
 
 ## How the tools find the specification
 
@@ -294,6 +294,53 @@ reader, as this repository's does, and every blank in it is backticked, so
 the forge strips none as an HTML tag — a test asserts no bare one survives.
 The pilot's record writes its definition of done as a plain list;
 `cairn-audit` reads such a list as it reads a boxed one (ADR-042).
+
+The checker's path readers accept the two normative layouts — flat `CP-<id>.md`
+and folder `CP-<id>/index.md` ([paths](../../spec/reference/paths.md),
+[path template](../../spec/reference/path-template.md)) — and also read existing
+`<digits>-CP-*/index.md` records as read-only compatibility witness inputs only.
+Witnesses are checked for identity, duplicate-id/branch collisions, and record
+integrity across all four readers, never written or renamed, and never admitted
+as new live registrations under either `manual-git` or `pull-request`
+registration. Any permanent decision on keeping or retiring that witness layout
+belongs in a separate ADR outside this module note.
+
+[`cairn-pilot.test.mjs`](../../tools/cairn-pilot.test.mjs) also exercises offline
+update-through-closure fixtures built from the `1.2.0` tag
+(`d6183c084ada77f32ebfe34b062c2b4bbc0bc333`) via `git archive` (no network, no
+vendoring, installer unchanged). Both pristine and locally customized
+installations open an update path under `1.2.0` and run it through closure
+under the candidate checker, integrating on `manual-git` with
+`git merge --no-ff --no-commit` so `status: done`, the regenerated live view,
+and a non-circular journal entry (`trunk_before` instead of a self-SHA) land
+inside the merge commit itself, gated against the pre-merge trunk `--base` (and
+likewise in `cairn-pilot.mjs` for `manual-git` without changing `pull-request`
+semantics). An adverse check confirms a committed `manual-git` merge missing its
+journal entry is refused by `journal-entry`. Pre-update evaluation runs the
+candidate tools from a disposable copy of the repository because
+`tools/cairn-config.mjs` resolves `REPO` from `import.meta.url`.
+
+Observed baseline discrepancies in the unchanged current installer's update
+preview (recorded findings, not contract guarantees): `cairn.lock.json` is
+always rewritten though omitted from `action: 'write'`,
+`project/coding-paths/ACTIVE.md` appears under `action: 'keep'` with
+`reconcile: false` after registration even though `applyUpdate` runs
+`generateView()`, and a pristine `.claude/skills/<name>/SKILL.md` copy is
+overwritten independently when its `skills/<name>/SKILL.md` twin is kept with
+local edits. Updating from `1.2.0`'s stamped date (`2026-09-29`) to a newer
+commit date also rewrites pristine host index and module files whose
+`timestamp:` frontmatter follows `releaseDay()`. A separate fixture demonstrates
+an incompatible active-path hold between two explicit rule sets with no
+transition agreement: the hold is a procedural review decision made before
+writes, not an automated check enforced by the kit.
+
+Relevant reader, compatibility, and fixture suites:
+[`cairn-check.test.mjs`](../../tools/cairn-check.test.mjs),
+[`cairn-active.test.mjs`](../../tools/cairn-active.test.mjs),
+[`cairn-audit.test.mjs`](../../tools/cairn-audit.test.mjs),
+[`cairn-postmortem.test.mjs`](../../tools/cairn-postmortem.test.mjs),
+[`cairn-fixture.test.mjs`](../../tools/cairn-fixture.test.mjs), and
+[`cairn-pilot.test.mjs`](../../tools/cairn-pilot.test.mjs).
 
 ## Testing
 

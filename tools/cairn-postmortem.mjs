@@ -34,7 +34,7 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -43,11 +43,15 @@ import {
   TRUNK_BASE_CANDIDATES,
   TRUNK_BRANCH,
   closureFieldErrors,
+  duplicatePathIdentityFindings,
   gitOrNull,
+  gitRawOrNull,
   isAppendOnlyStepRecord,
   openingFromRecord,
+  pathRecordFiles,
   preservesAppendOnlyRecord,
-  readFrontmatter,
+  readFileState,
+  readPathDeclaration,
   recordFrontAt,
   recordHistory,
   recordShapes,
@@ -136,13 +140,16 @@ export function scopeReading({ recomputed, accepted }) {
  *  a rewrite. */
 export function stepsReading(steps = []) {
   if (steps.length === 0) return 'no step record of this path is committed'
-  const unreadable = steps.filter((step) => step.before == null)
-  const rewritten = steps.filter((step) => step.before != null &&
-    !preservesAppendOnlyRecord(step.before, step.after, Boolean(step.relocated)))
-  const kept = steps.length - unreadable.length - rewritten.length
+  const unreadableBefore = steps.filter((step) => step.before == null)
+  const unreadableAfter = steps.filter((step) => step.before != null && step.afterStatus === 'unreadable')
+  const rewritten = steps.filter((step) => step.before != null && step.afterStatus !== 'unreadable' &&
+    (step.afterStatus === 'missing' || step.after == null ||
+      !preservesAppendOnlyRecord(step.before, step.after, Boolean(step.relocated))))
+  const kept = steps.length - unreadableBefore.length - unreadableAfter.length - rewritten.length
   const notes = [
     rewritten.length ? `${rewritten.map((step) => step.file).join(', ')} no longer carries it as a prefix` : null,
-    unreadable.length ? `${unreadable.map((step) => step.file).join(', ')} has an adding blob this checkout cannot read` : null
+    unreadableBefore.length ? `${unreadableBefore.map((step) => step.file).join(', ')} has an adding blob this checkout cannot read` : null,
+    unreadableAfter.length ? `${unreadableAfter.map((step) => step.file).join(', ')} cannot be read from this checkout` : null
   ].filter(Boolean)
   return `${kept} of ${steps.length} preserve the blob that added them${notes.length ? `; ${notes.join('; ')}` : ''}`
 }
@@ -238,26 +245,10 @@ export async function readRequests({ token, slug, branch, request }) {
  *  that need one, which say so rather than asking the forge about a sentence. */
 const branchOf = (record) => record.front.branch ?? null
 
-/** Every path declaration, in either shape, in id order. */
+/** Every path declaration, discovered via the shared helper, in id order. */
 function pathRecords() {
   const dir = join(REPO, PATH_DIR)
-  if (!existsSync(dir)) return []
-  const records = []
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.name.startsWith('CP-')) continue
-    const rel = entry.isDirectory() ? `${entry.name}/index.md` : entry.name
-    if (!rel.endsWith('.md') || !existsSync(join(dir, rel))) continue
-    const text = readFileSync(join(dir, rel), 'utf8')
-    const front = metadataOf(readFrontmatter(text)?.data)
-    if (!front?.id) continue
-    records.push({
-      front,
-      text,
-      file: `${PATH_DIR}/${rel}`,
-      folder: entry.isDirectory() ? `${PATH_DIR}/${entry.name}` : null
-    })
-  }
-  return records.sort((a, b) => String(a.front.id).localeCompare(String(b.front.id)))
+  return pathRecordFiles(dir).map((file) => readPathDeclaration(dir, file))
 }
 
 /** The committed step records of a path, each with the blob that added it.
@@ -265,13 +256,14 @@ function pathRecords() {
  *  is left out rather than reported as unreadable. */
 function stepsOf(record) {
   if (!record.folder) return []
-  const dir = join(REPO, record.folder, 'steps')
-  if (!existsSync(dir)) return []
-  return readdirSync(dir, { withFileTypes: true })
-    // A folder under `steps/` matches the step-record shape as readily as a
-    // file does, and reading one as text throws where a reading must answer.
-    .filter((entry) => entry.isFile())
-    .map((entry) => `${record.folder}/steps/${entry.name}`)
+  const stepsDir = `${record.folder}/steps`
+  const dir = join(REPO, stepsDir)
+  const disk = existsSync(dir)
+    ? readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => `${stepsDir}/${entry.name}`)
+    : []
+  const committed = (gitOrNull(['ls-tree', '--name-only', 'HEAD', `${stepsDir}/`]) ?? '')
+    .split('\n').filter(Boolean)
+  return [...new Set([...disk, ...committed])]
     .filter(isAppendOnlyStepRecord)
     .sort()
     .map((file) => ({ file, origin: stepRecordOrigin(file) }))
@@ -281,12 +273,16 @@ function stepsOf(record) {
     // adding blob could not be found. A record Git has no commit for is not
     // yet a record with an adding blob; one Git has and cannot resolve is.
     .filter(({ file, origin }) => origin || Boolean(gitOrNull(['log', '--format=%H', '-1', '--', file])))
-    .map(({ file, origin }) => ({
-      file,
-      before: origin ? gitOrNull(['show', `${origin.commit}:${origin.file}`]) : null,
-      after: readFileSync(join(REPO, file), 'utf8'),
-      relocated: Boolean(origin && origin.file !== file)
-    }))
+    .map(({ file, origin }) => {
+      const afterState = readFileState(join(REPO, file))
+      return {
+        file,
+        before: origin ? gitRawOrNull(['show', `${origin.commit}:${origin.file}`]) : null,
+        after: afterState.status === 'ok' ? afterState.text : null,
+        afterStatus: afterState.status,
+        relocated: Boolean(origin && origin.file !== file)
+      }
+    })
 }
 
 async function readingsFor(record, forge, { detached, head }) {
@@ -380,7 +376,16 @@ async function main() {
   }
   const id = flag('--path')
   const branch = flag('--branch') ?? gitOrNull(['rev-parse', '--abbrev-ref', 'HEAD'])
-  const records = pathRecords()
+  const allRecords = pathRecords()
+  for (const record of allRecords) {
+    if (record.parseError) console.error(`cairn-postmortem — invalid path declaration: ${record.file}: ${record.parseError}`)
+  }
+  for (const error of duplicatePathIdentityFindings(allRecords)) {
+    console.error(`cairn-postmortem — duplicate path identity: ${error}`)
+  }
+  const records = allRecords
+    .filter((record) => record.front?.id)
+    .sort((a, b) => String(a.front.id).localeCompare(String(b.front.id)))
   const onTrunk = !id && branch === TRUNK_BRANCH
   const base = flag('--base') ?? 'HEAD^'
   const named = id

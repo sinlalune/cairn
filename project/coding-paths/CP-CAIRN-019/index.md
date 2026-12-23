@@ -7,13 +7,13 @@ timestamp: 2026-12-23T00:00:00Z
 cairn:
   id: CP-CAIRN-019
   route: full
-  status: running
-  current_step: S01
+  status: ready
+  current_step: S07
   base_commit: 8e38d98ccfd5f87d57c1ee500396020ca7390b27
   branch: path/cp-cairn-019
   assigned_writer: cairn-unit
   depends_on: []
-  subject_commit: null
+  subject_commit: 8117763ccf69a4977d6e72acd5e5c5589e4899f2
   resolution: null
   writes:
     - tools/cairn-check.mjs
@@ -123,22 +123,28 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-23 (`Accepter ce pé
 
 ## Steps
 
-- **S01** — not started; registered on `main`, awaiting first unit on `path/cp-cairn-019`.
+- **[S01](./steps/S01.md)** — reproducible 1.2 correction baseline — COMPLETE
+- **[S02](./steps/S02.md)** — cross-reader compatibility and integrity hardening — COMPLETE
+- **[S03](./steps/S03.md)** — exact record bytes, non-masking unreadable findings, and malformed-declaration guards — COMPLETE
+- **[S04](./steps/S04.md)** — blocking inconclusive reporting for unreadable required markdown reads — COMPLETE
+- **[S05](./steps/S05.md)** — fictional 1.2.0 update-through-closure fixtures and hold boundary — COMPLETE
+- **[S06](./steps/S06.md)** — manual-git integration merge fidelity and pre-merge trunk gating — COMPLETE
+- **[S07](./steps/S07.md)** — separate witness discovery from live registration and tighten application module note — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 8e38d98ccfd5f87d57c1ee500396020ca7390b27 — origin/main at registration
-unit   : 0
+commit : 8117763ccf69a4977d6e72acd5e5c5589e4899f2 — S07 candidate C on origin/path/cp-cairn-019
+unit   : 07
 base   : 8e38d98ccfd5f87d57c1ee500396020ca7390b27
 trunk  : 8e38d98ccfd5f87d57c1ee500396020ca7390b27
 ```
 
 ### Next action
 
-Start S01 with `cairn-unit` in the dedicated `path/cp-cairn-019` worktree.
+Stop before renewed closure, pull request, or merge; await owner review of CP-CAIRN-019 through S07 (and any separate ADR decision on keeping or retiring `<digits>-CP-*/index.md` as a read-only compatibility witness layout).
 
 ### Blockers
 

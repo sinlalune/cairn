@@ -184,6 +184,40 @@ test('the advisory reaches the command\'s output in a real installed repository'
   }
 })
 
+test('mixed tree lists flat, folder, and trial records and refuses duplicate identities without writing', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-active-mixed-'))
+  try {
+    applyPlan(planInstall(defaultOptions()), dir)
+    const base = 'a'.repeat(40)
+    const record = (id) => `---\ntitle: ${id} — sample\ncairn:\n  id: ${id}\n  status: running\n  branch: path/${id.toLowerCase()}\n  base_commit: ${base}\n---\n\n# ${id}\n`
+    const write = (rel, text) => {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true })
+      writeFileSync(join(dir, rel), text, 'utf8')
+    }
+    const trialPath = 'project/coding-paths/001-CP-TRIAL-003/index.md'
+    const trialText = record('CP-TRIAL-003')
+    write('project/coding-paths/CP-LEGACY-001.md', record('CP-LEGACY-001'))
+    write('project/coding-paths/CP-STD-002/index.md', record('CP-STD-002'))
+    write(trialPath, trialText)
+
+    const run = (...args) => execFileSync(process.execPath, ['tools/cairn-active.mjs', ...args], { cwd: dir, encoding: 'utf8', stdio: 'pipe' })
+    run()
+    const view = join(dir, 'project/coding-paths/ACTIVE.md')
+    const rendered = readFileSync(view, 'utf8')
+    assert.ok(rendered.includes('**CP-LEGACY-001**'))
+    assert.ok(rendered.includes('**CP-STD-002**'))
+    assert.ok(rendered.includes('**CP-TRIAL-003**'))
+    assert.equal(readFileSync(join(dir, trialPath), 'utf8'), trialText, 'trial record stays untouched')
+
+    // Duplicate identity refuses before rewriting ACTIVE.md.
+    write('project/coding-paths/CP-LEGACY-001/index.md', record('CP-LEGACY-001').replace('sample', 'shadow'))
+    assert.throws(() => run(), (error) => error.status === 1 && /duplicate path identity: id "CP-LEGACY-001"/.test(error.stderr))
+    assert.equal(readFileSync(view, 'utf8'), rendered, 'ACTIVE.md is untouched on duplicate error')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 /**
  * ADR-031 decision 2: the register's state cells are the records', never
  * typed. A milestone counts the paths its row names and the table headed with
@@ -272,6 +306,31 @@ test('cairn-active writes the register\'s cells and --check reports a stale one'
     run()
     assert.equal(readFileSync(register, 'utf8'), before)
     assert.match(run('--check'), /already current/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('cairn-active refuses malformed declarations before rewriting ACTIVE.md', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-active-malformed-'))
+  try {
+    applyPlan(planInstall(defaultOptions()), dir)
+    const active = join(dir, 'project/coding-paths/ACTIVE.md')
+    const before = readFileSync(active, 'utf8')
+    const bad = join(dir, 'project/coding-paths/CP-BAD-001/index.md')
+    mkdirSync(dirname(bad), { recursive: true })
+    writeFileSync(bad, '# missing frontmatter\n', 'utf8')
+    assert.throws(
+      () => execFileSync(process.execPath, ['tools/cairn-active.mjs'], { cwd: dir, encoding: 'utf8', stdio: 'pipe' }),
+      (error) => error.status === 1 && /invalid path declaration.*CP-BAD-001\/index\.md/.test(error.stderr)
+    )
+    // Malformed declaration refuses before rewriting ACTIVE.md (including empty cairn: block).
+    writeFileSync(bad, '---\ntitle: bad\ncairn:\n---\n', 'utf8')
+    assert.throws(
+      () => execFileSync(process.execPath, ['tools/cairn-active.mjs'], { cwd: dir, encoding: 'utf8', stdio: 'pipe' }),
+      (error) => error.status === 1 && /invalid path declaration.*CP-BAD-001\/index\.md/.test(error.stderr)
+    )
+    assert.equal(readFileSync(active, 'utf8'), before, 'ACTIVE.md must not be rewritten on empty metadata block')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
