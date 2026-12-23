@@ -234,8 +234,10 @@ for (const transport of ['pull-request', 'manual-git']) {
     for (const key of ['candidate', 'administrative', 'merged', 'integrating']) {
       assert.match(result.closure[key], /^[0-9a-f]{40}$/, `closure.${key} is a commit SHA`)
     }
-    if (transport === 'manual-git') assert.equal(result.closure.closingFile, `project/coding-paths/CP-PILOT-001/closing-${result.closure.candidate}.md`)
-    else assert.equal(result.closure.closingFile, null)
+    if (transport === 'manual-git') {
+      assert.equal(result.closure.closingFile, `project/coding-paths/CP-PILOT-001/closing-${result.closure.candidate}.md`)
+      assert.equal(result.closure.integrating, result.closure.merged, 'manual-git integration commit is the merge itself')
+    } else assert.equal(result.closure.closingFile, null)
   })
 }
 
@@ -323,16 +325,32 @@ for (const customize of [false, true]) {
       commit(dir, `Close ${id} candidate ${candidate.slice(0, 7)}`, [recordPath, 'project/coding-paths/ACTIVE.md', closingPath])
       git(dir, 'push', '-q', 'origin', branch)
 
+      const admin = git(dir, 'rev-parse', branch)
       git(dir, 'checkout', '-q', 'main')
-      git(dir, 'merge', '-q', '--no-ff', '--no-edit', branch)
-      const merged = git(dir, 'rev-parse', 'HEAD')
+      const trunkBefore = git(dir, 'rev-parse', 'HEAD')
+      if (!customize) {
+        git(dir, 'checkout', '-q', '--detach', trunkBefore)
+        git(dir, 'merge', '-q', '--no-ff', '--no-commit', branch)
+        write(dir, recordPath, readFileSync(join(dir, recordPath), 'utf8').replace('  status: ready\n', '  status: done\n').replace('  resolution: null\n', '  resolution: completed\n'))
+        runNode(dir, 'tools/cairn-active.mjs')
+        const badMerge = commit(dir, `Integrate ${id} without journal`, [recordPath, 'project/coding-paths/ACTIVE.md'])
+        const refused = gate(dir, 'tools/cairn-check.mjs', '--base', trunkBefore)
+        assert.equal(refused.ok, false, 'missing journal entry in committed manual-git merge must be refused')
+        assert.ok(refused.blocking.includes('journal-entry'), `expected journal-entry blocking finding, got: ${refused.blocking.join(', ')}`)
+        assert.deepEqual(git(dir, 'rev-list', '--parents', '-n', '1', badMerge).split(' ').slice(1), [trunkBefore, admin])
+        git(dir, 'checkout', '-q', 'main')
+      }
+      git(dir, 'merge', '-q', '--no-ff', '--no-commit', branch)
       write(dir, recordPath, readFileSync(join(dir, recordPath), 'utf8').replace('  status: ready\n', '  status: done\n').replace('  resolution: null\n', '  resolution: completed\n'))
       runNode(dir, 'tools/cairn-active.mjs')
       const journalPath = `project/log/${TODAY}-${id.toLowerCase()}.md`
-      write(dir, journalPath, `---\ntype: Cairn Journal Entry\ntitle: ${id} — integrated\ntimestamp: ${TODAY}T11:00:00Z\ncairn:\n  path: ${id}\n  subject_commit: ${candidate}\n  integration_commit: ${merged}\n  outcome: completed\n---\n\n# ${id} — integrated\n\nScripted fixture closure (\`confirmations: scripted\`).\n`)
-      assert.deepEqual(gate(dir, 'tools/cairn-check.mjs'), { ok: true, blocking: [] }, 'candidate checker passes at done integration')
+      write(dir, journalPath, `---\ntype: Cairn Journal Entry\ntitle: ${id} — integrated\ntimestamp: ${TODAY}T11:00:00Z\ncairn:\n  path: ${id}\n  subject_commit: ${candidate}\n  trunk_before: ${trunkBefore}\n  outcome: completed\n---\n\n# ${id} — integrated\n\nScripted fixture closure (\`confirmations: scripted\`).\n`)
       runNode(dir, 'tools/cairn-active.mjs', '--check')
-      commit(dir, `Integrate ${id}`, [recordPath, 'project/coding-paths/ACTIVE.md', journalPath])
+      const merged = commit(dir, `Integrate ${id}`, [recordPath, 'project/coding-paths/ACTIVE.md', journalPath])
+      assert.deepEqual(git(dir, 'rev-list', '--parents', '-n', '1', merged).split(' ').slice(1), [trunkBefore, admin], 'integration merge has pre-merge trunk and administrative commit as exact parents')
+      const mergeFiles = git(dir, 'diff-tree', '-c', '--no-commit-id', '--name-only', '-r', merged).split('\n')
+      assert.deepEqual(mergeFiles.sort(), [recordPath, 'project/coding-paths/ACTIVE.md', journalPath].sort(), 'integration merge itself modifies only record, ACTIVE.md, and journal')
+      assert.deepEqual(gate(dir, 'tools/cairn-check.mjs', '--base', trunkBefore), { ok: true, blocking: [] }, 'candidate checker passes committed integration against pre-merge trunk')
       git(dir, 'push', '-q', 'origin', 'main')
       assert.equal(git(dir, 'merge-base', '--is-ancestor', candidate, 'origin/main'), '')
       assert.match(readFileSync(join(dir, 'project/coding-paths/ACTIVE.md'), 'utf8'), /\(no live path\)/)

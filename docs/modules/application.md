@@ -299,7 +299,13 @@ The pilot's record writes its definition of done as a plain list;
 built from the `1.2.0` tag (`d6183c084ada77f32ebfe34b062c2b4bbc0bc333`) via
 `git archive` (no network, no vendoring, installer unchanged). Both pristine
 and locally customized installations open an update path under `1.2.0` and run
-it through closure under the candidate checker. Pre-update evaluation runs the
+it through closure under the candidate checker, integrating on `manual-git`
+with `git merge --no-ff --no-commit` so `status: done`, the regenerated live
+view, and a non-circular journal entry (`trunk_before` instead of a self-SHA)
+land inside the merge commit itself, gated against the pre-merge trunk
+`--base` (and likewise in `cairn-pilot.mjs` for `manual-git` without changing
+`pull-request` semantics). An adverse check confirms a committed `manual-git`
+merge missing its journal entry is refused by `journal-entry`. Pre-update evaluation runs the
 candidate tools from a disposable copy of the repository because
 `tools/cairn-config.mjs` resolves `REPO` from `import.meta.url`. Observed
 preview-versus-actual discrepancies in the current installer: `cairn.lock.json`

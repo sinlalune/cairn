@@ -97,7 +97,7 @@ function activeLines(dir) {
 
 /** Files under the project plane that a commit touched: the protocol's cost. */
 function protocolFiles(dir, commitId, projectRoot) {
-  return git(dir, 'diff-tree', '--no-commit-id', '--name-only', '-r', commitId)
+  return git(dir, 'diff-tree', '-c', '--no-commit-id', '--name-only', '-r', commitId)
     .split('\n').filter((f) => f.startsWith(`${projectRoot}/`) || f === 'cairn.lock.json')
 }
 
@@ -287,14 +287,14 @@ No.
 Candidate accepted for administrative closure and exact integration.
 `
 
-const journal = ({ subject, merged }) => `---
+const journal = ({ subject, merged, trunkBefore }) => `---
 type: Cairn Journal Entry
 title: ${PATH_ID} — the pilot's one constant, integrated
 timestamp: ${TODAY}T11:00:00Z
 cairn:
   path: ${PATH_ID}
   subject_commit: ${subject}
-  integration_commit: ${merged}
+  ${trunkBefore ? `trunk_before: ${trunkBefore}` : `integration_commit: ${merged}`}
   outcome: completed
 ---
 
@@ -399,20 +399,26 @@ export function runPilot({ transport = 'pull-request', keep = false } = {}) {
     stage('ready', true, administrative, { args: ['--base', 'origin/main'] })
     if (git(dir, 'rev-list', '--count', `${candidate}..HEAD`) !== '1') throw new Error('pilot: more than one commit after the candidate')
 
-    // 7. Integration: the merge (the forge's, simulated locally on pull-request),
-    //    then the integrating commit with `done` and the journal entry.
+    // 7. Integration: on manual-git the `--no-ff` merge itself carries `done`,
+    //    the live view and a non-circular journal entry; on pull-request the
+    //    merge lands the candidate and a separate trunk commit records `done`.
     git(dir, 'checkout', '-q', 'main')
-    git(dir, 'merge', '-q', '--no-ff', '--no-edit', BRANCH)
-    const merged = git(dir, 'rev-parse', 'HEAD')
+    const trunkBefore = git(dir, 'rev-parse', 'HEAD')
+    const manual = transport === 'manual-git'
+    git(dir, 'merge', '-q', '--no-ff', manual ? '--no-commit' : '--no-edit', BRANCH)
+    const preMerge = manual ? null : git(dir, 'rev-parse', 'HEAD')
     write(dir, RECORD, readFileSync(join(dir, RECORD), 'utf8').replace('  status: ready\n', '  status: done\n').replace('  resolution: null\n', '  resolution: completed\n'))
     node(dir, 'tools/cairn-active.mjs')
-    write(dir, `project/log/${TODAY}-${PATH_ID.toLowerCase()}.md`, journal({ subject: candidate, merged }))
-    const beforeDone = gate(dir)
-    if (!beforeDone.ok) throw new Error(`pilot: the integrating unit failed its gate — ${beforeDone.blocking.join(', ')}`)
+    write(dir, `project/log/${TODAY}-${PATH_ID.toLowerCase()}.md`, journal({ subject: candidate, ...(manual ? { trunkBefore } : { merged: preMerge }) }))
+    if (!manual) {
+      const beforeDone = gate(dir)
+      if (!beforeDone.ok) throw new Error(`pilot: the integrating unit failed its gate — ${beforeDone.blocking.join(', ')}`)
+    }
     const integrating = commit(dir, `Integrate ${PATH_ID}`, [RECORD, 'project/coding-paths/ACTIVE.md', `project/log/${TODAY}-${PATH_ID.toLowerCase()}.md`])
+    const merged = manual ? integrating : preMerge
     git(dir, 'push', '-q', 'origin', 'main')
     if (git(dir, 'merge-base', '--is-ancestor', candidate, 'origin/main') !== '') throw new Error('pilot: the candidate is not reachable from the remote trunk')
-    stage('done', true, integrating)
+    stage('done', true, integrating, manual ? { args: ['--base', trunkBefore] } : {})
 
     const distinct = new Set(stages.flatMap((s) => s.protocolFiles))
     return {

@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-019
   route: full
   status: running
-  current_step: S05
+  current_step: S06
   base_commit: 8e38d98ccfd5f87d57c1ee500396020ca7390b27
   branch: path/cp-cairn-019
   assigned_writer: cairn-unit
@@ -128,21 +128,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-23 (`Accepter ce pé
 - **[S03](./steps/S03.md)** — exact record bytes, non-masking unreadable findings, and malformed-declaration guards — COMPLETE
 - **[S04](./steps/S04.md)** — blocking inconclusive reporting for unreadable required markdown reads — COMPLETE
 - **[S05](./steps/S05.md)** — fictional 1.2.0 update-through-closure fixtures and hold boundary — COMPLETE
+- **[S06](./steps/S06.md)** — manual-git integration merge fidelity and pre-merge trunk gating — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : dbdda33baad7e9a8b74e9851cbc6b89b2b3096f3 — S04 commit on origin/path/cp-cairn-019
-unit   : 05
+commit : 4676d838efc6f15104bddc59ca8f948186004c49 — S05 commit on origin/path/cp-cairn-019
+unit   : 06
 base   : 8e38d98ccfd5f87d57c1ee500396020ca7390b27
 trunk  : 8e38d98ccfd5f87d57c1ee500396020ca7390b27
 ```
 
 ### Next action
 
-Run closure readiness check for CP-CAIRN-019 (all Definition of done items S01–S05 are implemented and verified) and wait for owner review before any `cairn-close` step.
+Run closure readiness check for CP-CAIRN-019 (all Definition of done items S01–S06 are implemented and verified) and wait for owner review before any `cairn-close` step.
 
 ### Blockers
 
