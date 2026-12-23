@@ -7,13 +7,13 @@ timestamp: 2026-12-23T00:00:00Z
 cairn:
   id: CP-CAIRN-019
   route: full
-  status: running
+  status: ready
   current_step: S07
   base_commit: 8e38d98ccfd5f87d57c1ee500396020ca7390b27
   branch: path/cp-cairn-019
   assigned_writer: cairn-unit
   depends_on: []
-  subject_commit: null
+  subject_commit: 8117763ccf69a4977d6e72acd5e5c5589e4899f2
   resolution: null
   writes:
     - tools/cairn-check.mjs
@@ -136,7 +136,7 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-23 (`Accepter ce pé
 ### Checkpoint
 
 ```text
-commit : 48ea6d29e00e76b574a39ccf08e8370cd7ae55f0 — S06 commit on origin/path/cp-cairn-019
+commit : 8117763ccf69a4977d6e72acd5e5c5589e4899f2 — S07 candidate C on origin/path/cp-cairn-019
 unit   : 07
 base   : 8e38d98ccfd5f87d57c1ee500396020ca7390b27
 trunk  : 8e38d98ccfd5f87d57c1ee500396020ca7390b27
