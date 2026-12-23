@@ -123,22 +123,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-23 (`Accepter ce pé
 
 ## Steps
 
-- **S01** — not started; registered on `main`, awaiting first unit on `path/cp-cairn-019`.
+- **[S01](./steps/S01.md)** — reproducible 1.2 correction baseline — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 8e38d98ccfd5f87d57c1ee500396020ca7390b27 — origin/main at registration
-unit   : 0
+commit : 88912f69b95ae7d2a5609a52114e4efd21293a72 — registration commit on origin/main and origin/path/cp-cairn-019
+unit   : 01
 base   : 8e38d98ccfd5f87d57c1ee500396020ca7390b27
 trunk  : 8e38d98ccfd5f87d57c1ee500396020ca7390b27
 ```
 
 ### Next action
 
-Start S01 with `cairn-unit` in the dedicated `path/cp-cairn-019` worktree.
+Start S02: cross-reader compatibility (checker, live view, audit, postmortem) across flat, folder, and read-only numbered-prefix path records, including collision and unreadable-record handling, on `path/cp-cairn-019`.
 
 ### Blockers
 

@@ -31,7 +31,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { applyPlan, defaultOptions, planInstall } from './cairn.mjs'
+import { applyPlan, defaultOptions, planInstall, readLock } from './cairn.mjs'
 
 const CHECK = 'tools/cairn-check.mjs'
 const TODAY = new Date().toISOString().slice(0, 10)
@@ -86,6 +86,13 @@ function summarise(verdict) {
     blocking: findings.filter((f) => f.level === 'blocking').map((f) => f.rule),
     advisory: findings.filter((f) => f.level === 'advisory').map((f) => f.rule)
   }
+}
+
+/** The bullet lines currently rendered inside the generated live view. */
+function activeLines(dir) {
+  const text = readFileSync(join(dir, 'project/coding-paths/ACTIVE.md'), 'utf8')
+  const match = text.match(/<!-- cairn:paths:begin -->\n([\s\S]*?)\n<!-- cairn:paths:end -->/)
+  return match ? match[1].split('\n').filter(Boolean) : []
 }
 
 /** Files under the project plane that a commit touched: the protocol's cost. */
@@ -305,7 +312,7 @@ export function runPilot({ transport = 'pull-request', keep = false } = {}) {
   const stage = (name, expectOk, commitId, extra = {}) => {
     const verdict = gate(dir, ...(extra.args ?? []))
     const files = commitId ? protocolFiles(dir, commitId, 'project') : []
-    stages.push({ name, ok: verdict.ok, blocking: verdict.blocking, advisory: verdict.advisory, protocolFiles: files })
+    stages.push({ name, ok: verdict.ok, blocking: verdict.blocking, advisory: verdict.advisory, active: activeLines(dir), protocolFiles: files })
     if (verdict.ok !== expectOk) {
       throw new Error(`pilot: at "${name}" the gate ${verdict.ok ? 'passed' : 'failed'} where it should ${expectOk ? 'pass' : 'fail'} — blocking: ${verdict.blocking.join(', ') || 'none'}`)
     }
@@ -316,6 +323,9 @@ export function runPilot({ transport = 'pull-request', keep = false } = {}) {
     applyPlan(planInstall({ ...defaultOptions(), profile: 'ci', transport, registrationTransport: transport }), dir)
     git(dir, 'init', '-q', '-b', 'main')
     const install = commit(dir, 'Install Cairn', ['-A'])
+    const lock = readLock(dir)
+    const provenance = { source: 'workspace-installer', release: lock.release, sourceCommit: lock.sourceCommit }
+    const installed = git(dir, 'ls-tree', '-r', '--name-only', install).split('\n').filter(Boolean).sort()
     git(dir, 'init', '-q', '--bare', remote)
     git(dir, 'remote', 'add', 'origin', remote)
     git(dir, 'push', '-q', '-u', 'origin', 'main')
@@ -408,7 +418,17 @@ export function runPilot({ transport = 'pull-request', keep = false } = {}) {
     return {
       transport,
       dir: keep ? dir : null,
+      provenance,
+      installed,
       stages,
+      closure: {
+        candidate,
+        administrative,
+        merged,
+        integrating,
+        closingFile: transport === 'manual-git' ? closingFile : null,
+        confirmations: 'scripted'
+      },
       perUnit: stages.find((s) => s.name === 'unit pushed').protocolFiles.length,
       lifecycle: distinct.size,
       files: [...distinct].sort()
@@ -424,10 +444,14 @@ export function runPilot({ transport = 'pull-request', keep = false } = {}) {
 function main(argv) {
   const transport = argv.includes('--transport') ? argv[argv.indexOf('--transport') + 1] : 'pull-request'
   const result = runPilot({ transport, keep: argv.includes('--keep') })
+  if (argv.includes('--json')) return console.log(JSON.stringify(result, null, 2))
   console.log(`cairn-pilot — install to done on ${transport}: green at every gate`)
+  console.log(`  provenance: ${result.provenance.source} · release ${result.provenance.release} · sourceCommit ${result.provenance.sourceCommit} · installed ${result.installed.length} file(s)`)
   for (const s of result.stages) {
-    console.log(`  ${s.name.padEnd(12)} ${s.ok ? 'OK' : 'FAIL'}${s.advisory.length ? ` (${s.advisory.join(', ')})` : ''}${s.protocolFiles.length ? ` — protocol files: ${s.protocolFiles.join(', ')}` : ''}`)
+    console.log(`  ${s.name.padEnd(12)} ${s.ok ? 'OK' : 'FAIL'}${s.advisory.length ? ` (${s.advisory.join(', ')})` : ''} — active: ${s.active.join('; ')}${s.protocolFiles.length ? ` — protocol files: ${s.protocolFiles.join(', ')}` : ''}`)
   }
+  console.log(`  closure: candidate ${result.closure.candidate} · administrative ${result.closure.administrative} · merged ${result.closure.merged} · integrating ${result.closure.integrating}${result.closure.closingFile ? ` · closingFile ${result.closure.closingFile}` : ''}`)
+  console.log(`  confirmations: ${result.closure.confirmations} (opening acceptance, review line, and closing decision are fixture text, not human input)`)
   console.log(`  one lightweight unit writes ${result.perUnit} protocol file(s); the whole lifecycle touches ${result.lifecycle}: ${result.files.join(', ')}`)
   if (result.dir) console.log(`  kept at ${result.dir}`)
 }
