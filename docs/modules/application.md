@@ -86,11 +86,15 @@ the live-view generator marks each live path unblocked or names what it waits
 on.
 
 **What it reads of an integration.** From the same range: the commit in which a
-record reached `done`; whether that commit is a merge object carrying the edit,
-refused on `pull-request` integration alone, the `--no-ff` merge being the
-integrating unit on `manual-git`; and whether the `ready` the branch declared
-is behind it, read from any parent of the arrival — a merge has two and an
-octopus more, and the declaration may sit on any (ADR-027).
+record reached `done`; its isolated closure delta (the single commit's diff,
+the working tree changes, or on `manual-git` the delta above the clean merge
+tree), restricted to that path's closure surface; its declaration fields against
+the `ready` record via `closureFieldErrors` (plus unchanged `subject_commit`
+once declared at `ready`); whether that commit is a merge object carrying the
+edit, refused on `pull-request` integration alone, the `--no-ff` merge being
+the integrating unit on `manual-git`; and whether the `ready` the branch
+declared is behind it, read from any parent of the arrival — a merge has two
+and an octopus more, and the declaration may sit on any (ADR-027).
 
 **The comparison every other rule inherits.** `comparison` judges the base the
 run was given before any changed-file rule reads it. A base that does not

@@ -2057,6 +2057,55 @@ export function evaluate({
     }
   }
 
+  for (const path of arrivingDone) {
+    const integration = integrationOf.get(path.file)
+    if (pullRequest && integration?.merge) continue
+    const id = String(path.front?.id ?? '')
+    const legacy = migrationExempt.has(id)
+    const record = pullRequest ? null : (closureFor?.(id, path.front.subject_commit) ?? null)
+    const allowed = closureAllowedFiles(path, record)
+    if (integration?.closureFiles === null) {
+      add(legacy ? 'advisory' : 'blocking', 'acceptance',
+        `${path.file}: cannot isolate the closure delta for ${integration.commit ?? 'this change'} — record done as a plain commit or a 2-parent manual-git merge so the closure surface can be verified`,
+        legacy ? undefined : 'inconclusive')
+    } else {
+      const filesToCheck = !onPath && branch !== TRUNK_BRANCH && integration?.commit
+        ? [...new Set([...(integration.closureFiles ?? []), ...stateChanged])]
+        : (integration?.closureFiles ?? [])
+      const forbidden = filesToCheck.filter((file) => !allowed(file))
+      if (forbidden.length > 0) {
+        add(legacy ? 'advisory' : 'blocking', 'acceptance',
+          `${path.file}: closure changes files outside the closure surface: ${forbidden.join(', ')} — restore those files and record done with only this path's record, ${ACTIVE_FILE}, its new journal entry${pullRequest ? '' : ', and its closing record'}`)
+      }
+    }
+    if (!onPath && branch !== TRUNK_BRANCH && integration?.commit &&
+        (integration.isHead === false || integration.parentIsBase === false)) {
+      add(legacy ? 'advisory' : 'blocking', 'acceptance',
+        `${path.file}: closure branch must carry only the single commit ${integration.commit} declaring done directly on the base — remove extra commits before or after the done commit`)
+    }
+    const before = integration?.closureBefore ?? previousOf(path.file)
+    const targets = [integration?.closureAfter, path.front].filter(Boolean)
+    const seenTargets = new Set()
+    for (const target of targets) {
+      const key = JSON.stringify(target)
+      if (seenTargets.has(key)) continue
+      seenTargets.add(key)
+      for (const error of closureFieldErrors(before, target)) {
+        add(legacy ? 'advisory' : 'blocking', 'acceptance', `${path.file}: ${error}`)
+      }
+      if (isObjectId(before?.subject_commit) && target?.subject_commit !== before.subject_commit) {
+        add(legacy ? 'advisory' : 'blocking', 'acceptance',
+          `${path.file}: closure changed \`subject_commit\`, which acceptance was measured against — restore it to the accepted candidate commit when declaring done`)
+      }
+    }
+    if (!legacy && integration?.openingBefore !== undefined && openingRecordFor) {
+      if (JSON.stringify(integration.openingBefore) !== JSON.stringify(openingRecordFor(id) ?? null)) {
+        add('blocking', 'acceptance',
+          `${path.file}: closure changed \`## Opening acceptance\`, which binds the accepted scope — restore the opening acceptance block before declaring done`)
+      }
+    }
+  }
+
   for (const path of paths) {
     if (stateChanged.includes(path.file)) {
       const previous = previousOf(path.file)
@@ -2439,7 +2488,7 @@ export function evaluate({
       // A record carrying no acceptance yet — a draft, or a registration
       // landing in this same change — is bound to nothing YET. That is only a
       // fault once the path is closing, which is where the rule always asked.
-      if (closing) {
+      if (closing || arrivingDone.includes(path)) {
         add(exempt ? 'advisory' : 'blocking', 'scope-digest',
           `the opening acceptance for ${id} carries no scope_digest${exempt ? ' (grandfathered: this path predates the rule)' : ' — a scope accepted without a digest is bound to nothing; compute it with \`cairn-check --scope-digest <record>#definition-of-done\` and record it in a fresh acceptance naming the one it supersedes'}`)
       }
@@ -2876,19 +2925,30 @@ export function recordHistory(range, shapes, firstParent = false) {
  *  than a resolved id: a range is walked as `c` and `c^`, which are two names
  *  for one commit, and callers pass `HEAD` and `<sha>^` unresolved. Git objects
  *  do not change under a run, so the only cost of the weaker key is a miss. */
+const TEXT_AT = new Map()
 const FRONT_AT = new Map()
+function recordTextAt(commit, shapes) {
+  if (!commit) return null
+  const key = `${commit}\u0000${shapes.join('\u0000')}`
+  if (TEXT_AT.has(key)) return TEXT_AT.get(key)
+  let text = null
+  for (const shape of shapes) {
+    const found = gitOrNull(['show', `${commit}:${shape}`])
+    if (found != null) {
+      text = found
+      break
+    }
+  }
+  TEXT_AT.set(key, text)
+  return text
+}
+
 export function recordFrontAt(commit, shapes) {
   if (!commit) return null
   const key = `${commit}\u0000${shapes.join('\u0000')}`
   if (FRONT_AT.has(key)) return FRONT_AT.get(key)
-  let front = null
-  for (const shape of shapes) {
-    const text = gitOrNull(['show', `${commit}:${shape}`])
-    if (text != null) {
-      front = metadataOf(readFrontmatter(text)?.data)
-      break
-    }
-  }
+  const text = recordTextAt(commit, shapes)
+  const front = text != null ? metadataOf(readFrontmatter(text)?.data) : null
   FRONT_AT.set(key, front)
   return front
 }
@@ -2921,16 +2981,51 @@ export function recordFrontAt(commit, shapes) {
  * and the shape is read by the run that does see it: the integrating request's,
  * which compares the trunk with the commit that would land.
  */
+function closureDeltaFiles(commit, parents) {
+  const raw = gitRaw(['status', '--porcelain', '-z', '--untracked-files=all'])
+  const pending = [...new Set([...porcelainPaths(raw), ...porcelainMutations(raw)])]
+  if (!commit) return pending
+  if (parents.length === 1) {
+    const committed = gitRaw(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', commit]).split('\0').filter(Boolean)
+    return [...new Set([...committed, ...pending])]
+  }
+  if (parents.length === 2 && INTEGRATION_TRANSPORT !== 'pull-request') {
+    let out = ''
+    try {
+      out = execFileSync('git', ['merge-tree', '--write-tree', '--no-messages', parents[0], parents[1]], {
+        cwd: REPO,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+    } catch (error) {
+      if (error.status === 1 && typeof error.stdout === 'string') out = error.stdout
+      else return null
+    }
+    const cleanTree = out.split(/\r?\n/, 1)[0]?.trim()
+    if (cleanTree && /^[0-9a-f]{40,64}$/.test(cleanTree)) {
+      const committed = gitRaw(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', cleanTree, commit]).split('\0').filter(Boolean)
+      return [...new Set([...committed, ...pending])]
+    }
+  }
+  return null
+}
+
 function integrationState(file, ref, id) {
   if (!ref) return null
-  const { commits, statusAt } = recordHistory(`${ref}..HEAD`, recordShapes(id, file), true)
+  const shapes = recordShapes(id, file)
+  const { commits, statusAt } = recordHistory(`${ref}..HEAD`, shapes, true)
   const commit = statusCommit(commits, statusAt, 'done')
   const parents = commit
     ? gitOrNull(['log', '--format=%P', '-1', commit])?.split(/\s+/).filter(Boolean) ?? []
     : []
+  const readyParent = commit ? parents.find((parent) => statusAt(parent) === 'ready') : 'HEAD'
+  const beforeRev = readyParent ?? parents[0] ?? null
+  const refCommit = gitOrNull(['rev-parse', `${ref}^{commit}`])
   return {
     commit,
     merge: parents.length > 1,
+    isHead: commit ? commit === gitOrNull(['rev-parse', 'HEAD']) : true,
+    parentIsBase: commit ? (parents.length === 1 && parents[0] === refCommit) : true,
     // What the record said in a commit IMMEDIATELY BEHIND this one — not "a
     // `ready` somewhere in the range", which would reopen the edge ADR-001
     // decision 7 closes.
@@ -2956,7 +3051,11 @@ function integrationState(file, ref, id) {
     // branch"). An octopus merge has more than two, and any of them may carry
     // it. Where nothing is committed yet, the trunk's current state is that
     // commit's parent-to-be.
-    readyBehind: (commit ? parents : ['HEAD']).some((parent) => statusAt(parent) === 'ready')
+    readyBehind: (commit ? parents : ['HEAD']).some((parent) => statusAt(parent) === 'ready'),
+    closureFiles: closureDeltaFiles(commit, parents),
+    closureBefore: beforeRev ? recordFrontAt(beforeRev, shapes) : null,
+    closureAfter: commit ? recordFrontAt(commit, shapes) : null,
+    openingBefore: beforeRev ? openingFromRecord(recordTextAt(beforeRev, shapes) ?? '') : undefined
   }
 }
 

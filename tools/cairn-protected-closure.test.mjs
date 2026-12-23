@@ -70,15 +70,46 @@ function runNode(dir, script, ...args) {
   })
 }
 
-function check(dir, ...args) {
+function prepareCandidateRunner() {
+  const runnerDir = trackDir(mkdtempSync(join(tmpdir(), 'cairn-candidate-runner-')))
+  const toolsDir = join(runnerDir, 'tools')
+  mkdirSync(toolsDir, { recursive: true })
+  const checkSrc = readFileSync(join(WORKSPACE, 'tools/cairn-check.mjs'), 'utf8')
+  const configSrc = readFileSync(join(WORKSPACE, 'tools/cairn-config.mjs'), 'utf8')
+  writeFileSync(join(toolsDir, 'cairn-check.mjs'), checkSrc)
+  writeFileSync(
+    join(toolsDir, 'cairn-config.mjs'),
+    configSrc.replace(
+      'export const REPO = resolve(dirname(fileURLToPath(import.meta.url)), \'..\')',
+      'export const REPO = resolve(process.env.TARGET_REPO_DIR)'
+    )
+  )
+  return runnerDir
+}
+
+const candidateRunnerDir = prepareCandidateRunner()
+
+function runNodeEnv(dir, script, extraEnv, ...args) {
+  return execFileSync(process.execPath, [script, ...args], {
+    cwd: dir,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...CLEAN_CHECK_ENV, ...extraEnv }
+  })
+}
+
+function checkWith(checkerDir, dir, extraEnv, ...args) {
   try {
-    const parsed = JSON.parse(runNode(dir, 'tools/cairn-check.mjs', '--json', ...args))
+    const parsed = JSON.parse(runNodeEnv(dir, join(checkerDir, 'tools/cairn-check.mjs'), extraEnv, '--json', ...args))
     return toVerdict(true, parsed)
   } catch (error) {
     const parsed = error.stdout ? JSON.parse(error.stdout) : { findings: [] }
     return toVerdict(false, parsed)
   }
 }
+
+const check = (dir, ...args) => checkWith(dir, dir, {}, ...args)
+const checkCandidate = (dir, ...args) => checkWith(candidateRunnerDir, dir, { TARGET_REPO_DIR: dir }, ...args)
 
 function toVerdict(ok, parsed) {
   const findings = parsed.findings ?? []
@@ -414,7 +445,7 @@ test('baseline registration: direct push refused on protected trunk; metadata-on
   assert.equal(reg.prVerdict.ok, true, `PR registration failed: ${reg.prVerdict.messages.join('; ')}`)
   assert.equal(reg.trunkVerdict.ok, true, `trunk merge failed: ${reg.trunkVerdict.messages.join('; ')}`)
 
-  // Registration PR carrying product code is refused by the baseline checker.
+  // Registration PR carrying product code is refused by both baseline and candidate checkers.
   const dirty = makeProtectedRepo({ protectMain: false })
   const dirtyBase = git(dirty.dir, 'rev-parse', 'HEAD')
   write(dirty.dir, RECORD, recordText({ base: dirtyBase, digest: 'x' }))
@@ -423,9 +454,27 @@ test('baseline registration: direct push refused on protected trunk; metadata-on
   runNode(dirty.dir, 'tools/cairn-active.mjs')
   git(dirty.dir, 'checkout', '-q', '-b', REGISTER)
   commit(dirty.dir, `Register ${PATH_ID} with product code`, [`project/coding-paths/${PATH_ID}`, 'project/coding-paths/ACTIVE.md', 'src/sneaky.js'])
-  const dirtyVerdict = check(dirty.dir, '--base', 'origin/main')
-  assert.equal(dirtyVerdict.ok, false)
-  assert.ok(dirtyVerdict.blocking.includes('registration'), `expected registration refusal, got: ${dirtyVerdict.messages.join('; ')}`)
+  for (const [label, fn] of [['baseline', check], ['candidate', checkCandidate]]) {
+    const dirtyVerdict = fn(dirty.dir, '--base', 'origin/main')
+    assert.equal(dirtyVerdict.ok, false, `${label} must refuse product code in registration PR`)
+    assert.ok(dirtyVerdict.blocking.includes('registration'), `${label} expected registration refusal, got: ${dirtyVerdict.messages.join('; ')}`)
+  }
+
+  // Registration PR carrying an extra commit after registration is refused by both checkers.
+  const extraCommit = makeProtectedRepo({ protectMain: false })
+  const extraBase = git(extraCommit.dir, 'rev-parse', 'HEAD')
+  write(extraCommit.dir, RECORD, recordText({ base: extraBase, digest: 'x' }))
+  write(extraCommit.dir, RECORD, recordText({ base: extraBase, digest: digestOf(extraCommit.dir) }))
+  runNode(extraCommit.dir, 'tools/cairn-active.mjs')
+  git(extraCommit.dir, 'checkout', '-q', '-b', REGISTER)
+  commit(extraCommit.dir, `Register ${PATH_ID}`, [`project/coding-paths/${PATH_ID}`, 'project/coding-paths/ACTIVE.md'])
+  write(extraCommit.dir, `project/coding-paths/${PATH_ID}/notes.md`, '# Extra commit\n')
+  commit(extraCommit.dir, `Extra commit on ${REGISTER}`, [`project/coding-paths/${PATH_ID}/notes.md`])
+  for (const [label, fn] of [['baseline', check], ['candidate', checkCandidate]]) {
+    const extraVerdict = fn(extraCommit.dir, '--base', 'origin/main')
+    assert.equal(extraVerdict.ok, false, `${label} must refuse extra commit on registration PR`)
+    assert.ok(extraVerdict.blocking.includes('registration'), `${label} expected registration refusal, got: ${extraVerdict.messages.join('; ')}`)
+  }
 })
 
 // ---------------------------------------------------------------------------
@@ -438,6 +487,8 @@ test('baseline closure: valid isolated closure is green on branch but refused at
 
   const branchVerdict = check(ctx.dir, '--base', 'origin/main')
   assert.equal(branchVerdict.ok, true, `expected valid isolated closure green on branch, got: ${branchVerdict.messages.join('; ')}`)
+  const candBranchVerdict = checkCandidate(ctx.dir, '--base', 'origin/main')
+  assert.equal(candBranchVerdict.ok, true, `expected valid isolated closure green on candidate branch, got: ${candBranchVerdict.messages.join('; ')}`)
 
   git(ctx.dir, 'checkout', '-q', 'main')
   git(ctx.dir, 'merge', '-q', '--no-ff', '--no-edit', CLOSE_BRANCH)
@@ -447,16 +498,19 @@ test('baseline closure: valid isolated closure is green on branch but refused at
   assert.equal(git(ctx.dir, 'rev-parse', `${closeMerge}^2`), closureCommit, 'merge second parent must be isolated closure commit D')
   assert.equal(git(ctx.dir, 'rev-parse', `${closeMerge}^{tree}`), git(ctx.dir, 'rev-parse', `${closureCommit}^{tree}`), 'faithful merge tree must match D identically')
 
-  const mergeVerdict = check(ctx.dir, '--base', ctx.merged)
-  assert.equal(mergeVerdict.ok, false, 'baseline checker must refuse merge object carrying done')
-  assert.ok(mergeVerdict.blocking.includes('acceptance'), `expected acceptance refusal at faithful merge, got: ${mergeVerdict.messages.join('; ')}`)
+  // No closure merge relaxation yet in S02: both baseline and candidate refuse the merge object.
+  for (const [label, fn] of [['baseline', check], ['candidate', checkCandidate]]) {
+    const mergeVerdict = fn(ctx.dir, '--base', ctx.merged)
+    assert.equal(mergeVerdict.ok, false, `${label} checker must refuse merge object carrying done in S02`)
+    assert.ok(mergeVerdict.blocking.includes('acceptance'), `${label} expected acceptance refusal at faithful merge, got: ${mergeVerdict.messages.join('; ')}`)
+  }
 })
 
 // ---------------------------------------------------------------------------
-// 4. Known baseline FALSE SUCCESSES (explicitly recorded as baseline-only)
+// 4. Baseline-vs-candidate deltas (S02: surface & field checks hardened)
 // ---------------------------------------------------------------------------
 
-test('baseline-only FALSE SUCCESS: adverse product + module-note revert on done is accepted at 940708e', () => {
+test('delta (S02): product + module-note revert on done — baseline accepts, candidate refuses with acceptance', () => {
   // Deleting src/app.js alone trips `work-unit` (source changed without module note);
   // reverting both product and its module note sails straight through 940708e.
   const ctx = makeMergedCandidateRepo()
@@ -465,18 +519,282 @@ test('baseline-only FALSE SUCCESS: adverse product + module-note revert on done 
     rmSync(join(dir, 'src/app.js'))
     write(dir, 'docs/modules/application.md', baseNote)
   })
-  const verdict = check(ctx.dir, '--base', ctx.merged)
-  assert.equal(verdict.ok, true, `expected baseline false success on product revert, got: ${verdict.messages.join('; ')}`)
+  const baseVerdict = check(ctx.dir, '--base', ctx.merged)
+  assert.equal(baseVerdict.ok, true, `expected baseline false success on product revert, got: ${baseVerdict.messages.join('; ')}`)
+  const candVerdict = checkCandidate(ctx.dir, '--base', ctx.merged)
+  assert.equal(candVerdict.ok, false, 'candidate must refuse product + module-note revert on done')
+  assert.ok(candVerdict.blocking.includes('acceptance'), `expected acceptance refusal, got: ${candVerdict.messages.join('; ')}`)
+  assert.ok(candVerdict.messages.some((m) => m.includes('closure surface')), `expected closure surface message, got: ${candVerdict.messages.join('; ')}`)
 })
 
-test('baseline-only FALSE SUCCESS: assigned_writer mutation on done is accepted at 940708e', () => {
+test('delta (S02): assigned_writer mutation on done — baseline accepts, candidate refuses with acceptance', () => {
   const ctx = makeMergedCandidateRepo()
   makeIsolatedClosure(ctx, ({ dir }) => {
     const mutated = readFileSync(join(dir, RECORD), 'utf8').replace('assigned_writer: pilot', 'assigned_writer: intruder')
     write(dir, RECORD, mutated)
   })
-  const verdict = check(ctx.dir, '--base', ctx.merged)
-  assert.equal(verdict.ok, true, `expected baseline false success on assigned_writer mutation, got: ${verdict.messages.join('; ')}`)
+  const baseVerdict = check(ctx.dir, '--base', ctx.merged)
+  assert.equal(baseVerdict.ok, true, `expected baseline false success on assigned_writer mutation, got: ${baseVerdict.messages.join('; ')}`)
+  const candVerdict = checkCandidate(ctx.dir, '--base', ctx.merged)
+  assert.equal(candVerdict.ok, false, 'candidate must refuse assigned_writer mutation on done')
+  assert.ok(candVerdict.blocking.includes('acceptance'), `expected acceptance refusal, got: ${candVerdict.messages.join('; ')}`)
+  assert.ok(candVerdict.messages.some((m) => m.includes('assigned_writer')), `expected assigned_writer message, got: ${candVerdict.messages.join('; ')}`)
+})
+
+function makeSecondReadyPath(ctx) {
+  const secondReg = registerViaPr(ctx.dir, { id: 'CP-PROT-002', branch: 'path/cp-prot-002', registerBranch: 'register/cp-prot-002' })
+  git(ctx.dir, 'checkout', '-q', '-b', 'path/cp-prot-002')
+  write(ctx.dir, 'src/other.js', 'export const other = true\n')
+  write(ctx.dir, 'project/coding-paths/CP-PROT-002/steps/S01.md', stepText('CP-PROT-002'))
+  write(ctx.dir, 'project/coding-paths/CP-PROT-002/index.md', recordText({
+    id: 'CP-PROT-002',
+    branch: 'path/cp-prot-002',
+    base: secondReg.base,
+    digest: digestOf(ctx.dir, 'project/coding-paths/CP-PROT-002/index.md'),
+    stepLinked: true
+  }))
+  commit(ctx.dir, 'CP-PROT-002 S01', ['src/other.js', 'project/coding-paths/CP-PROT-002'])
+  const secondCand = git(ctx.dir, 'rev-parse', 'HEAD')
+  write(ctx.dir, 'project/coding-paths/CP-PROT-002/index.md', recordText({
+    id: 'CP-PROT-002',
+    branch: 'path/cp-prot-002',
+    base: secondReg.base,
+    digest: digestOf(ctx.dir, 'project/coding-paths/CP-PROT-002/index.md'),
+    status: 'ready',
+    subject: secondCand,
+    stepLinked: true
+  }))
+  runNode(ctx.dir, 'tools/cairn-active.mjs')
+  commit(ctx.dir, 'Close CP-PROT-002', ['project/coding-paths/CP-PROT-002/index.md', 'project/coding-paths/ACTIVE.md'])
+  git(ctx.dir, 'checkout', '-q', 'main')
+  git(ctx.dir, 'merge', '-q', '--no-ff', '--no-edit', 'path/cp-prot-002')
+  const secondMerged = git(ctx.dir, 'rev-parse', 'HEAD')
+  git(ctx.dir, 'push', '-q', 'origin', 'main')
+  return { secondReg, secondCand, secondMerged }
+}
+
+test('delta (S02): extra doc edit and protected field mutations (writes, governs, base_commit, branch, route, id, subject_commit) refused by candidate', () => {
+  const docCtx = makeMergedCandidateRepo()
+  makeIsolatedClosure(docCtx, ({ dir }) => {
+    write(dir, 'docs/notes/extra.md', '# Outside closure surface\n')
+  })
+  assert.equal(check(docCtx.dir, '--base', docCtx.merged).ok, true, 'baseline accepts extra doc edit on done')
+  const docCand = checkCandidate(docCtx.dir, '--base', docCtx.merged)
+  assert.equal(docCand.ok, false)
+  assert.ok(docCand.blocking.includes('acceptance'), `expected acceptance on extra doc edit, got: ${docCand.messages.join('; ')}`)
+
+  const fieldCases = [
+    ['writes', true, (t) => t.replace('    - docs/modules/application.md\n', '    - docs/modules/application.md\n    - docs/extra.md\n')],
+    ['governs', true, (t) => t.replace(`    - docs/modules/application.md@${'0'.repeat(40)}`, `    - docs/modules/application.md@${'1'.repeat(40)}`)],
+    ['base_commit', true, (t) => t.replace(/base_commit: [0-9a-f]+/, 'base_commit: 0000000000000000000000000000000000000000')],
+    ['branch', true, (t) => t.replace(`branch: ${BRANCH}`, 'branch: path/cp-other-999')],
+    ['route', true, (t) => t.replace('route: lightweight', 'route: full')],
+    ['id', false, (t) => t.replace(`id: ${PATH_ID}`, 'id: CP-OTHER-999')],
+    ['subject_commit', true, (t, ctx) => t.replace(`subject_commit: ${ctx.candidate}`, `subject_commit: ${ctx.merged}`)]
+  ]
+  for (const [field, baselineExpected, mutateRecord] of fieldCases) {
+    const ctx = makeMergedCandidateRepo()
+    makeIsolatedClosure(ctx, (c) => {
+      const text = readFileSync(join(c.dir, RECORD), 'utf8')
+      const next = mutateRecord(text, c)
+      assert.notEqual(next, text, `mutation for ${field} must change record`)
+      write(c.dir, RECORD, next)
+    })
+    assert.equal(check(ctx.dir, '--base', ctx.merged).ok, baselineExpected, `baseline expectation for ${field} on done`)
+    const candVerdict = checkCandidate(ctx.dir, '--base', ctx.merged)
+    assert.equal(candVerdict.ok, false, `candidate must refuse ${field} mutation on done`)
+    assert.ok(candVerdict.blocking.includes('acceptance'), `expected acceptance on ${field}, got: ${candVerdict.messages.join('; ')}`)
+    assert.ok(candVerdict.messages.some((m) => m.includes(field)), `expected ${field} in message, got: ${candVerdict.messages.join('; ')}`)
+  }
+})
+
+test('delta (S02): two separate legitimate integrations in one range pass candidate checker', () => {
+  const ctx = makeMergedCandidateRepo()
+  const firstMerged = ctx.merged
+  const { secondReg, secondCand, secondMerged } = makeSecondReadyPath(ctx)
+
+  // Close CP-PROT-001 in its own commit D1.
+  write(ctx.dir, RECORD, recordText({
+    base: ctx.base,
+    digest: digestOf(ctx.dir),
+    status: 'done',
+    resolution: 'completed',
+    subject: ctx.candidate,
+    stepLinked: true
+  }))
+  runNode(ctx.dir, 'tools/cairn-active.mjs')
+  write(ctx.dir, JOURNAL, journalText({ id: PATH_ID, subject: ctx.candidate, integration: firstMerged }))
+  commit(ctx.dir, `Record ${PATH_ID} done`, [RECORD, 'project/coding-paths/ACTIVE.md', JOURNAL])
+
+  // Close CP-PROT-002 in its own commit D2.
+  write(ctx.dir, 'project/coding-paths/CP-PROT-002/index.md', recordText({
+    id: 'CP-PROT-002',
+    branch: 'path/cp-prot-002',
+    base: secondReg.base,
+    digest: digestOf(ctx.dir, 'project/coding-paths/CP-PROT-002/index.md'),
+    status: 'done',
+    resolution: 'completed',
+    subject: secondCand,
+    stepLinked: true
+  }))
+  runNode(ctx.dir, 'tools/cairn-active.mjs')
+  const journal2 = `project/log/${TODAY}-cp-prot-002.md`
+  write(ctx.dir, journal2, journalText({ id: 'CP-PROT-002', subject: secondCand, integration: secondMerged }))
+  commit(ctx.dir, 'Record CP-PROT-002 done', ['project/coding-paths/CP-PROT-002/index.md', 'project/coding-paths/ACTIVE.md', journal2])
+
+  const candVerdict = checkCandidate(ctx.dir, '--base', secondMerged)
+  assert.equal(candVerdict.ok, true, `two separate legitimate integrations must pass candidate, got: ${candVerdict.messages.join('; ')}`)
+})
+
+test('delta (S02): 2-commit closure, dirty tree on top of D1, and Opening acceptance tampering refused by candidate', () => {
+  // 2-commit closure branch: D1 valid done, D2 reverts product + adds extra doc + mutates assigned_writer.
+  const twoCommit = makeMergedCandidateRepo()
+  makeIsolatedClosure(twoCommit)
+  const baseNote = git(twoCommit.dir, 'show', `${twoCommit.base}:docs/modules/application.md`) + '\n'
+  rmSync(join(twoCommit.dir, 'src/app.js'))
+  write(twoCommit.dir, 'docs/modules/application.md', baseNote)
+  write(twoCommit.dir, 'docs/notes/sneaky.md', '# Sneaky D2\n')
+  write(twoCommit.dir, RECORD, readFileSync(join(twoCommit.dir, RECORD), 'utf8').replace('assigned_writer: pilot', 'assigned_writer: intruder'))
+  commit(twoCommit.dir, 'Sneaky D2 on close branch', ['-A'])
+  assert.equal(check(twoCommit.dir, '--base', twoCommit.merged).ok, true, 'baseline accepts sneaky D2 on close branch')
+  const twoCand = checkCandidate(twoCommit.dir, '--base', twoCommit.merged)
+  assert.equal(twoCand.ok, false, 'candidate must refuse sneaky D2 on close branch')
+  assert.ok(twoCand.blocking.includes('acceptance'), `expected acceptance on 2-commit closure, got: ${twoCand.messages.join('; ')}`)
+
+  // Dirty working tree on top of D1.
+  const dirtyTree = makeMergedCandidateRepo()
+  makeIsolatedClosure(dirtyTree)
+  write(dirtyTree.dir, 'docs/notes/uncommitted.md', '# Uncommitted on top of D1\n')
+  const dirtyCand = checkCandidate(dirtyTree.dir, '--base', dirtyTree.merged)
+  assert.equal(dirtyCand.ok, false, 'candidate must refuse dirty working tree on top of D1')
+  assert.ok(dirtyCand.blocking.includes('acceptance'), `expected acceptance on dirty tree, got: ${dirtyCand.messages.join('; ')}`)
+
+  // Opening acceptance deleted and Definition of done rewritten at done.
+  const deletedOpening = makeMergedCandidateRepo()
+  makeIsolatedClosure(deletedOpening, ({ dir }) => {
+    const text = readFileSync(join(dir, RECORD), 'utf8')
+    const cut = text.replace(/\n## Opening acceptance[\s\S]*$/, '\n').replace('- The module note says so.', '- Rewritten scope.')
+    write(dir, RECORD, cut)
+  })
+  assert.equal(check(deletedOpening.dir, '--base', deletedOpening.merged).ok, true, 'baseline accepts deleted Opening acceptance on done')
+  const deletedCand = checkCandidate(deletedOpening.dir, '--base', deletedOpening.merged)
+  assert.equal(deletedCand.ok, false, 'candidate must refuse deleted Opening acceptance on done')
+  assert.ok(deletedCand.blocking.includes('acceptance'), `expected acceptance on deleted Opening acceptance, got: ${deletedCand.messages.join('; ')}`)
+
+  // Opening acceptance accepted_by mutated at done.
+  const mutatedOpening = makeMergedCandidateRepo()
+  makeIsolatedClosure(mutatedOpening, ({ dir }) => {
+    const text = readFileSync(join(dir, RECORD), 'utf8').replace('accepted_by: fixture-owner', 'accepted_by: intruder')
+    write(dir, RECORD, text)
+  })
+  const mutatedCand = checkCandidate(mutatedOpening.dir, '--base', mutatedOpening.merged)
+  assert.equal(mutatedCand.ok, false, 'candidate must refuse mutated Opening acceptance on done')
+  assert.ok(mutatedCand.blocking.includes('acceptance'), `expected acceptance on mutated Opening acceptance, got: ${mutatedCand.messages.join('; ')}`)
+})
+
+test('delta (S02): manual-git merge with conflicted ACTIVE.md passes clean and refuses smuggled product revert', () => {
+  function setupManualGitConflict() {
+    const dir = trackDir(mkdtempSync(join(tmpdir(), 'cairn-mg-conflict-')))
+    const remote = trackDir(mkdtempSync(join(tmpdir(), 'cairn-mg-remote-')))
+    baselineKit.applyPlan(
+      baselineKit.planInstall({ ...baselineKit.defaultOptions(), profile: 'ci', transport: 'manual-git', registrationTransport: 'manual-git' }),
+      dir
+    )
+    git(dir, 'init', '-q', '-b', 'main')
+    commit(dir, 'Install Cairn', ['-A'])
+    git(dir, 'init', '-q', '--bare', remote)
+    git(dir, 'remote', 'add', 'origin', remote)
+    git(dir, 'push', '-q', '-u', 'origin', 'main')
+
+    // Register CP-PROT-001 on main.
+    const base = git(dir, 'rev-parse', 'HEAD')
+    write(dir, RECORD, recordText({ base, digest: 'x' }))
+    write(dir, RECORD, recordText({ base, digest: digestOf(dir) }))
+    runNode(dir, 'tools/cairn-active.mjs')
+    commit(dir, `Register ${PATH_ID}`, [`project/coding-paths/${PATH_ID}`, 'project/coding-paths/ACTIVE.md'])
+    git(dir, 'push', '-q', 'origin', 'main')
+
+    // Work on path branch and mark ready with closing record.
+    git(dir, 'checkout', '-q', '-b', BRANCH)
+    write(dir, 'src/app.js', 'export const app = true\n')
+    write(dir, 'docs/modules/application.md', readFileSync(join(dir, 'docs/modules/application.md'), 'utf8') + '\nExports `app`.\n')
+    write(dir, STEP, stepText())
+    write(dir, RECORD, recordText({ base, digest: digestOf(dir), stepLinked: true }))
+    commit(dir, `${PATH_ID} S01`, ['src/app.js', 'docs/modules/application.md', RECORD, STEP])
+    const subject = git(dir, 'rev-parse', 'HEAD')
+    const digest = digestOf(dir)
+    const closingPath = `project/coding-paths/${PATH_ID}/closing-${subject}.md`
+    write(dir, closingPath, `---
+type: Cairn Closing Record
+title: Closing ${PATH_ID}
+timestamp: ${TODAY}T10:00:00Z
+cairn:
+  path: ${PATH_ID}
+  branch: ${BRANCH}
+  subject_commit: ${subject}
+  base: ${base}
+  accepted_by: fixture-closer
+  accepted_roles: [reviewer]
+  accepted_at: ${TODAY}T10:00:00Z
+  decision: accepted
+  scope_ref: ${RECORD}#definition-of-done
+  scope_digest: ${digest}
+  advisories_at_candidate: []
+  advisory_disposition: []
+  verdict: clean
+---
+
+# Closing ${PATH_ID}
+
+## Findings
+
+### Does it meet the definition of done?
+
+Yes — the constant and its note are in place.
+`)
+    write(dir, RECORD, recordText({ base, digest, status: 'ready', subject, stepLinked: true }))
+    runNode(dir, 'tools/cairn-active.mjs')
+    commit(dir, `Ready ${PATH_ID}`, [RECORD, closingPath, 'project/coding-paths/ACTIVE.md'])
+    git(dir, 'push', '-q', '-u', 'origin', BRANCH)
+
+    // Register a second path on main so ACTIVE.md conflicts during the --no-ff merge.
+    git(dir, 'checkout', '-q', 'main')
+    const base2 = git(dir, 'rev-parse', 'HEAD')
+    const rec2 = 'project/coding-paths/CP-PROT-002/index.md'
+    write(dir, rec2, recordText({ id: 'CP-PROT-002', branch: 'path/cp-prot-002', base: base2, digest: 'x' }))
+    write(dir, rec2, recordText({ id: 'CP-PROT-002', branch: 'path/cp-prot-002', base: base2, digest: digestOf(dir, rec2) }))
+    runNode(dir, 'tools/cairn-active.mjs')
+    const trunkBefore = commit(dir, 'Register CP-PROT-002', ['project/coding-paths/CP-PROT-002', 'project/coding-paths/ACTIVE.md'])
+    git(dir, 'push', '-q', 'origin', 'main')
+    return { dir, base, subject, digest, trunkBefore }
+  }
+
+  function integrateConflict(mutate) {
+    const ctx = setupManualGitConflict()
+    assert.throws(
+      () => git(ctx.dir, 'merge', '-q', '--no-ff', '--no-commit', BRANCH),
+      'merge must conflict on ACTIVE.md'
+    )
+    write(ctx.dir, RECORD, recordText({ base: ctx.base, digest: ctx.digest, status: 'done', resolution: 'completed', subject: ctx.subject, stepLinked: true }))
+    runNode(ctx.dir, 'tools/cairn-active.mjs')
+    write(ctx.dir, JOURNAL, journalText({ id: PATH_ID, subject: ctx.subject, integration: ctx.trunkBefore }))
+    if (mutate) mutate(ctx)
+    git(ctx.dir, 'add', '-A')
+    git(ctx.dir, 'commit', '-qm', `Integrate ${PATH_ID}`)
+    return checkCandidate(ctx.dir, '--base', ctx.trunkBefore)
+  }
+
+  // Clean resolution passes candidate.
+  const cleanVerdict = integrateConflict()
+  assert.equal(cleanVerdict.ok, true, `clean conflicted-ACTIVE.md manual-git merge must pass, got: ${cleanVerdict.messages.join('; ')}`)
+
+  // Smuggled product + module-note revert inside conflicted-ACTIVE.md merge is refused by candidate.
+  const smuggledVerdict = integrateConflict(({ dir, base }) => {
+    rmSync(join(dir, 'src/app.js'))
+    write(dir, 'docs/modules/application.md', git(dir, 'show', `${base}:docs/modules/application.md`) + '\n')
+  })
+  assert.equal(smuggledVerdict.ok, false, 'smuggled product revert in conflicted-ACTIVE.md manual-git merge must be refused')
+  assert.ok(smuggledVerdict.blocking.includes('acceptance'), `expected acceptance on smuggled revert, got: ${smuggledVerdict.messages.join('; ')}`)
 })
 
 test('baseline-only FALSE SUCCESS: journal subject_commit pointing at administrative A (not C) is accepted at 940708e', () => {
@@ -538,34 +856,8 @@ test('baseline existing refusals: missing journal, wrong-path journal, stale ACT
   // Bundled second path reaching done in the same commit.
   const bundled = makeMergedCandidateRepo()
   const firstMerged = bundled.merged
-  const secondReg = registerViaPr(bundled.dir, { id: 'CP-PROT-002', branch: 'path/cp-prot-002', registerBranch: 'register/cp-prot-002' })
-  git(bundled.dir, 'checkout', '-q', '-b', 'path/cp-prot-002')
-  write(bundled.dir, 'src/other.js', 'export const other = true\n')
-  write(bundled.dir, 'project/coding-paths/CP-PROT-002/steps/S01.md', stepText('CP-PROT-002'))
-  write(bundled.dir, 'project/coding-paths/CP-PROT-002/index.md', recordText({
-    id: 'CP-PROT-002',
-    branch: 'path/cp-prot-002',
-    base: secondReg.base,
-    digest: digestOf(bundled.dir, 'project/coding-paths/CP-PROT-002/index.md'),
-    stepLinked: true
-  }))
-  commit(bundled.dir, 'CP-PROT-002 S01', ['src/other.js', 'project/coding-paths/CP-PROT-002'])
-  const secondCand = git(bundled.dir, 'rev-parse', 'HEAD')
-  write(bundled.dir, 'project/coding-paths/CP-PROT-002/index.md', recordText({
-    id: 'CP-PROT-002',
-    branch: 'path/cp-prot-002',
-    base: secondReg.base,
-    digest: digestOf(bundled.dir, 'project/coding-paths/CP-PROT-002/index.md'),
-    status: 'ready',
-    subject: secondCand,
-    stepLinked: true
-  }))
-  runNode(bundled.dir, 'tools/cairn-active.mjs')
-  commit(bundled.dir, 'Close CP-PROT-002', ['project/coding-paths/CP-PROT-002/index.md', 'project/coding-paths/ACTIVE.md'])
-  git(bundled.dir, 'checkout', '-q', 'main')
-  git(bundled.dir, 'merge', '-q', '--no-ff', '--no-edit', 'path/cp-prot-002')
-  bundled.merged = git(bundled.dir, 'rev-parse', 'HEAD')
-  git(bundled.dir, 'push', '-q', 'origin', 'main')
+  const { secondReg, secondCand, secondMerged } = makeSecondReadyPath(bundled)
+  bundled.merged = secondMerged
   makeIsolatedClosure(bundled, ({ dir }) => {
     write(dir, JOURNAL, journalText({ id: PATH_ID, subject: bundled.candidate, integration: firstMerged }))
     write(dir, 'project/coding-paths/CP-PROT-002/index.md', recordText({
@@ -590,7 +882,6 @@ test('baseline existing refusals: missing journal, wrong-path journal, stale ACT
 // 6. Pending candidate-checker delta cases (later units of CP-CAIRN-020)
 // ---------------------------------------------------------------------------
 
-test.todo('candidate delta: refuse product revert, documentation edits outside closure surface, and writes/governs/base_commit/branch/route/id mutations on done')
 test.todo('candidate delta: refuse wrong journal subject_commit and integration_commit while allowing delayed closures after later trunk commits')
 test.todo('candidate delta: admit faithful single-path closure merge on unchanged base and refuse merge-time edits, moved trunk base, and withdrawn ready decision')
 test.todo('candidate delta: verify fresh-clone concordance of path record, journal entry, and ACTIVE.md on disposable trunk')
