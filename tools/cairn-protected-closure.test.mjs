@@ -882,6 +882,113 @@ test('baseline existing refusals: missing journal, wrong-path journal, stale ACT
 // 6. Pending candidate-checker delta cases (later units of CP-CAIRN-020)
 // ---------------------------------------------------------------------------
 
-test.todo('candidate delta: refuse wrong journal subject_commit and integration_commit while allowing delayed closures after later trunk commits')
+test('candidate delta: refuse wrong journal subject_commit and integration_commit while allowing delayed closures after later trunk commits', () => {
+  // 1. Positive: exact candidate C and actual PR merge M pass both baseline and candidate.
+  const honest = makeMergedCandidateRepo()
+  makeIsolatedClosure(honest)
+  const honestBase = check(honest.dir, '--base', honest.merged)
+  const honestCand = checkCandidate(honest.dir, '--base', honest.merged)
+  assert.equal(honestBase.ok, true, `baseline honest closure failed: ${honestBase.messages.join('; ')}`)
+  assert.equal(honestCand.ok, true, `candidate honest closure failed: ${honestCand.messages.join('; ')}`)
+
+  // 2. Positive (delayed closure): intervening trunk commits K1, K2 between M and D.
+  const delayed = makeMergedCandidateRepo()
+  git(delayed.dir, 'checkout', '-q', '-b', 'later/k1')
+  write(delayed.dir, 'docs/notes/later-1.md', '# Later 1\n')
+  commit(delayed.dir, 'Unrelated trunk commit K1', ['docs/notes/later-1.md'])
+  git(delayed.dir, 'checkout', '-q', 'main')
+  git(delayed.dir, 'merge', '-q', '--no-ff', '-m', 'Merge K1', 'later/k1')
+  git(delayed.dir, 'checkout', '-q', '-b', 'later/k2')
+  write(delayed.dir, 'docs/notes/later-2.md', '# Later 2\n')
+  commit(delayed.dir, 'Unrelated trunk commit K2', ['docs/notes/later-2.md'])
+  git(delayed.dir, 'checkout', '-q', 'main')
+  git(delayed.dir, 'merge', '-q', '--no-ff', '-m', 'Merge K2', 'later/k2')
+  const laterTrunk = git(delayed.dir, 'rev-parse', 'HEAD')
+  git(delayed.dir, 'push', '-q', 'origin', 'main')
+  const delayedBaseRef = delayed.merged
+  delayed.merged = laterTrunk
+  makeIsolatedClosure(delayed, ({ dir, candidate }) => {
+    write(dir, JOURNAL, journalText({ id: PATH_ID, subject: candidate, integration: delayedBaseRef }))
+  })
+  const delayedCand = checkCandidate(delayed.dir, '--base', laterTrunk)
+  assert.equal(delayedCand.ok, true, `candidate delayed closure must pass, got: ${delayedCand.messages.join('; ')}`)
+
+  // 3. Adverse (false-success deltas vs 940708e): wrong subject_commit.
+  const subjectCases = [
+    ['administrative A', ({ administrative }) => administrative],
+    ['registration merge', ({ registrationMerge }) => registrationMerge],
+    ['abbreviated SHA', ({ candidate }) => candidate.slice(0, 7)],
+    ['missing subject_commit', () => '']
+  ]
+  for (const [label, pickSubject] of subjectCases) {
+    const ctx = makeMergedCandidateRepo()
+    makeIsolatedClosure(ctx, (info) => {
+      const value = pickSubject(info)
+      const content = value
+        ? journalText({ id: PATH_ID, subject: value, integration: info.merged })
+        : journalText({ id: PATH_ID, subject: info.candidate, integration: info.merged }).replace(/^  subject_commit: .*\n/m, '')
+      write(info.dir, JOURNAL, content)
+    })
+    assert.equal(check(ctx.dir, '--base', ctx.merged).ok, true, `expected baseline false success for subject_commit=${label}`)
+    const cand = checkCandidate(ctx.dir, '--base', ctx.merged)
+    assert.equal(cand.ok, false, `candidate must refuse subject_commit=${label}`)
+    assert.ok(cand.blocking.includes('journal-entry'), `expected journal-entry for subject_commit=${label}, got: ${cand.messages.join('; ')}`)
+  }
+
+  // 4. Adverse (false-success deltas vs 940708e): wrong integration_commit.
+  const integrationCases = [
+    ['registration merge', ({ registrationMerge }) => registrationMerge],
+    ['candidate C (side branch)', ({ candidate }) => candidate],
+    ['administrative A (side branch)', ({ administrative }) => administrative],
+    ['missing commit object', () => 'f'.repeat(40)],
+    ['abbreviated SHA', ({ merged }) => merged.slice(0, 7)],
+    ['missing integration_commit', () => '']
+  ]
+  for (const [label, pickIntegration] of integrationCases) {
+    const ctx = makeMergedCandidateRepo()
+    makeIsolatedClosure(ctx, (info) => {
+      const value = pickIntegration(info)
+      const content = value
+        ? journalText({ id: PATH_ID, subject: info.candidate, integration: value })
+        : journalText({ id: PATH_ID, subject: info.candidate, integration: info.merged }).replace(/^  integration_commit: .*\n/m, '')
+      write(info.dir, JOURNAL, content)
+    })
+    assert.equal(check(ctx.dir, '--base', ctx.merged).ok, true, `expected baseline false success for integration_commit=${label}`)
+    const cand = checkCandidate(ctx.dir, '--base', ctx.merged)
+    assert.equal(cand.ok, false, `candidate must refuse integration_commit=${label}`)
+    assert.ok(cand.blocking.includes('journal-entry'), `expected journal-entry for integration_commit=${label}, got: ${cand.messages.join('; ')}`)
+  }
+
+  // 5. Adverse: later unrelated trunk commit K after M (K^1 already contains C).
+  const laterRefused = makeMergedCandidateRepo()
+  git(laterRefused.dir, 'checkout', '-q', '-b', 'later/unrelated')
+  write(laterRefused.dir, 'docs/notes/unrelated.md', '# Unrelated\n')
+  commit(laterRefused.dir, 'Unrelated trunk commit K', ['docs/notes/unrelated.md'])
+  git(laterRefused.dir, 'checkout', '-q', 'main')
+  git(laterRefused.dir, 'merge', '-q', '--no-ff', '-m', 'Merge unrelated K', 'later/unrelated')
+  const unrelatedK = git(laterRefused.dir, 'rev-parse', 'HEAD')
+  git(laterRefused.dir, 'push', '-q', 'origin', 'main')
+  laterRefused.merged = unrelatedK
+  makeIsolatedClosure(laterRefused, ({ dir, candidate }) => {
+    write(dir, JOURNAL, journalText({ id: PATH_ID, subject: candidate, integration: unrelatedK }))
+  })
+  assert.equal(check(laterRefused.dir, '--base', unrelatedK).ok, true, 'expected baseline false success for later unrelated K')
+  const laterRefusedCand = checkCandidate(laterRefused.dir, '--base', unrelatedK)
+  assert.equal(laterRefusedCand.ok, false, 'candidate must refuse later unrelated trunk commit K as integration_commit')
+  assert.ok(laterRefusedCand.blocking.includes('journal-entry'), `expected journal-entry on unrelated K, got: ${laterRefusedCand.messages.join('; ')}`)
+
+  // 6. Adverse: pull-request closure merge carrying done remains refused (unchanged by S03).
+  const mergeCtx = makeMergedCandidateRepo()
+  git(mergeCtx.dir, 'checkout', '-q', BRANCH)
+  write(mergeCtx.dir, RECORD, recordText({ base: mergeCtx.base, digest: mergeCtx.digest, status: 'done', resolution: 'completed', subject: mergeCtx.candidate, stepLinked: true }))
+  write(mergeCtx.dir, JOURNAL, journalText({ id: PATH_ID, subject: mergeCtx.candidate, integration: mergeCtx.merged }))
+  runNode(mergeCtx.dir, 'tools/cairn-active.mjs')
+  commit(mergeCtx.dir, 'Done on branch', [RECORD, JOURNAL, 'project/coding-paths/ACTIVE.md'])
+  git(mergeCtx.dir, 'checkout', '-q', 'main')
+  git(mergeCtx.dir, 'merge', '-q', '--no-ff', '-m', 'Closure merge', BRANCH)
+  const mergeCand = checkCandidate(mergeCtx.dir, '--base', mergeCtx.merged)
+  assert.equal(mergeCand.ok, false, 'pull-request closure merge carrying done must remain refused in S03')
+  assert.ok(mergeCand.blocking.includes('acceptance'), `expected acceptance on closure merge, got: ${mergeCand.messages.join('; ')}`)
+})
 test.todo('candidate delta: admit faithful single-path closure merge on unchanged base and refuse merge-time edits, moved trunk base, and withdrawn ready decision')
 test.todo('candidate delta: verify fresh-clone concordance of path record, journal entry, and ACTIVE.md on disposable trunk')

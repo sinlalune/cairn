@@ -32,6 +32,7 @@ import {
   INTEGRATION_TRANSPORT,
   areaOf,
   journalRecords,
+  journalReferenceErrors,
   filenameDate,
   recordDateFindings,
   duplicatePathIdentityFindings,
@@ -2025,10 +2026,12 @@ test('a path reaching done with no journal entry is blocked', () => {
 
 test('the entry satisfies it, and a path already done is not asked twice', () => {
   const done = donePath()
+  const INTEGRATION = '2'.repeat(40)
   const withEntry = run([done.file], TRUNK_BRANCH, [done], {
     stateChanged: [done.file],
     previousPaths: new Map([[done.file, { ...A_PATH.front, status: 'running' }]]),
-    journalEntries: [{ path: done.front.id }]
+    journalEntries: [{ path: done.front.id, subject_commit: CANDIDATE, integration_commit: INTEGRATION }],
+    journalIntegrationStateFor: () => ({ state: 'ok' })
   })
   assert.ok(!rules(withEntry, 'blocking').includes('journal-entry'))
 
@@ -2038,6 +2041,57 @@ test('the entry satisfies it, and a path already done is not asked twice', () =>
     journalEntries: []
   })
   assert.ok(!rules(alreadyDone, 'blocking').includes('journal-entry'))
+})
+
+test('journal reference validation refuses wrong/missing subject_commit and integration_commit and marks unavailable evidence inconclusive', () => {
+  const other = '3'.repeat(40)
+  const integration = '4'.repeat(40)
+  assert.deepEqual(
+    journalReferenceErrors({ path: 'CP-EX-010', subject_commit: CANDIDATE, integration_commit: integration }, {
+      expectedSubject: CANDIDATE,
+      pullRequest: true,
+      integrationState: { state: 'ok' }
+    }),
+    []
+  )
+  assert.equal(journalReferenceErrors({ path: 'CP-EX-010', subject_commit: 'abc1234', integration_commit: integration }, {
+    expectedSubject: CANDIDATE,
+    pullRequest: true,
+    integrationState: { state: 'ok' }
+  }).length, 1)
+  assert.equal(journalReferenceErrors({ path: 'CP-EX-010', subject_commit: other, integration_commit: integration }, {
+    expectedSubject: CANDIDATE,
+    pullRequest: true,
+    integrationState: { state: 'ok' }
+  }).length, 1)
+  assert.equal(journalReferenceErrors({ path: 'CP-EX-010', subject_commit: CANDIDATE }, {
+    expectedSubject: CANDIDATE,
+    pullRequest: true
+  }).length, 1)
+  assert.equal(journalReferenceErrors({ path: 'CP-EX-010', subject_commit: CANDIDATE }, {
+    expectedSubject: CANDIDATE,
+    pullRequest: false
+  }).length, 0)
+  const unavailable = journalReferenceErrors({ path: 'CP-EX-010', subject_commit: CANDIDATE, integration_commit: integration }, {
+    expectedSubject: CANDIDATE,
+    pullRequest: true,
+    integrationState: { state: 'unavailable', reason: 'missing commit' }
+  })
+  assert.equal(unavailable.length, 1)
+  assert.equal(unavailable[0].outcome, 'inconclusive')
+  const notArrival = journalReferenceErrors({ path: 'CP-EX-010', subject_commit: CANDIDATE, integration_commit: integration }, {
+    expectedSubject: CANDIDATE,
+    pullRequest: true,
+    integrationState: { state: 'not-arrival', reason: 'parent already contains candidate' }
+  })
+  assert.equal(notArrival.length, 1)
+  assert.equal(notArrival[0].outcome, undefined)
+  const missingState = journalReferenceErrors({ path: 'CP-EX-010', subject_commit: CANDIDATE, integration_commit: integration }, {
+    expectedSubject: CANDIDATE,
+    pullRequest: true
+  })
+  assert.equal(missingState.length, 1)
+  assert.equal(missingState[0].outcome, 'inconclusive')
 })
 
 test('a grandfathered migration path is NOT excused from its journal entry', () => {

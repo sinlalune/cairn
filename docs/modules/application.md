@@ -320,7 +320,13 @@ and a non-circular journal entry (`trunk_before` instead of a self-SHA) land
 inside the merge commit itself, gated against the pre-merge trunk `--base` (and
 likewise in `cairn-pilot.mjs` for `manual-git` without changing `pull-request`
 semantics). An adverse check confirms a committed `manual-git` merge missing its
-journal entry is refused by `journal-entry`. Pre-update evaluation runs the
+journal entry is refused by `journal-entry`. On every arriving `done`,
+`journal-entry` also validates the new matching journal entry's exact
+`cairn.subject_commit`, and on `pull-request` validates
+`cairn.integration_commit` as the first-parent trunk commit that actually
+brought candidate `C` onto the trunk (supporting delayed closures while keeping
+`manual-git` non-circular journals and existing historical entries valid;
+unavailable git or journal evidence is reported as `inconclusive`). Pre-update evaluation runs the
 candidate tools from a disposable copy of the repository because
 `tools/cairn-config.mjs` resolves `REPO` from `import.meta.url`.
 

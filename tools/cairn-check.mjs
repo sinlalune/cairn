@@ -1759,6 +1759,7 @@ export function evaluate({
   relocations = [],
   supersessions = [],
   integrationStateFor = null,
+  journalIntegrationStateFor = null,
   branchSource = 'symbolic-ref',
   baseSource = 'unresolvable',
   baseRequested = null,
@@ -2135,7 +2136,7 @@ export function evaluate({
         add('blocking', 'journal-entry',
           `${path.file} reaches done, and the journal could not be read to check for its entry — provide ${JOURNAL_DIR}/ and rerun the gate; missing evidence is not a pass`,
           'inconclusive')
-      } else if (arriving && !journalRecords(journalEntries, id)) {
+      } else if (arriving) {
         // NO MIGRATION EXEMPTION HERE, deliberately. The v0.2 exception excuses
         // records that predate the ACCEPTANCE SCHEMA — a path closed weeks ago
         // cannot supply `accepted_by` without fabricating a signature. A journal
@@ -2143,8 +2144,35 @@ export function evaluate({
         // present, by whoever is merging, and every listed path can produce one.
         // Exempting them would grandfather a requirement they can satisfy today,
         // which is a bypass rather than a migration.
-        add('blocking', 'journal-entry',
-          `${path.file} reaches done with no journal entry declaring \`${METADATA_NAMESPACE}.path: ${id}\` — write one file under ${JOURNAL_DIR}/ in this same change, with the id under the metadata block and nowhere else`)
+        const matches = matchingJournalEntries(journalEntries, id)
+        const closureFiles = integrationOf.get(path.file)?.closureFiles
+        if (closureFiles === null) {
+          add('blocking', 'journal-entry',
+            `${path.file}: cannot isolate the closure delta to verify its new journal entry — record done as a plain commit or a 2-parent manual-git merge and rerun`,
+            'inconclusive')
+        } else {
+          const closureSet = Array.isArray(closureFiles) ? new Set(closureFiles) : null
+          const relevant = closureSet && matches.some((entry) => entry.__file)
+            ? matches.filter((entry) => entry.__file && closureSet.has(entry.__file))
+            : matches
+          if (relevant.length === 0) {
+            add('blocking', 'journal-entry',
+              `${path.file} reaches done with no journal entry declaring \`${METADATA_NAMESPACE}.path: ${id}\` — write one file under ${JOURNAL_DIR}/ in this same change, with the id under the metadata block and nowhere else`)
+          } else {
+            for (const entry of relevant) {
+              const intState = pullRequest && isObjectId(path.front?.subject_commit) && isObjectId(entry?.integration_commit)
+                ? journalIntegrationStateFor?.(path.front.subject_commit, entry.integration_commit, integrationOf.get(path.file)?.commit ?? null) ?? null
+                : null
+              for (const err of journalReferenceErrors(entry, {
+                expectedSubject: path.front?.subject_commit,
+                pullRequest,
+                integrationState: intState
+              })) {
+                add('blocking', 'journal-entry', `${path.file}: ${err.message} — correct the journal reference and rerun the gate`, err.outcome)
+              }
+            }
+          }
+        }
       }
     }
 
@@ -2843,17 +2871,7 @@ function pathClosureState(path, record) {
   if (!isObjectId(subject)) return null
   if (!gitOrNull(['rev-parse', '--verify', subject])) return null
 
-  const subjectIsAncestor = (() => {
-    try {
-      execFileSync('git', ['merge-base', '--is-ancestor', subject, 'HEAD'], {
-        cwd: REPO,
-        stdio: 'ignore'
-      })
-      return true
-    } catch {
-      return false
-    }
-  })()
+  const subjectIsAncestor = commitIsAncestor(subject, 'HEAD')
   if (!subjectIsAncestor) {
     return { subjectIsAncestor: false, commitsAfterSubject: 0, forbiddenFiles: [] }
   }
@@ -3437,15 +3455,18 @@ function redactionIndex(readDoc, reportedUnreadable) {
   }
 }
 
-/** Is one commit reachable from the other? */
-function commitIsAncestor(a, b) {
+/** Is one commit reachable from the other? `null` when Git cannot decide. */
+function ancestorState(a, b) {
   try {
     execFileSync('git', ['merge-base', '--is-ancestor', a, b], { cwd: REPO, stdio: 'ignore' })
     return true
-  } catch {
-    return false
+  } catch (error) {
+    return error.status === 1 ? false : null
   }
 }
+
+/** Is one commit reachable from the other? */
+const commitIsAncestor = (a, b) => ancestorState(a, b) === true
 
 /**
  * ADR-004 decision 3. `base_commit..subject_commit` is a PINNED range, and on a
@@ -3623,25 +3644,95 @@ function pathRemoteCheckpoint(branch) {
  *
  * Pure: the caller supplies the loaded entries.
  */
+export function matchingJournalEntries(entries, pathId) {
+  return entries.filter((entry) => entry?.path === pathId)
+}
+
 export function journalRecords(entries, pathId) {
-  return entries.some((entry) => entry?.path === pathId)
+  return matchingJournalEntries(entries, pathId).length > 0
+}
+
+function journalIntegrationState(subject, integration, closureCommit, { branch = null, previousRef = null } = {}) {
+  const trunkPoint = branch && branch !== TRUNK_BRANCH && previousRef
+    ? gitOrNull(['rev-parse', '--verify', `${previousRef}^{commit}`])
+    : closureCommit
+      ? gitOrNull(['log', '--format=%P', '-1', closureCommit])?.split(/\s+/).filter(Boolean)[0] ?? null
+      : gitOrNull(['rev-parse', '--verify', 'HEAD^{commit}'])
+  if (!trunkPoint) {
+    return { state: 'unavailable', reason: 'cannot resolve the trunk commit preceding closure' }
+  }
+  const resolved = gitOrNull(['rev-parse', '--verify', `${integration}^{commit}`])
+  if (!resolved || resolved !== integration) {
+    return { state: 'unavailable', reason: `${integration} does not resolve to an available commit object` }
+  }
+  const firstParents = gitOrNull(['rev-list', '--first-parent', trunkPoint])
+  if (firstParents == null) {
+    return { state: 'unavailable', reason: `cannot read first-parent trunk history from ${trunkPoint}` }
+  }
+  if (!firstParents.split('\n').includes(integration)) {
+    return { state: 'not-on-trunk', reason: `${integration} is not on the trunk first-parent line preceding closure` }
+  }
+  const containsC = ancestorState(subject, integration)
+  if (containsC === null) {
+    return { state: 'unavailable', reason: `cannot verify whether ${integration} contains ${subject}` }
+  }
+  if (!containsC) {
+    return { state: 'missing-candidate', reason: `${integration} does not contain candidate ${subject}` }
+  }
+  const intParents = gitOrNull(['log', '--format=%P', '-1', integration])?.split(/\s+/).filter(Boolean) ?? []
+  if (intParents.length > 0) {
+    const parentContainsC = ancestorState(subject, intParents[0])
+    if (parentContainsC === null) {
+      return { state: 'unavailable', reason: `cannot verify whether first parent ${intParents[0]} of ${integration} already contained ${subject}` }
+    }
+    if (parentContainsC) {
+      return { state: 'not-arrival', reason: `${integration} is not the trunk arrival of ${subject} because its first parent ${intParents[0]} already contains ${subject}` }
+    }
+  }
+  return { state: 'ok' }
+}
+
+export function journalReferenceErrors(entry, { expectedSubject, pullRequest = true, integrationState = null } = {}) {
+  const errors = []
+  const label = entry?.__file ? `journal entry ${entry.__file}` : 'journal entry'
+  const subject = entry?.subject_commit
+  if (!isObjectId(subject)) {
+    errors.push({ message: `${label} is missing a valid full object id in \`${METADATA_NAMESPACE}.subject_commit\` — record the closing path's accepted candidate commit` })
+  } else if (!isObjectId(expectedSubject)) {
+    errors.push({ outcome: 'inconclusive', message: `cannot verify ${label} \`${METADATA_NAMESPACE}.subject_commit\` because the closing path declares no valid full object id — restore the closing path's \`subject_commit\` and rerun` })
+  } else if (subject !== expectedSubject) {
+    errors.push({ message: `${label} declares \`${METADATA_NAMESPACE}.subject_commit: ${subject}\`, expected the closing path's \`${expectedSubject}\` — point it at the accepted candidate commit` })
+  }
+  if (!pullRequest) return errors
+  const integration = entry?.integration_commit
+  if (!isObjectId(integration)) {
+    errors.push({ message: `${label} is missing a valid full object id in \`${METADATA_NAMESPACE}.integration_commit\` — record the trunk commit that integrated the candidate` })
+  } else if (!integrationState) {
+    errors.push({ outcome: 'inconclusive', message: `cannot verify ${label} \`${METADATA_NAMESPACE}.integration_commit: ${integration}\` because trunk integration evidence is unavailable — fetch full trunk history and rerun` })
+  } else if (integrationState.state !== 'ok') {
+    errors.push({
+      ...(integrationState.state === 'unavailable' ? { outcome: 'inconclusive' } : {}),
+      message: `${label} \`${METADATA_NAMESPACE}.integration_commit: ${integration}\` is invalid: ${integrationState.reason} — fetch full trunk history or point it at the trunk commit that integrated the candidate`
+    })
+  }
+  return errors
 }
 
 function loadJournal() {
   try {
-    return readdirSync(join(REPO, JOURNAL_DIR))
-      .filter((file) => file.endsWith('.md') && file !== 'index.md' && file !== 'log.md')
-      .map((file) => {
-        const state = readFileState(join(REPO, JOURNAL_DIR, file))
-        if (state.status !== 'ok') return null
-        return {
-          ...(metadataOf(readFrontmatter(state.text)?.data) ?? {}),
-          __file: `${JOURNAL_DIR}/${file}`
-        }
+    const entries = []
+    for (const file of readdirSync(join(REPO, JOURNAL_DIR))) {
+      if (!file.endsWith('.md') || file === 'index.md' || file === 'log.md') continue
+      const state = readFileState(join(REPO, JOURNAL_DIR, file))
+      if (state.status !== 'ok') return null
+      entries.push({
+        ...(metadataOf(readFrontmatter(state.text)?.data) ?? {}),
+        __file: `${JOURNAL_DIR}/${file}`
       })
-      .filter(Boolean)
-  } catch {
-    return []
+    }
+    return entries
+  } catch (error) {
+    return error?.code === 'ENOENT' ? [] : null
   }
 }
 
@@ -4121,6 +4212,8 @@ async function main() {
       relocations: verbatimRelocations(previousRef),
       supersessions: declaredSupersessions(workUnits),
       integrationStateFor: (file, id) => integrationState(file, previousRef, id),
+      journalIntegrationStateFor: (subject, integration, closureCommit) =>
+        journalIntegrationState(subject, integration, closureCommit, { branch, previousRef }),
       branchSource,
       baseSource,
       baseRequested,

@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-020
   route: full
   status: running
-  current_step: S02
+  current_step: S03
   base_commit: 940708e04bc891c158c09d128e4c8c1190fd3921
   branch: path/cp-cairn-020
   assigned_writer: cairn-unit
@@ -154,21 +154,22 @@ Reviewed and accepted by `sinlalune` in the chat on `2026-12-23T15:49:13Z` (incl
 
 - **[S01](./steps/S01.md)** — reproducible baseline before rule changes — COMPLETE
 - **[S02](./steps/S02.md)** — pull-request registration and done surface/field checks — COMPLETE
+- **[S03](./steps/S03.md)** — harden journal `subject_commit` and `integration_commit` checks — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : a0200c9e1250acd289984baafe223560000a85ea
-unit   : 2
+commit : 6ff42688c6fa01e20f17a03e3ed70d69300cbf12
+unit   : 3
 base   : 940708e04bc891c158c09d128e4c8c1190fd3921
 trunk  : d70c380dce22b1956d68a8ec8911f4d0c666cc2f
 ```
 
 ### Next action
 
-Start `S03` with `cairn-unit` to harden journal entry references (`subject_commit` and `integration_commit`) on `done` transitions in `tools/cairn-check.mjs` (DoD 4) while preserving `manual-git` conventions and historical journal entries, and convert the corresponding pending `test.todo` in `tools/cairn-protected-closure.test.mjs`.
+Start `S04` with `cairn-unit` to narrowly admit a faithful single-path closure merge on `pull-request` integration (DoD 5) while refusing merge-time edits, moved trunk base, and withdrawn `ready` decisions, and convert the corresponding pending `test.todo` in `tools/cairn-protected-closure.test.mjs`.
 
 ### Blockers
 

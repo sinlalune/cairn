@@ -173,8 +173,8 @@ export const RULE_METADATA = {
     enforcing: "git log --grep=^Cairn-Provisional: base..subject_commit --not <trunk> (ADR-004 d3), each unresolved by any later commit of this path publishing a valid cairn-unit block for a step its record did not carry (repair 006); blocking on a ready path, advisory at HEAD"
   },
   'journal-entry': {
-    condition: 'A path record reaches `done` in this change and no journal entry declares that path under `cairn.path` (ADR-008 d4)',
-    enforcing: "journalRecords(loadJournal(), id) over the entries' own metadata block on the transition into done; inconclusive when the journal cannot be read"
+    condition: 'A path record reaches `done` in this change and no new journal entry declares that path under `cairn.path`, or its `cairn.subject_commit` does not match the path\'s exact `subject_commit`, or — on `pull-request` integration — its `cairn.integration_commit` does not resolve to the trunk commit that actually integrated that candidate (ADR-008 d4)',
+    enforcing: "matchingJournalEntries(loadJournal(), id) over new matching entries in closureFiles (inconclusive if closureFiles is null) + journalReferenceErrors(entry, { expectedSubject, pullRequest, integrationState: journalIntegrationState(subject, integration, closureCommit, { branch, previousRef }) }); manual-git preserves non-circular journals; unavailable evidence is inconclusive"
   },
   'concept-orphan': {
     condition: 'A concept note that no document outside the wiki links to — any document the links rule reads, its declared exemptions included. The root is read RECURSIVELY, through every folder it holds (ADR-011 d2), and a note is named by its path under the root, so a link must reach the folder the note is in',
