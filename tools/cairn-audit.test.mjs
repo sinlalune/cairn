@@ -7,9 +7,12 @@
  * this file pins the shapes the scaffolder produces and what "filled" means.
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { test } from 'node:test'
+import { applyPlan, defaultOptions, planInstall } from './cairn.mjs'
 import { REPO } from './cairn-config.mjs'
 import { CLOSING_RECORD, METADATA_NAMESPACE, closingRecordIn, fillErrors, findingsSections } from './cairn-check.mjs'
 import { PLACEHOLDER, QUESTIONS, READER, closingTemplate, coherenceFacts, definitionItems, requestDescription, resolveAuditBranch } from './cairn-audit.mjs'
@@ -344,4 +347,54 @@ test('the advisories placeholder points a deferral at the backlog', () => {
  *  repository's; this ties the tool's to it, so the three read as one. */
 test('the reader line the tool prints is the request template\'s', () => {
   assert.ok(readFileSync(join(REPO, '.github/pull_request_template.md'), 'utf8').includes(READER))
+})
+
+test('mixed tree reads trial records, refuses duplicates, and never writes into a trial folder', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-audit-mixed-'))
+  try {
+    applyPlan(planInstall(defaultOptions()), dir)
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim()
+    const write = (rel, text) => {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true })
+      writeFileSync(join(dir, rel), text, 'utf8')
+    }
+    const base = 'a'.repeat(40)
+    const rec = (id) => `---\ntitle: ${id} — sample\ncairn:\n  id: ${id}\n  status: running\n  branch: path/${id.toLowerCase()}\n  base_commit: ${base}\n---\n\n# ${id}\n\n## Definition of done\n\n- Keep identity consistent.\n`
+    const trialRel = 'project/coding-paths/001-CP-TRIAL-003/index.md'
+    write('project/coding-paths/CP-LEGACY-001.md', rec('CP-LEGACY-001'))
+    write('project/coding-paths/CP-STD-002/index.md', rec('CP-STD-002'))
+    write(trialRel, rec('CP-TRIAL-003'))
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    git('add', '.')
+    git('commit', '-m', 'mixed tree')
+    const head = git('rev-parse', 'HEAD')
+
+    const run = (...args) => execFileSync(process.execPath, ['tools/cairn-audit.mjs', ...args], { cwd: dir, encoding: 'utf8', stdio: 'pipe' })
+    const out = run('--branch', 'path/cp-trial-003', '--subject', head)
+    assert.match(out, /path: CP-TRIAL-003/)
+    assert.equal(existsSync(join(dir, `project/coding-paths/001-CP-TRIAL-003/closing-${head}.md`)), false)
+
+    // manual-git refuses to write a closing record inside a numbered-prefix trial folder.
+    const cfgPath = join(dir, 'cairn.config.json')
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'))
+    cfg.transport.integration = 'manual-git'
+    writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`, 'utf8')
+    assert.throws(
+      () => run('--branch', 'path/cp-trial-003', '--subject', head),
+      (error) => error.status === 1 && /read-only numbered-prefix trial record/.test(error.stderr)
+    )
+    assert.equal(existsSync(join(dir, `project/coding-paths/001-CP-TRIAL-003/closing-${head}.md`)), false)
+
+    // Duplicate branch/id refuses before scaffolding anything.
+    write('project/coding-paths/CP-STD-002.md', rec('CP-STD-002'))
+    assert.throws(
+      () => run('--branch', 'path/cp-std-002', '--subject', head),
+      (error) => error.status === 1 && /duplicate path identity/.test(error.stderr)
+    )
+    assert.equal(existsSync(join(dir, `project/coding-paths/CP-STD-002/closing-${head}.md`)), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

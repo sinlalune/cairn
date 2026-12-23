@@ -28,7 +28,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -38,7 +38,10 @@ import {
   PATH_DIR,
   PROJECT_DIR,
   TRUNK_BASE_CANDIDATES,
+  duplicatePathIdentityFindings,
+  gitOrNull,
   parseWrites,
+  pathRecordFiles,
   readFrontmatter,
   resolveScopeSection,
   writesOverlaps
@@ -263,27 +266,25 @@ function git(args) {
   return execFileSync('git', args, { cwd: REPO, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 }
 
-function gitOrNull(args) {
-  try { return git(args) } catch { return null }
-}
-
-/** Every path record, in the folder shape and the flat one, with its writes. */
+/** Every path record, discovered via the shared helper, with its writes. */
 function allPaths() {
   const dir = join(REPO, PATH_DIR)
-  return readdirSync(dir, { withFileTypes: true })
-    .filter((entry) => entry.name.startsWith('CP-'))
-    .map((entry) => ({ entry, file: entry.isDirectory() ? join(entry.name, 'index.md') : entry.name }))
-    .filter(({ file }) => file.endsWith('.md') && existsSync(join(dir, file)))
-    .map(({ entry, file }) => {
-      const text = readFileSync(join(dir, file), 'utf8')
-      return { front: metadataOf(readFrontmatter(text)?.data), text, writes: parseWrites(text), file: `${PATH_DIR}/${file}`, folder: entry.isDirectory() ? `${PATH_DIR}/${entry.name}` : null }
-    })
+  return pathRecordFiles(dir).map((file) => {
+    const text = readFileSync(join(dir, file), 'utf8')
+    const folder = file.endsWith('/index.md') ? `${PATH_DIR}/${file.slice(0, -'/index.md'.length)}` : null
+    return { front: metadataOf(readFrontmatter(text)?.data), text, writes: parseWrites(text), file: `${PATH_DIR}/${file}`, folder }
+  })
 }
 
 function main() {
   const argv = process.argv
   const branch = resolveAuditBranch(argv, gitOrNull(['rev-parse', '--abbrev-ref', 'HEAD']) ?? 'HEAD')
   const paths = allPaths()
+  const duplicates = duplicatePathIdentityFindings(paths)
+  if (duplicates.length > 0) {
+    for (const error of duplicates) console.error(`cairn-audit — duplicate path identity: ${error}`)
+    process.exit(1)
+  }
   const path = paths.find(({ front }) => front?.branch === branch)
   if (!path) {
     // Not an error: a review only has meaning on a path branch, and the first
@@ -315,6 +316,10 @@ function main() {
   }
   if (!path.folder) {
     console.error(`cairn-audit — ${path.file} is a flat record; a closing record needs the one-folder shape`)
+    process.exit(1)
+  }
+  if (/^\d+-CP-/.test(path.folder.split('/').at(-1))) {
+    console.error(`cairn-audit — ${path.file} is a read-only numbered-prefix trial record; refusing to write a closing record inside it`)
     process.exit(1)
   }
   const file = `${path.folder}/closing-${subject}.md`

@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-019
   route: full
   status: running
-  current_step: S01
+  current_step: S02
   base_commit: 8e38d98ccfd5f87d57c1ee500396020ca7390b27
   branch: path/cp-cairn-019
   assigned_writer: cairn-unit
@@ -124,21 +124,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-23 (`Accepter ce pé
 ## Steps
 
 - **[S01](./steps/S01.md)** — reproducible 1.2 correction baseline — COMPLETE
+- **[S02](./steps/S02.md)** — cross-reader compatibility and integrity hardening — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 88912f69b95ae7d2a5609a52114e4efd21293a72 — registration commit on origin/main and origin/path/cp-cairn-019
-unit   : 01
+commit : 366189b142c8f0c876b01fd19da4cb5be45eff17 — S01 commit on origin/path/cp-cairn-019
+unit   : 02
 base   : 8e38d98ccfd5f87d57c1ee500396020ca7390b27
 trunk  : 8e38d98ccfd5f87d57c1ee500396020ca7390b27
 ```
 
 ### Next action
 
-Start S02: cross-reader compatibility (checker, live view, audit, postmortem) across flat, folder, and read-only numbered-prefix path records, including collision and unreadable-record handling, on `path/cp-cairn-019`.
+Start S03: fictional pristine and locally customized 1.2.0 update-through-closure fixtures (including preview vs actual effect comparison and incompatible active-path hold demonstration) on `path/cp-cairn-019`.
 
 ### Blockers
 

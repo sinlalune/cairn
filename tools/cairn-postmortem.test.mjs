@@ -7,7 +7,7 @@
  * stops being a reading, and ADR-021 decision 3 puts the question elsewhere.
  */
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -492,6 +492,36 @@ test('on the trunk the tool reads the path that arrived, or the checker\'s findi
     assert.ok(/^(FAIL|INCONCLUSIVE)$/m.exec(none).index < none.indexOf('no path record changed between'), 'the checker\'s finding comes first')
     assert.match(run('--branch', 'main', '--base', '0'.repeat(40)), /names no commit here, so the arrival was not read/,
       'the first push to a trunk has no base, which is not a range with no record in it')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('mixed tree reads flat, folder, and numbered-prefix trial records and reports duplicate identity', () => {
+  const { dir, write, commit } = fixture()
+  try {
+    const base = commit('install cairn')
+    const rec = (id) => fixtureRecord({ base }).replaceAll('CP-FIX-001', id).replaceAll('cp-fix-001', id.toLowerCase())
+    write('project/coding-paths/CP-LEGACY-001.md', rec('CP-LEGACY-001'))
+    write('project/coding-paths/CP-STD-002/index.md', rec('CP-STD-002'))
+    write('project/coding-paths/001-CP-TRIAL-003/index.md', rec('CP-TRIAL-003'))
+    commit('mixed tree')
+
+    const run = (...args) => execFileSync(process.execPath, ['tools/cairn-postmortem.mjs', ...args], {
+      cwd: dir, encoding: 'utf8', stdio: 'pipe', env: { ...process.env, GITHUB_TOKEN: '', GH_TOKEN: '' }
+    })
+    const out = run('--branch', 'unknown')
+    assert.match(out, /^cairn-postmortem — CP-LEGACY-001 on path\/cp-legacy-001$/m)
+    assert.match(out, /^cairn-postmortem — CP-STD-002 on path\/cp-std-002$/m)
+    assert.match(out, /^cairn-postmortem — CP-TRIAL-003 on path\/cp-trial-003$/m)
+
+    // Duplicate identity is surfaced on stderr rather than silently shadowed.
+    write('project/coding-paths/CP-STD-002.md', rec('CP-STD-002'))
+    const dup = spawnSync(process.execPath, ['tools/cairn-postmortem.mjs', '--path', 'CP-STD-002'], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, GITHUB_TOKEN: '', GH_TOKEN: '' }
+    })
+    assert.equal(dup.status, 0)
+    assert.match(dup.stderr, /duplicate path identity: id "CP-STD-002"/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

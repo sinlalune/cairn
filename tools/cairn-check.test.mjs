@@ -19,7 +19,11 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { applyPlan, defaultOptions, planInstall } from './cairn.mjs'
 import {
   adrFrontmatterErrors,
   closingAcceptanceErrors,
@@ -48,6 +52,7 @@ import {
   parseWrites,
   parseWorkUnits,
   pathFrontmatterErrors,
+  pathRecordFiles,
   porcelainPaths,
   porcelainMutations,
   readFrontmatter,
@@ -2604,4 +2609,102 @@ test('there is one invocation form: no opt-out narrows the comparison', () => {
   // never answered for).
   assert.deepEqual(resolveBase({ flag: '0'.repeat(40), branch: TRUNK_BRANCH, refExists: () => false }), { base: '0'.repeat(40), source: 'flag' })
   assert.deepEqual(resolveBase({ branch: TRUNK_BRANCH, refExists: () => true }), { base: null, source: 'trunk-work' })
+})
+
+test('pathRecordFiles discovers flat, folder, and read-only numbered-prefix trial folders without unrelated files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-paths-'))
+  try {
+    writeFileSync(join(dir, 'CP-LEGACY-001.md'), '# flat')
+    mkdirSync(join(dir, 'CP-STD-002'), { recursive: true })
+    writeFileSync(join(dir, 'CP-STD-002', 'index.md'), '# std')
+    mkdirSync(join(dir, '001-CP-TRIAL-003'), { recursive: true })
+    writeFileSync(join(dir, '001-CP-TRIAL-003', 'index.md'), '# trial')
+    mkdirSync(join(dir, '002-notes'), { recursive: true })
+    writeFileSync(join(dir, '002-notes', 'index.md'), '# ignored')
+    writeFileSync(join(dir, '002-CP-FLAT.md'), '# ignored flat')
+    mkdirSync(join(dir, 'CP-EMPTY'), { recursive: true })
+
+    assert.deepEqual(pathRecordFiles(dir), [
+      '001-CP-TRIAL-003/index.md',
+      'CP-LEGACY-001.md',
+      'CP-STD-002/index.md'
+    ])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('numbered-prefix trial folders keep identity validation and record-integrity protection', () => {
+  const front = { id: 'CP-TRIAL-003', status: 'running', branch: 'path/cp-trial-003', base_commit: '7aa3b1d' }
+  assert.deepEqual(pathFrontmatterErrors(front, `${PATH_DIR}/001-CP-TRIAL-003/index.md`), [])
+  assert.ok(pathFrontmatterErrors(front, `${PATH_DIR}/001-CP-WRONG-009/index.md`)
+    .some((e) => e.includes("does not match the record's own name")))
+
+  assert.ok(isAppendOnlyStepRecord(`${PATH_DIR}/001-CP-TRIAL-003/steps/S01.md`))
+  assert.ok(!isAppendOnlyStepRecord(`${PATH_DIR}/001-CP-TRIAL-003/steps/index.md`))
+  assert.ok(isImmutableRecord(`${PATH_DIR}/001-CP-TRIAL-003/closing-${'a'.repeat(40)}.md`))
+  assert.ok(!isImmutableRecord(`${PATH_DIR}/001-CP-TRIAL-003/index.md`))
+})
+
+test('record-integrity distinguishes a large valid record, a proven rewrite, and an unreadable adding blob', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-integrity-'))
+  try {
+    applyPlan(planInstall(defaultOptions()), dir)
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim()
+    const write = (rel, text) => {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true })
+      writeFileSync(join(dir, rel), text, 'utf8')
+    }
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    git('add', '.')
+    git('commit', '-m', 'install')
+
+    const large = `${PATH_DIR}/CP-LARGE-001/steps/S01.md`
+    const small = `${PATH_DIR}/CP-LARGE-001/steps/S02.md`
+    const body = `# large step\n${'x'.repeat(1_100_000)}\n`
+    const smallBody = '# small step\noriginal line\n'
+    write(large, body)
+    write(small, smallBody)
+    git('add', '.')
+    git('commit', '-m', 'add steps')
+    const base = git('rev-parse', 'HEAD')
+    const smallBlob = git('rev-parse', `HEAD:${small}`)
+
+    const runCheck = () => {
+      try {
+        return execFileSync(process.execPath, ['tools/cairn-check.mjs', '--base', base, '--json'], {
+          cwd: dir, encoding: 'utf8', stdio: 'pipe'
+        })
+      } catch (error) {
+        return error.stdout
+      }
+    }
+
+    // 1. Valid >1 MiB append passes record-integrity (not ENOBUFS/inconclusive).
+    write(large, `${body}appended line\n`)
+    const largeFindings = JSON.parse(runCheck()).findings.filter((f) => f.rule === 'record-integrity')
+    assert.deepEqual(largeFindings, [])
+
+    // 2. Proven rewrite of earlier byte fails as a rewrite, not inconclusive.
+    write(large, body)
+    write(small, '# small step\nrewritten line\n')
+    const rewriteFindings = JSON.parse(runCheck()).findings.filter((f) => f.rule === 'record-integrity')
+    assert.equal(rewriteFindings.length, 1)
+    assert.equal(rewriteFindings[0].outcome, 'fail')
+    assert.match(rewriteFindings[0].message, /no longer preserves its adding blob as a prefix/)
+
+    // 3. Unreadable adding blob is reported inconclusive, never as a rewrite.
+    write(small, `${smallBody}appended line\n`)
+    const objectPath = join(dir, '.git', 'objects', smallBlob.slice(0, 2), smallBlob.slice(2))
+    chmodSync(objectPath, 0o644)
+    rmSync(objectPath)
+    const unreadableFindings = JSON.parse(runCheck()).findings.filter((f) => f.rule === 'record-integrity')
+    assert.equal(unreadableFindings.length, 1)
+    assert.equal(unreadableFindings[0].outcome, 'inconclusive')
+    assert.match(unreadableFindings[0].message, /cannot determine/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -43,9 +43,11 @@ import {
   TRUNK_BASE_CANDIDATES,
   TRUNK_BRANCH,
   closureFieldErrors,
+  duplicatePathIdentityFindings,
   gitOrNull,
   isAppendOnlyStepRecord,
   openingFromRecord,
+  pathRecordFiles,
   preservesAppendOnlyRecord,
   readFrontmatter,
   recordFrontAt,
@@ -238,26 +240,22 @@ export async function readRequests({ token, slug, branch, request }) {
  *  that need one, which say so rather than asking the forge about a sentence. */
 const branchOf = (record) => record.front.branch ?? null
 
-/** Every path declaration, in either shape, in id order. */
+/** Every path declaration, discovered via the shared helper, in id order. */
 function pathRecords() {
   const dir = join(REPO, PATH_DIR)
-  if (!existsSync(dir)) return []
   const records = []
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.name.startsWith('CP-')) continue
-    const rel = entry.isDirectory() ? `${entry.name}/index.md` : entry.name
-    if (!rel.endsWith('.md') || !existsSync(join(dir, rel))) continue
-    const text = readFileSync(join(dir, rel), 'utf8')
+  for (const file of pathRecordFiles(dir)) {
+    const text = readFileSync(join(dir, file), 'utf8')
     const front = metadataOf(readFrontmatter(text)?.data)
-    if (!front?.id) continue
+    const folder = file.endsWith('/index.md') ? `${PATH_DIR}/${file.slice(0, -'/index.md'.length)}` : null
     records.push({
       front,
       text,
-      file: `${PATH_DIR}/${rel}`,
-      folder: entry.isDirectory() ? `${PATH_DIR}/${entry.name}` : null
+      file: `${PATH_DIR}/${file}`,
+      folder
     })
   }
-  return records.sort((a, b) => String(a.front.id).localeCompare(String(b.front.id)))
+  return records
 }
 
 /** The committed step records of a path, each with the blob that added it.
@@ -380,7 +378,13 @@ async function main() {
   }
   const id = flag('--path')
   const branch = flag('--branch') ?? gitOrNull(['rev-parse', '--abbrev-ref', 'HEAD'])
-  const records = pathRecords()
+  const allRecords = pathRecords()
+  for (const error of duplicatePathIdentityFindings(allRecords)) {
+    console.error(`cairn-postmortem — duplicate path identity: ${error}`)
+  }
+  const records = allRecords
+    .filter((record) => record.front?.id)
+    .sort((a, b) => String(a.front.id).localeCompare(String(b.front.id)))
   const onTrunk = !id && branch === TRUNK_BRANCH
   const base = flag('--base') ?? 'HEAD^'
   const named = id

@@ -87,10 +87,9 @@ export const ACTIVE_FILE = `${PATH_DIR}/ACTIVE.md`
 export const PATHS_BEGIN = '<!-- cairn:paths:begin -->'
 export const PATHS_END = '<!-- cairn:paths:end -->'
 
-/** Both shapes a path declaration takes, capturing the id either one declares:
- *  the flat `CP-<id>.md`, and the folder `CP-<id>/index.md` a path is born in
- *  under ADR-020 decision 4. */
-const DECLARATION_FILE = new RegExp(`^${PATH_DIR}/(CP-[^/]+?)(?:\\.md|/index\\.md)$`)
+/** Both shapes a path declaration takes, plus read-only `<digits>-CP-…/index.md`
+ *  trial inputs, capturing the canonical `CP-` id each declares. */
+const DECLARATION_FILE = new RegExp(`^${PATH_DIR}/(?:(CP-[^/]+?)\\.md|(?:\\d+-)?(CP-[^/]+?)/index\\.md)$`)
 /** ADR-017: `archived` is the single terminal state and the exit for an
  *  abandoned path too, so `active` is gone. It was accepted here and rejected
  *  by PATH_BRANCH_STATUSES, which meant a path declaring it passed `schema`
@@ -418,7 +417,7 @@ export function pathFrontmatterErrors(front, file = null) {
     // would tell every migrated record that its id is `index`.
     const parts = file?.split('/') ?? []
     const last = parts.at(-1)
-    const named = last === 'index.md' ? parts.at(-2) : last?.replace(/\.md$/, '')
+    const named = last === 'index.md' ? parts.at(-2)?.replace(/^\d+-/, '') : last?.replace(/\.md$/, '')
     const shape = last === 'index.md' ? `${front.id}/index.md` : `${front.id}.md`
     if (last && named !== front.id) {
       errors.push(`${METADATA_NAMESPACE}.id "${front.id}" does not match the record's own name (expected ${shape}, got ${parts.slice(-2).join('/')}) — rename the record to the id it declares, or declare the id it is named after`)
@@ -761,13 +760,13 @@ const IMMUTABLE_RECORD_PREFIXES = [
 ]
 
 /** A closing record inside a path folder: one per candidate, immutable. */
-const PATH_CLOSING_RECORD = new RegExp(`^${PATH_DIR}/CP-[^/]+/closing-(?:[0-9a-f]{40}|[0-9a-f]{64})\\.md$`)
+const PATH_CLOSING_RECORD = new RegExp(`^${PATH_DIR}/(?:\\d+-)?CP-[^/]+/closing-(?:[0-9a-f]{40}|[0-9a-f]{64})\\.md$`)
 
 /** A step record inside a born-sliced path folder (ADR-020 decision 4). These
  *  were protected while they lived in `history/`, and a record does not stop
  *  being append-only by moving house. Unlike event records, a step record MAY
  *  grow by exact suffix append; changing any earlier byte is still a rewrite. */
-const PATH_STEP_RECORD = new RegExp(`^${PATH_DIR}/CP-[^/]+/steps/[^/]+$`)
+const PATH_STEP_RECORD = new RegExp(`^${PATH_DIR}/(?:\\d+-)?CP-[^/]+/steps/[^/]+$`)
 
 export function isAppendOnlyStepRecord(file) {
   if (!PATH_STEP_RECORD.test(String(file ?? ''))) return false
@@ -1982,7 +1981,8 @@ export function evaluate({
     // A declaration is identified by the id it declares, not by the file it
     // happens to sit in: `CP-<id>.md` and `CP-<id>/index.md` are the same
     // record in two shapes, and a migration between them retains it.
-    const declared = DECLARATION_FILE.exec(file)[1]
+    const match = DECLARATION_FILE.exec(file)
+    const declared = match[1] ?? match[2]
     if (!paths.some((path) => path.file === file || path.front?.id === declared)) {
       add('blocking', 'transition',
         `${file}: path declarations are retained; archive with an explicit resolution instead of deleting the record`)
@@ -2614,6 +2614,7 @@ export function gitOrNull(args) {
     return execFileSync('git', args, {
       cwd: REPO,
       encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe']
     }).trim()
   } catch {
@@ -3035,6 +3036,7 @@ function appendOnlyStepRecordMutations(files) {
     }
 
     const before = gitOrNull(['show', `${origin.commit}:${origin.file}`])
+    if (before == null) return null
     if (!preservesAppendOnlyRecord(before, after, origin.file !== file)) {
       mutations.push(file)
     }
@@ -3120,7 +3122,7 @@ function pathRegistrationState(trunkRef, branch, paths) {
   if (!match || !id) return null
   if (LEGACY_UNREGISTERED_PATHS.has(id)) return 'grandfathered'
   if (!gitOrNull(['rev-parse', '--verify', trunkRef])) return null
-  return declaredOnTrunk(trunkRef, id, branch, match.front.base_commit) ? 'registered' : 'missing'
+  return declaredOnTrunk(trunkRef, id, branch, match.front.base_commit, match.file) ? 'registered' : 'missing'
 }
 
 /**
@@ -3130,8 +3132,8 @@ function pathRegistrationState(trunkRef, branch, paths) {
  * `CP-<id>/index.md` reported a path registered weeks earlier as never
  * registered at all.
  */
-function declaredOnTrunk(trunkRef, id, branch, baseCommit) {
-  return [`${PATH_DIR}/${id}.md`, `${PATH_DIR}/${id}/index.md`].some((candidate) => {
+function declaredOnTrunk(trunkRef, id, branch, baseCommit, file = null) {
+  return recordShapes(id, file).some((candidate) => {
     // gitOrNull pipes stderr: the first shape tried is usually absent, and
     // Git's `fatal: path ... does not exist` above an OK verdict teaches
     // people to ignore the output (greenfield pilot, 2026-09-01).
@@ -3159,7 +3161,7 @@ function requestRegistrations(merge, base, branch, paths, changed) {
   for (const path of paths) {
     const { id, status, branch: declared, base_commit: baseCommit } = path.front ?? {}
     if (!id || status !== 'running' || !changed.includes(path.file)) continue
-    if (LEGACY_UNREGISTERED_PATHS.has(id) || declaredOnTrunk(base, id, declared, baseCommit)) continue
+    if (LEGACY_UNREGISTERED_PATHS.has(id) || declaredOnTrunk(base, id, declared, baseCommit, path.file)) continue
     const shapes = recordShapes(id, path.file)
     // Already `running` where this change starts: an edit, not a registration.
     if (recordFrontAt(merge, shapes)?.status === 'running') continue
@@ -3560,20 +3562,19 @@ function loadAdrs() {
  *  the step index and the live header, with one file per step beside it. The
  *  flat `CP-<id>.md` is what every path used before, and it keeps working — a
  *  record is not migrated by a rule, it is migrated by someone doing the move. */
-function pathRecordFiles() {
-  if (!existsSync(join(REPO, PATH_DIR))) return []
+export function pathRecordFiles(dir = join(REPO, PATH_DIR)) {
+  if (!existsSync(dir)) return []
   const out = []
-  for (const entry of readdirSync(join(REPO, PATH_DIR), { withFileTypes: true })) {
-    if (!entry.name.startsWith('CP-')) continue
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) {
-      if (existsSync(join(REPO, PATH_DIR, entry.name, 'index.md'))) {
+      if (/^(?:\d+-)?CP-/.test(entry.name) && existsSync(join(dir, entry.name, 'index.md'))) {
         out.push(`${entry.name}/index.md`)
       }
-    } else if (entry.name.endsWith('.md')) {
+    } else if (entry.name.startsWith('CP-') && entry.name.endsWith('.md')) {
       out.push(entry.name)
     }
   }
-  return out
+  return out.sort()
 }
 
 /**
