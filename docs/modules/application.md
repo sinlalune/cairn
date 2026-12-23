@@ -295,6 +295,26 @@ the forge strips none as an HTML tag — a test asserts no bare one survives.
 The pilot's record writes its definition of done as a plain list;
 `cairn-audit` reads such a list as it reads a boxed one (ADR-042).
 
+`cairn-pilot.test.mjs` also exercises offline update-through-closure fixtures
+built from the `1.2.0` tag (`d6183c084ada77f32ebfe34b062c2b4bbc0bc333`) via
+`git archive` (no network, no vendoring, installer unchanged). Both pristine
+and locally customized installations open an update path under `1.2.0` and run
+it through closure under the candidate checker. Pre-update evaluation runs the
+candidate tools from a disposable copy of the repository because
+`tools/cairn-config.mjs` resolves `REPO` from `import.meta.url`. Observed
+preview-versus-actual discrepancies in the current installer: `cairn.lock.json`
+is always rewritten though omitted from `action: 'write'`,
+`project/coding-paths/ACTIVE.md` appears under `action: 'keep'` with
+`reconcile: false` after registration even though `applyUpdate` runs
+`generateView()`, and a pristine `.claude/skills/<name>/SKILL.md` copy is
+overwritten independently when its `skills/<name>/SKILL.md` twin is kept with
+local edits. Updating from `1.2.0`'s stamped date (`2026-09-29`) to a newer
+commit date also rewrites pristine host index and module files whose
+`timestamp:` frontmatter follows `releaseDay()`. A separate fixture demonstrates an incompatible active-path hold
+between two explicit rule sets with no transition agreement: the hold is a
+procedural review decision made before writes, not an automated check enforced
+by the kit.
+
 ## Testing
 
 `npm run cairn-test` runs Node's own runner over `tools/*.test.mjs`, and

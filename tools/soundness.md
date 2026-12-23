@@ -307,3 +307,9 @@ equal to `HEAD` means the branch carries no commit yet, which is benign and
 which both invocations see alike — the parity fixtures for this very
 requirement caught the first draft reporting it on one invocation and not the
 other, which is requirement 2 turned on the rule that enforces requirement 2.
+
+A procedural hold is likewise outside what the checker proves. Comparing two
+explicit obligation sets when an active path has no transition agreement can
+stop an update before writes, as `tools/cairn-pilot.test.mjs` demonstrates,
+but the kit itself enforces no such hold; reporting a simulated decision as
+automated enforcement would overstate what the gate actually checked.
