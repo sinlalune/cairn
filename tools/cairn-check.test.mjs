@@ -2916,3 +2916,172 @@ test('unreadable required markdown reads are blocking inconclusive without redun
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('numbered-prefix witnesses are never admitted as new live registrations across manual-git, pull-request, working-tree, committed --base, and path-branch cases', () => {
+  const mkRepo = (registration = 'manual-git') => {
+    const dir = mkdtempSync(join(tmpdir(), 'cairn-witness-reg-'))
+    const opts = defaultOptions()
+    opts.registration = registration
+    applyPlan(planInstall(opts), dir)
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim()
+    const write = (rel, text) => {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true })
+      writeFileSync(join(dir, rel), text, 'utf8')
+    }
+    const runActive = () => execFileSync(process.execPath, [join(dir, 'tools/cairn-active.mjs')], { cwd: dir, encoding: 'utf8', stdio: 'pipe' })
+    const runCheck = (args = []) => {
+      const res = spawnSync(process.execPath, [join(dir, 'tools/cairn-check.mjs'), ...args, '--json'], {
+        cwd: dir, encoding: 'utf8', stdio: 'pipe'
+      })
+      return { exitCode: res.status, json: JSON.parse(res.stdout) }
+    }
+    const rec = ({ id, status, branch = null, base = null, rel = null }) => {
+      const lines = [
+        '---',
+        'type: Cairn Coding Path',
+        `title: ${id}`,
+        'description: fixture path record.',
+        'tags: [coding-path]',
+        'timestamp: 2026-12-23T00:00:00Z',
+        'cairn:',
+        `  id: ${id}`,
+        '  route: lightweight',
+        `  status: ${status}`,
+        '  current_step: null',
+        ...(base ? [`  base_commit: ${base}`] : []),
+        ...(branch ? [`  branch: ${branch}`] : []),
+        '  assigned_writer: cairn-unit',
+        '  depends_on: []',
+        '  subject_commit: null',
+        ...(status === 'done' ? ['  resolution: completed'] : []),
+        '  writes:',
+        '    - docs/modules/application.md',
+        '---',
+        '',
+        `# ${id}`,
+        '',
+        '## Definition of done',
+        '',
+        '- Fixture item.',
+        ''
+      ]
+      if (status === 'running' && rel) {
+        const tmp = join(dir, rel)
+        mkdirSync(dirname(tmp), { recursive: true })
+        writeFileSync(tmp, lines.join('\n'), 'utf8')
+        const digest = execFileSync(process.execPath, [
+          join(dir, 'tools/cairn-check.mjs'), '--scope-digest', `${rel}#definition-of-done`
+        ], { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim()
+        lines.push(
+          '## Opening acceptance',
+          '',
+          '```yaml',
+          'decision: accepted',
+          'accepted_by: owner',
+          'accepted_roles: [initiator, reviewer]',
+          'accepted_at: 2026-12-23T00:00:00Z',
+          `scope_ref: ${rel}#definition-of-done`,
+          `scope_digest: ${digest}`,
+          '```',
+          ''
+        )
+      }
+      return lines.join('\n')
+    }
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    git('add', '.')
+    git('commit', '-m', 'install')
+    return { dir, git, write, runActive, runCheck, rec }
+  }
+
+  const hasWitnessRefusal = (res, file, pattern = /read-only numbered-prefix compatibility input/) =>
+    res.exitCode === 1 &&
+    res.json.findings.some((f) =>
+      f.level === 'blocking' &&
+      f.rule === 'registration' &&
+      f.message.includes(file) &&
+      pattern.test(f.message))
+
+  // 1. manual-git (including this repo's manual registration + pull-request integration):
+  const manual = mkRepo('manual-git')
+  try {
+    const installHead = manual.git('rev-parse', 'HEAD')
+    // Seed existing mixed records: flat done, numbered-prefix done witness, valid 1.2 folder running.
+    manual.write(`${PATH_DIR}/CP-LEGACY-001.md`, manual.rec({ id: 'CP-LEGACY-001', status: 'done' }))
+    manual.write(`${PATH_DIR}/001-CP-WITNESS-003/index.md`, manual.rec({ id: 'CP-WITNESS-003', status: 'done' }))
+    manual.write(`${PATH_DIR}/002-CP-DRAFT-006/index.md`, manual.rec({ id: 'CP-DRAFT-006', status: 'draft' }))
+    manual.runActive()
+    manual.git('add', '.')
+    manual.git('commit', '-m', 'seed existing mixed records')
+
+    const beforeLive = manual.git('rev-parse', 'HEAD')
+    manual.write(`${PATH_DIR}/CP-LIVE-002/index.md`, manual.rec({
+      id: 'CP-LIVE-002', status: 'running', branch: 'path/cp-live-002', base: beforeLive,
+      rel: `${PATH_DIR}/CP-LIVE-002/index.md`
+    }))
+    manual.runActive()
+    manual.git('add', '.')
+    manual.git('commit', '-m', 'register valid 1.2 path')
+
+    const validTrunk = manual.runCheck(['--base', beforeLive])
+    assert.equal(validTrunk.exitCode, 0, JSON.stringify(validTrunk.json.findings, null, 2))
+
+    // Valid 1.2 path branch passes alongside mixed existing records.
+    manual.git('checkout', '-b', 'path/cp-live-002')
+    const validBranch = manual.runCheck(['--base', 'main'])
+    assert.equal(validBranch.exitCode, 0, JSON.stringify(validBranch.json.findings, null, 2))
+    manual.git('checkout', 'main')
+
+    // Bypass 1: working-tree untracked numbered-prefix running record on main.
+    const wtFile = `${PATH_DIR}/002-CP-WT-004/index.md`
+    manual.write(wtFile, manual.rec({
+      id: 'CP-WT-004', status: 'running', branch: 'path/cp-wt-004', base: installHead
+    }))
+    assert.ok(hasWitnessRefusal(manual.runCheck(), wtFile))
+    rmSync(join(manual.dir, `${PATH_DIR}/002-CP-WT-004`), { recursive: true, force: true })
+
+    // Bypass 2: committed numbered-prefix running record on main (--base).
+    const baseBeforeBypass = manual.git('rev-parse', 'HEAD')
+    const commitFile = `${PATH_DIR}/002-CP-COMMIT-005/index.md`
+    manual.write(commitFile, manual.rec({
+      id: 'CP-COMMIT-005', status: 'running', branch: 'path/cp-commit-005', base: baseBeforeBypass
+    }))
+    manual.runActive()
+    manual.git('add', '.')
+    manual.git('commit', '-m', 'attempt numbered registration on main')
+    assert.ok(hasWitnessRefusal(manual.runCheck(['--base', baseBeforeBypass]), commitFile))
+
+    // Bypass 3: path branch pointing at that numbered-prefix record on main is still not registered.
+    manual.git('checkout', '-b', 'path/cp-commit-005')
+    assert.ok(hasWitnessRefusal(manual.runCheck(['--base', 'main']), commitFile, /not registered as running on the trunk/))
+    manual.git('checkout', 'main')
+
+    // Bypass 4: promoting an existing numbered-prefix draft witness to running.
+    const promoFile = `${PATH_DIR}/002-CP-DRAFT-006/index.md`
+    manual.write(promoFile, manual.rec({
+      id: 'CP-DRAFT-006', status: 'running', branch: 'path/cp-draft-006', base: baseBeforeBypass
+    }))
+    assert.ok(hasWitnessRefusal(manual.runCheck(), promoFile))
+  } finally {
+    rmSync(manual.dir, { recursive: true, force: true })
+  }
+
+  // 2. pull-request registration transport:
+  const pr = mkRepo('pull-request')
+  try {
+    const base = pr.git('rev-parse', 'HEAD')
+    pr.git('checkout', '-b', 'register/cp-pr-007')
+    const prFile = `${PATH_DIR}/002-CP-PR-007/index.md`
+    pr.write(prFile, pr.rec({
+      id: 'CP-PR-007', status: 'running', branch: 'path/cp-pr-007', base
+    }))
+    pr.runActive()
+    pr.git('add', '.')
+    pr.git('commit', '-m', 'attempt numbered PR registration')
+    assert.ok(hasWitnessRefusal(pr.runCheck(['--base', 'main']), prFile))
+  } finally {
+    rmSync(pr.dir, { recursive: true, force: true })
+  }
+})

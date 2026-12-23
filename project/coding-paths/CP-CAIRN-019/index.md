@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-019
   route: full
   status: running
-  current_step: S06
+  current_step: S07
   base_commit: 8e38d98ccfd5f87d57c1ee500396020ca7390b27
   branch: path/cp-cairn-019
   assigned_writer: cairn-unit
@@ -129,21 +129,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-23 (`Accepter ce pé
 - **[S04](./steps/S04.md)** — blocking inconclusive reporting for unreadable required markdown reads — COMPLETE
 - **[S05](./steps/S05.md)** — fictional 1.2.0 update-through-closure fixtures and hold boundary — COMPLETE
 - **[S06](./steps/S06.md)** — manual-git integration merge fidelity and pre-merge trunk gating — COMPLETE
+- **[S07](./steps/S07.md)** — separate witness discovery from live registration and tighten application module note — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 4676d838efc6f15104bddc59ca8f948186004c49 — S05 commit on origin/path/cp-cairn-019
-unit   : 06
+commit : 48ea6d29e00e76b574a39ccf08e8370cd7ae55f0 — S06 commit on origin/path/cp-cairn-019
+unit   : 07
 base   : 8e38d98ccfd5f87d57c1ee500396020ca7390b27
 trunk  : 8e38d98ccfd5f87d57c1ee500396020ca7390b27
 ```
 
 ### Next action
 
-Run closure readiness check for CP-CAIRN-019 (all Definition of done items S01–S06 are implemented and verified) and wait for owner review before any `cairn-close` step.
+Stop before renewed closure, pull request, or merge; await owner review of CP-CAIRN-019 through S07 (and any separate ADR decision on keeping or retiring `<digits>-CP-*/index.md` as a read-only compatibility witness layout).
 
 ### Blockers
 

@@ -87,9 +87,11 @@ export const ACTIVE_FILE = `${PATH_DIR}/ACTIVE.md`
 export const PATHS_BEGIN = '<!-- cairn:paths:begin -->'
 export const PATHS_END = '<!-- cairn:paths:end -->'
 
-/** Both shapes a path declaration takes, plus read-only `<digits>-CP-…/index.md`
- *  trial inputs, capturing the canonical `CP-` id each declares. */
+/** Both normative path declaration layouts, plus read-only `<digits>-CP-…/index.md`
+ *  compatibility witnesses discovered for identity, collision, and integrity
+ *  checks — never admitted as new live registrations. */
 const DECLARATION_FILE = new RegExp(`^${PATH_DIR}/(?:(CP-[^/]+?)\\.md|(?:\\d+-)?(CP-[^/]+?)/index\\.md)$`)
+const NUMBERED_PATH_RECORD = new RegExp(`^${PATH_DIR}/\\d+-CP-[^/]+/index\\.md$`)
 /** ADR-017: `archived` is the single terminal state and the exit for an
  *  abandoned path too, so `active` is gone. It was accepted here and rejected
  *  by PATH_BRANCH_STATUSES, which meant a path declaring it passed `schema`
@@ -1998,6 +2000,14 @@ export function evaluate({
   const previousOf = (file) => (previousPaths instanceof Map
     ? previousPaths.get(file)
     : previousPaths?.[file])
+  for (const path of paths) {
+    if (!NUMBERED_PATH_RECORD.test(path.file) || !stateChanged.includes(path.file)) continue
+    if (!PATH_BRANCH_STATUSES.includes(path.front?.status)) continue
+    const prev = previousOf(path.file)
+    if (prev !== undefined && PATH_BRANCH_STATUSES.includes(prev?.status)) continue
+    add('blocking', 'registration',
+      `${path.file} is a read-only numbered-prefix compatibility input and cannot be admitted as a live registration — register new paths in ${PATH_DIR}/${path.front.id}/index.md`)
+  }
   const arrivingDone = paths.filter((path) =>
     path.front?.status === 'done' &&
     stateChanged.includes(path.file) &&
@@ -2721,7 +2731,7 @@ function pathRegistrationBaseState(trunkRef, branch, paths) {
   // because the trunk may move between authoring the record and merging it.
   // The commit that declared `running` is the one whose parent is the base the
   // work forks from, which is what `base_commit` names.
-  const { commits, statusAt } = recordHistory(trunkRef, recordShapes(id, match.file))
+  const { commits, statusAt } = recordHistory(trunkRef, registrationShapes(id, match.file))
   const registration = statusCommit(commits, statusAt)
   if (!registration) return null
   const parent = gitOrNull(['rev-parse', `${registration}^`])
@@ -2827,6 +2837,13 @@ function pathClosureState(path, record) {
  *  other, and a checker that reads one of them reads half a history. */
 export function recordShapes(id, file = null) {
   return [...new Set([`${PATH_DIR}/${id}.md`, `${PATH_DIR}/${id}/index.md`, ...(file ? [file] : [])])]
+}
+
+/** Normative path declaration shapes accepted for live trunk registration.
+ *  Read-only `<digits>-CP-…/index.md` witnesses stay discoverable via
+ *  `recordShapes()` for identity, collision, and integrity checks only. */
+function registrationShapes(id, file = null) {
+  return recordShapes(id, file).filter((candidate) => !NUMBERED_PATH_RECORD.test(candidate))
 }
 
 /**
@@ -3170,7 +3187,7 @@ function pathRegistrationState(trunkRef, branch, paths) {
  * registered at all.
  */
 function declaredOnTrunk(trunkRef, id, branch, baseCommit, file = null) {
-  return recordShapes(id, file).some((candidate) => {
+  return registrationShapes(id, file).some((candidate) => {
     // gitOrNull pipes stderr: the first shape tried is usually absent, and
     // Git's `fatal: path ... does not exist` above an OK verdict teaches
     // people to ignore the output (greenfield pilot, 2026-09-01).
