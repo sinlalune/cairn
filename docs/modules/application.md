@@ -363,7 +363,10 @@ Relevant reader, compatibility, and fixture suites:
 harness with shared pre-edit openings, concurrent-entrant conflict checks
 reusing `patternsMeet`, automatic tool-invocation event counts in pinned
 regimes separate from scripted decisions and unavailable real prompts/hosted
-metrics, and no active kit changes), and
+metrics, lost-working-copy recovery from bare Git refs, review-lifecycle
+guards against duplicate in-flight orders, altered/fabricated transcripts,
+stale/late verdicts, self-reviews, unknown statuses, and post-candidate
+product/help/docs/unclassified-metadata edits, and no active kit changes), and
 [`cairn-protected-closure.test.mjs`](../../tools/cairn-protected-closure.test.mjs)
 (the pinned `940708e04bc891c158c09d128e4c8c1190fd3921` baseline-vs-candidate
 suite for `CP-CAIRN-020`, covering registration, closure surface/field

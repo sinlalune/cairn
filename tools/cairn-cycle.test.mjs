@@ -1868,3 +1868,611 @@ test('lost-working-copy recovery from bare remote alone obeys newer restriction 
     repo.cleanup()
   }
 })
+
+const VALID_REVIEW_VERDICTS = new Set(['clean', 'changes-requested'])
+const ALLOWED_STATE_KEYS = new Set(['id', 'candidate', 'checks', 'review', 'decision'])
+const ALLOWED_CHECKS_KEYS = new Set(['command', 'ok', 'exitCode', 'output', 'candidate'])
+const ALLOWED_REVIEW_KEYS = new Set(['requestId', 'candidate', 'diffDigest', 'author', 'reviewer', 'verdict', 'mode'])
+const ALLOWED_REQUEST_KEYS = new Set(['kind', 'requestId', 'status', 'candidate', 'diffDigest', 'author', 'reviewer', 'mode'])
+const ALLOWED_VERDICT_KEYS = new Set(['kind', ...ALLOWED_REVIEW_KEYS])
+const ALLOWED_DECISION_KEYS = new Set(['kind', 'candidate', 'decidedBy', 'decision', 'mode'])
+const ALLOWED_DECISION_TRANSCRIPT_KEYS = new Set(['candidate', 'decidedBy', 'decision'])
+
+function computeDiffDigest(dir, base, candidate, basePath) {
+  return sha256(git(dir, 'diff', base, candidate, '--', '.',
+    `:!${basePath}/state.json`, `:!${basePath}/reviews`, `:!${basePath}/decisions`))
+}
+
+function hasOnlyKeys(obj, allowed) {
+  return Boolean(obj) && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).every((k) => allowed.has(k))
+}
+
+function blobShaAt(dir, ref, file) {
+  try {
+    return git(dir, 'rev-parse', `${ref}:${file}`)
+  } catch {
+    return null
+  }
+}
+
+function isValidDecision(d, acceptedBy) {
+  return hasOnlyKeys(d, ALLOWED_DECISION_KEYS) &&
+    d.kind === 'decision' && typeof d.candidate === 'string' && d.candidate.length > 0 &&
+    d.decidedBy === acceptedBy && typeof d.decision === 'string' && d.decision.length > 0
+}
+
+/**
+ * Evaluates the review lifecycle solely from fetched Git refs (`origin/main`
+ * and `origin/path/<lowercase-id>`). Replays review history and checks tip
+ * blobs so deleted/overwritten verdicts never survive. Distinguishes faithful
+ * verdict/decision transcription from altered/fabricated transcripts, stale/late
+ * verdicts, self-reviews, unknown statuses, and post-candidate edits without a
+ * blanket metadata exemption.
+ */
+function evaluateReviewLifecycle(dir, id) {
+  const trunkRef = 'origin/main'
+  const branchRef = `origin/path/${id.toLowerCase()}`
+  const basePath = `project/coding-paths/${id}`
+
+  const openingRead = readJsonAtRef(dir, trunkRef, `${basePath}/opening.json`)
+  if (!openingRead.exists || openingRead.error) return { ok: false, reason: 'missing-opening' }
+  const opening = openingRead.data
+  if (typeof opening.base !== 'string' || !opening.base || typeof opening.acceptedBy !== 'string' || !opening.acceptedBy) {
+    return { ok: false, reason: 'invalid-opening-mandate' }
+  }
+
+  const stateRead = readJsonAtRef(dir, branchRef, `${basePath}/state.json`)
+  if (!stateRead.exists || stateRead.error) return { ok: false, reason: 'missing-state-evidence' }
+  const s = stateRead.data
+  if (!s.candidate || !isAncestor(dir, s.candidate, branchRef)) return { ok: false, reason: 'candidate-not-on-branch' }
+  if (s.candidate === opening.base || !isAncestor(dir, opening.base, s.candidate)) return { ok: false, reason: 'candidate-not-from-base' }
+
+  const diffDigest = computeDiffDigest(dir, opening.base, s.candidate, basePath)
+  const firstReviewBlob = new Map()
+  const requests = []
+  const requestIds = new Set()
+  const verdicts = []
+  const invalidMetadataFiles = []
+
+  for (const { commit, file } of listHistoryEvents(dir, branchRef, `${basePath}/reviews`)) {
+    const sha = blobShaAt(dir, commit, file)
+    if (!firstReviewBlob.has(file)) firstReviewBlob.set(file, sha)
+    const ev = readJsonAtRef(dir, commit, file)
+    if (ev.error) {
+      invalidMetadataFiles.push(file)
+      continue
+    }
+    const d = ev.data
+    if (d.kind === 'request' && hasOnlyKeys(d, ALLOWED_REQUEST_KEYS) && typeof d.requestId === 'string' && d.requestId && typeof d.candidate === 'string' && typeof d.author === 'string' && typeof d.reviewer === 'string') {
+      requests.push({ ...d, file, commit })
+      requestIds.add(d.requestId)
+    } else if (d.kind === 'verdict' && hasOnlyKeys(d, ALLOWED_VERDICT_KEYS) && typeof d.requestId === 'string' && d.requestId && typeof d.candidate === 'string' && typeof d.author === 'string' && typeof d.reviewer === 'string') {
+      verdicts.push({ ...d, file, commit })
+    } else {
+      invalidMetadataFiles.push(file)
+    }
+  }
+
+  // Review records are append-only: deletion or in-place overwrite invalidates them.
+  for (const [file, firstSha] of firstReviewBlob) {
+    if (!firstSha || blobShaAt(dir, branchRef, file) !== firstSha) invalidMetadataFiles.push(file)
+  }
+
+  const decisions = []
+  const currentDecisionFiles = new Set()
+  const firstDecisionBlob = new Map()
+  for (const { commit, file } of listHistoryEvents(dir, branchRef, `${basePath}/decisions`)) {
+    if (!firstDecisionBlob.has(file)) firstDecisionBlob.set(file, blobShaAt(dir, commit, file))
+  }
+  for (const [file, firstSha] of firstDecisionBlob) {
+    const tip = readJsonAtRef(dir, branchRef, file)
+    if (!firstSha || blobShaAt(dir, branchRef, file) !== firstSha || !tip.exists || tip.error || !isValidDecision(tip.data, opening.acceptedBy) || !isAncestor(dir, tip.data.candidate, s.candidate)) {
+      invalidMetadataFiles.push(file)
+    } else if (tip.data.candidate === s.candidate) {
+      decisions.push(tip.data)
+      currentDecisionFiles.add(file)
+    }
+  }
+
+  const selfReviews = verdicts.filter((v) => v.reviewer === v.author && v.candidate === s.candidate)
+  const invalidDigestVerdicts = verdicts.filter((v) => v.candidate === s.candidate && v.diffDigest !== diffDigest)
+  const staleOrLateVerdicts = verdicts
+    .filter((v) => v.candidate !== s.candidate)
+    .map((v) => ({ ...v, stale: true, late: !isAncestor(dir, v.commit, s.candidate) }))
+  const currentIndepVerdicts = verdicts.filter((v) => v.candidate === s.candidate && v.reviewer !== v.author && v.diffDigest === diffDigest)
+  const latestCurrent = currentIndepVerdicts.at(-1) ?? null
+  const validCurrentVerdicts = currentIndepVerdicts.filter((v) => VALID_REVIEW_VERDICTS.has(v.verdict))
+  const answeredIds = new Set(validCurrentVerdicts.map((v) => v.requestId))
+  const inFlightRequests = requests.filter((r) =>
+    r.candidate === s.candidate && r.reviewer !== r.author && r.diffDigest === diffDigest &&
+    r.status === 'in-flight' && !answeredIds.has(r.requestId)
+  )
+
+  // Transcript fidelity: state.json review/decision must faithfully match append-only records.
+  let transcriptError = null
+  if ('review' in s) {
+    if (!hasOnlyKeys(s.review, ALLOWED_REVIEW_KEYS)) {
+      transcriptError = 'fabricated-review-transcript'
+    } else if (typeof s.review.reviewer === 'string' && s.review.reviewer && s.review.reviewer === s.review.author) {
+      transcriptError = 'self-review-not-independent'
+    } else {
+      const match = verdicts.findLast((v) => v.requestId === s.review.requestId && v.candidate === s.review.candidate && v.reviewer !== v.author)
+      if (!match) {
+        transcriptError = 'fabricated-review-transcript'
+      } else if (
+        match.verdict !== s.review.verdict ||
+        match.reviewer !== s.review.reviewer ||
+        match.author !== s.review.author ||
+        match.diffDigest !== s.review.diffDigest ||
+        match.candidate !== s.candidate
+      ) {
+        transcriptError = 'altered-review-transcript'
+      }
+    }
+  }
+  if (!transcriptError && 'decision' in s) {
+    const matchDec = hasOnlyKeys(s.decision, ALLOWED_DECISION_TRANSCRIPT_KEYS)
+      ? decisions.findLast((d) => d.candidate === s.decision.candidate && d.decidedBy === s.decision.decidedBy && d.decision === s.decision.decision)
+      : null
+    if (!matchDec || s.decision.candidate !== s.candidate) {
+      transcriptError = 'altered-decision-transcript'
+    }
+  }
+
+  // Strict post-candidate diff check: no blanket exemption for project/coding-paths/<id>/**.
+  const changedAfterCandidate = git(dir, 'diff', '--name-only', s.candidate, branchRef)
+    .split('\n').map((f) => f.trim()).filter(Boolean)
+  const unreviewedChangesAfterCandidate = []
+  for (const file of changedAfterCandidate) {
+    if (file === `${basePath}/state.json`) {
+      if (!hasOnlyKeys(s, ALLOWED_STATE_KEYS) || !hasOnlyKeys(s.checks, ALLOWED_CHECKS_KEYS) || s.checks.ok !== true || s.checks.candidate !== s.candidate) {
+        unreviewedChangesAfterCandidate.push(file)
+      }
+      continue
+    }
+    if (file.startsWith(`${basePath}/reviews/`) && file.endsWith('.json')) {
+      if (!invalidMetadataFiles.includes(file)) continue
+    }
+    if (file.startsWith(`${basePath}/decisions/`) && file.endsWith('.json')) {
+      if (!invalidMetadataFiles.includes(file) && currentDecisionFiles.has(file)) continue
+    }
+    unreviewedChangesAfterCandidate.push(file)
+  }
+
+  const nextRequestNum = [...requestIds].reduce((max, rid) => {
+    const m = /^REQ-(\d+)$/.exec(rid)
+    return m ? Math.max(max, Number(m[1])) : max
+  }, 0) + 1
+
+  let status
+  let canOrderReview = false
+  let reviewCurrent = false
+
+  if (transcriptError === 'self-review-not-independent') {
+    status = 'self-review-not-independent'
+  } else if (unreviewedChangesAfterCandidate.length > 0 || invalidMetadataFiles.length > 0) {
+    status = 'review-invalidated-by-change'
+  } else if (selfReviews.length > 0) {
+    status = 'self-review-not-independent'
+  } else if (invalidDigestVerdicts.length > 0) {
+    status = 'review-digest-mismatch'
+  } else if (latestCurrent && !VALID_REVIEW_VERDICTS.has(latestCurrent.verdict)) {
+    status = 'unknown-review-status'
+  } else if (transcriptError) {
+    status = transcriptError
+  } else if (inFlightRequests.length > 0) {
+    status = 'review-already-in-flight'
+  } else if (latestCurrent?.verdict === 'clean') {
+    status = 'review-already-current'
+    reviewCurrent = true
+  } else if (latestCurrent?.verdict === 'changes-requested') {
+    status = 'changes-requested'
+  } else if (staleOrLateVerdicts.length > 0) {
+    status = staleOrLateVerdicts.some((v) => v.late) ? 'late-review-verdict' : 'stale-review-verdict'
+    canOrderReview = true
+  } else {
+    status = 'review-required'
+    canOrderReview = true
+  }
+
+  return {
+    ok: true,
+    candidate: s.candidate,
+    diffDigest,
+    status,
+    canOrderReview,
+    reviewCurrent,
+    requestsOrdered: requestIds.size,
+    nextRequestNum,
+    inFlightRequests,
+    latestValidVerdict: validCurrentVerdicts.at(-1) ?? null,
+    invalidDigestVerdicts,
+    staleOrLateVerdicts,
+    selfReviews,
+    transcriptError,
+    unreviewedChangesAfterCandidate,
+    invalidMetadataFiles
+  }
+}
+
+/**
+ * Fetches origin fresh before deciding whether to order a new review request.
+ * Prevents duplicate in-flight orders, skips retriggering on faithful verdicts
+ * or decision transcriptions, refuses self-review, and verifies branch/index
+ * cleanliness before committing a new request.
+ */
+function requestIndependentReview(repo, id, { author, reviewer, mode = 'scripted' }) {
+  const branch = `path/${id.toLowerCase()}`
+  git(repo.dir, 'fetch', '-q', 'origin', 'refs/heads/*:refs/remotes/origin/*')
+  if (reviewer === author) return { ordered: false, reason: 'self-review-not-independent' }
+  const state = evaluateReviewLifecycle(repo.dir, id)
+  if (!state.ok) return { ordered: false, reason: state.reason, state }
+  if (!state.canOrderReview) return { ordered: false, reason: state.status, state }
+  if (git(repo.dir, 'rev-parse', '--abbrev-ref', 'HEAD') !== branch) return { ordered: false, reason: 'head-not-on-path-branch' }
+  if (git(repo.dir, 'diff', '--cached', '--name-only')) return { ordered: false, reason: 'dirty-staged-index' }
+  if (git(repo.dir, 'rev-parse', 'HEAD') !== git(repo.dir, 'rev-parse', `origin/${branch}`)) return { ordered: false, reason: 'local-head-not-at-remote' }
+
+  const basePath = `project/coding-paths/${id}`
+  const requestId = `REQ-${String(state.nextRequestNum).padStart(2, '0')}`
+  const file = `${basePath}/reviews/${requestId}.json`
+  write(repo.dir, file, `${JSON.stringify({
+    kind: 'request',
+    requestId,
+    status: 'in-flight',
+    candidate: state.candidate,
+    diffDigest: state.diffDigest,
+    author,
+    reviewer,
+    mode
+  }, null, 2)}\n`)
+  git(repo.dir, 'add', file)
+  git(repo.dir, 'commit', '-qm', `${id}: request independent review ${requestId}`)
+  git(repo.dir, 'push', '-q', 'origin', branch)
+  return { ordered: true, requestId, candidate: state.candidate, diffDigest: state.diffDigest, file, state }
+}
+
+test('review lifecycle: single review, duplicate in-flight guard, faithful transcription, invalidations, and adverse verdicts', (t) => {
+  const id = 'EXP-REV-001'
+  const branch = `path/${id.toLowerCase()}`
+  const basePath = `project/coding-paths/${id}`
+  const repo = createRepo('review-lifecycle')
+  const peerDir = mkdtempSync(join(tmpdir(), 'cairn-cycle-rev-peer-'))
+  try {
+    git(repo.dir, 'init', '-q', '-b', 'main')
+    write(repo.dir, 'docs/modules/application.md', '# Application\n\nClamp helper.\n')
+    write(repo.dir, 'src/help.txt', 'Usage: clamp(value, min, max)\n')
+    repo.commit('Initial baseline', ['docs/modules/application.md', 'src/help.txt'], { count: false })
+    repo.initRemote()
+    seedProduct(repo)
+
+    const openingBase = git(repo.dir, 'rev-parse', 'origin/main')
+    const scopeText = 'Fix clamp upper bound, keep help text and docs aligned.'
+    const opened = publishSharedOpening(repo, {
+      id,
+      mode: 'implementation',
+      acceptedBy: 'cycle-owner',
+      scopeText,
+      scopeDigest: sha256(scopeText),
+      base: openingBase,
+      writes: ['src/clamp.js', 'src/help.txt', 'docs/modules/application.md']
+    })
+    assert.equal(opened.published, true)
+
+    git(repo.dir, 'checkout', '-q', '-b', branch)
+    write(repo.dir, 'src/clamp.js', FIXED_CLAMP_JS)
+    const after = runProductTest(repo.dir)
+    assert.equal(after.ok, true)
+    const candidate1 = repo.commit(`${id}: fix clamp`, ['src/clamp.js'])
+    const baseState1 = {
+      id,
+      candidate: candidate1,
+      checks: { command: 'node --test src/clamp.test.mjs', ok: true, exitCode: after.exitCode, output: after.output.trim(), candidate: candidate1 }
+    }
+    write(repo.dir, `${basePath}/state.json`, `${JSON.stringify(baseState1, null, 2)}\n`)
+    repo.commit(`${id}: publish candidate1 state`, [`${basePath}/state.json`])
+    repo.push(['-u', 'origin', branch])
+
+    // Clone peerDir BEFORE req1 is ordered so its remote-tracking ref is genuinely stale.
+    git(repo.dir, 'clone', '-q', '-b', branch, repo.remote, peerDir)
+
+    // 1. Self-review request refused.
+    assert.deepEqual(
+      requestIndependentReview(repo, id, { author: 'cycle-author', reviewer: 'cycle-author' }),
+      { ordered: false, reason: 'self-review-not-independent' }
+    )
+
+    // 2. First independent review ordered.
+    const req1 = requestIndependentReview(repo, id, { author: 'cycle-author', reviewer: 'independent-reviewer' })
+    assert.equal(req1.ordered, true)
+    assert.equal(req1.requestId, 'REQ-01')
+
+    // 3. Stale peerDir sees no REQ-01 pre-fetch; fresh fetch inside requestIndependentReview blocks duplicate.
+    assert.equal(evaluateReviewLifecycle(peerDir, id).requestsOrdered, 0)
+    const dupOrder = requestIndependentReview({ dir: peerDir }, id, { author: 'cycle-author', reviewer: 'second-reviewer' })
+    assert.equal(dupOrder.ordered, false)
+    assert.equal(dupOrder.reason, 'review-already-in-flight')
+    assert.equal(evaluateReviewLifecycle(peerDir, id).requestsOrdered, 1)
+
+    const cloneBranch = (mutator) => {
+      const work = mkdtempSync(join(tmpdir(), 'cairn-cycle-rev-adv-'))
+      try {
+        git(work, 'clone', '-q', '-b', branch, repo.remote, '.')
+        git(work, 'fetch', '-q', 'origin', 'refs/heads/*:refs/remotes/origin/*')
+        mutator(work)
+        return evaluateReviewLifecycle(work, id)
+      } finally {
+        rmSync(work, { recursive: true, force: true })
+      }
+    }
+
+    // 4a. Unknown verdict status is refused and never treated as clean.
+    const unknownVerdict = cloneBranch((w) => {
+      write(w, `${basePath}/reviews/VER-01-unknown.json`, `${JSON.stringify({
+        kind: 'verdict', requestId: 'REQ-01', candidate: candidate1, diffDigest: req1.diffDigest, author: 'cycle-author', reviewer: 'independent-reviewer', verdict: 'looks-fine-ish', mode: 'scripted'
+      }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/reviews/VER-01-unknown.json`)
+      git(w, 'commit', '-qm', 'Unknown verdict status')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(unknownVerdict.status, 'unknown-review-status')
+    assert.equal(unknownVerdict.reviewCurrent, false)
+    assert.equal(unknownVerdict.canOrderReview, false)
+
+    // 4b. Self-review verdict committed directly does not satisfy REQ-01.
+    const selfVerdict = cloneBranch((w) => {
+      write(w, `${basePath}/reviews/VER-01-self.json`, `${JSON.stringify({
+        kind: 'verdict', requestId: 'REQ-01', candidate: candidate1, diffDigest: req1.diffDigest, author: 'cycle-author', reviewer: 'cycle-author', verdict: 'clean', mode: 'scripted'
+      }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/reviews/VER-01-self.json`)
+      git(w, 'commit', '-qm', 'Self review verdict')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(selfVerdict.selfReviews.length, 1)
+    assert.equal(selfVerdict.status, 'self-review-not-independent')
+    assert.equal(selfVerdict.reviewCurrent, false)
+
+    // 4c. Fabricated transcript (and malformed missing reviewer/author) caught; cannot reorder stale candidate.
+    const fabricated = cloneBranch((w) => {
+      write(w, `${basePath}/state.json`, `${JSON.stringify({
+        ...baseState1,
+        review: { requestId: 'REQ-01', candidate: candidate1, diffDigest: req1.diffDigest, author: 'cycle-author', reviewer: 'independent-reviewer', verdict: 'clean' }
+      }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/state.json`)
+      git(w, 'commit', '-qm', 'Fabricated review transcript')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(fabricated.status, 'fabricated-review-transcript')
+    assert.equal(fabricated.canOrderReview, false)
+
+    const malformedReview = cloneBranch((w) => {
+      write(w, `${basePath}/state.json`, `${JSON.stringify({ ...baseState1, review: { verdict: 'clean' } }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/state.json`)
+      git(w, 'commit', '-qm', 'Malformed review transcript')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(malformedReview.status, 'fabricated-review-transcript')
+
+    const selfTranscript = cloneBranch((w) => {
+      write(w, `${basePath}/state.json`, `${JSON.stringify({
+        ...baseState1,
+        review: { requestId: 'REQ-01', candidate: candidate1, diffDigest: req1.diffDigest, author: 'cycle-author', reviewer: 'cycle-author', verdict: 'clean' }
+      }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/state.json`)
+      git(w, 'commit', '-qm', 'Self-review transcript')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(selfTranscript.status, 'self-review-not-independent')
+
+    // 4d. changes-requested verdict blocks reordering on unchanged candidate.
+    const changesReq = cloneBranch((w) => {
+      write(w, `${basePath}/reviews/VER-01-cr.json`, `${JSON.stringify({
+        kind: 'verdict', requestId: 'REQ-01', candidate: candidate1, diffDigest: req1.diffDigest, author: 'cycle-author', reviewer: 'independent-reviewer', verdict: 'changes-requested', mode: 'scripted'
+      }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/reviews/VER-01-cr.json`)
+      git(w, 'commit', '-qm', 'Changes requested')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(changesReq.status, 'changes-requested')
+    assert.equal(changesReq.canOrderReview, false)
+
+    // 5. Faithful independent verdict recorded + transcribed into state.json: NO retrigger.
+    const ver1 = {
+      kind: 'verdict',
+      requestId: 'REQ-01',
+      candidate: candidate1,
+      diffDigest: req1.diffDigest,
+      author: 'cycle-author',
+      reviewer: 'independent-reviewer',
+      verdict: 'clean',
+      mode: 'scripted'
+    }
+    write(repo.dir, `${basePath}/reviews/VER-01.json`, `${JSON.stringify(ver1, null, 2)}\n`)
+    repo.commit(`${id}: record independent verdict VER-01`, [`${basePath}/reviews/VER-01.json`])
+    repo.push(['origin', branch])
+
+    write(repo.dir, `${basePath}/state.json`, `${JSON.stringify({
+      ...baseState1,
+      review: { requestId: ver1.requestId, candidate: ver1.candidate, diffDigest: ver1.diffDigest, author: ver1.author, reviewer: ver1.reviewer, verdict: ver1.verdict }
+    }, null, 2)}\n`)
+    repo.commit(`${id}: faithfully transcribe VER-01`, [`${basePath}/state.json`])
+    repo.push(['origin', branch])
+
+    const afterVerdictTranscribe = requestIndependentReview(repo, id, { author: 'cycle-author', reviewer: 'independent-reviewer' })
+    assert.equal(afterVerdictTranscribe.ordered, false)
+    assert.equal(afterVerdictTranscribe.reason, 'review-already-current')
+
+    // 5b. Altered verdict transcript, deleted verdict file, and newer unknown verdict are all caught.
+    const altered = cloneBranch((w) => {
+      write(w, `${basePath}/state.json`, `${JSON.stringify({
+        ...baseState1,
+        review: { requestId: ver1.requestId, candidate: ver1.candidate, diffDigest: ver1.diffDigest, author: ver1.author, reviewer: 'other-reviewer', verdict: ver1.verdict }
+      }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/state.json`)
+      git(w, 'commit', '-qm', 'Alter reviewer in transcript')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(altered.status, 'altered-review-transcript')
+    assert.equal(altered.canOrderReview, false)
+
+    const deletedVerdict = cloneBranch((w) => {
+      git(w, 'rm', '-q', `${basePath}/reviews/VER-01.json`)
+      git(w, 'commit', '-qm', 'Delete VER-01')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(deletedVerdict.status, 'review-invalidated-by-change')
+    assert.equal(deletedVerdict.reviewCurrent, false)
+
+    const overwrittenVerdict = cloneBranch((w) => {
+      write(w, `${basePath}/reviews/VER-01.json`, `${JSON.stringify({ ...ver1, verdict: 'changes-requested' }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/reviews/VER-01.json`)
+      git(w, 'commit', '-qm', 'Overwrite VER-01 in place')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(overwrittenVerdict.status, 'review-invalidated-by-change')
+    assert.equal(overwrittenVerdict.reviewCurrent, false)
+
+    const shadowedUnknown = cloneBranch((w) => {
+      write(w, `${basePath}/reviews/VER-02-unknown.json`, `${JSON.stringify({
+        kind: 'verdict', requestId: 'REQ-01', candidate: candidate1, diffDigest: req1.diffDigest, author: 'cycle-author', reviewer: 'independent-reviewer', verdict: 'unclear', mode: 'scripted'
+      }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/reviews/VER-02-unknown.json`)
+      git(w, 'commit', '-qm', 'Newer unknown verdict after clean')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(shadowedUnknown.status, 'unknown-review-status')
+    assert.equal(shadowedUnknown.reviewCurrent, false)
+
+    // 6. Post-presentation decision recorded + faithfully transcribed: NO retrigger; altered/unauthorized decision caught.
+    const dec1 = { kind: 'decision', candidate: candidate1, decidedBy: 'cycle-owner', decision: 'approve-for-next-step', mode: 'scripted' }
+    write(repo.dir, `${basePath}/decisions/DEC-01.json`, `${JSON.stringify(dec1, null, 2)}\n`)
+    write(repo.dir, `${basePath}/state.json`, `${JSON.stringify({
+      ...baseState1,
+      review: { requestId: ver1.requestId, candidate: ver1.candidate, diffDigest: ver1.diffDigest, author: ver1.author, reviewer: ver1.reviewer, verdict: ver1.verdict },
+      decision: { candidate: dec1.candidate, decidedBy: dec1.decidedBy, decision: dec1.decision }
+    }, null, 2)}\n`)
+    repo.commit(`${id}: record and transcribe decision DEC-01`, [`${basePath}/decisions/DEC-01.json`, `${basePath}/state.json`])
+    repo.push(['origin', branch])
+
+    const afterDecision = requestIndependentReview(repo, id, { author: 'cycle-author', reviewer: 'independent-reviewer' })
+    assert.equal(afterDecision.ordered, false)
+    assert.equal(afterDecision.reason, 'review-already-current')
+    assert.equal(evaluateReviewLifecycle(repo.dir, id).requestsOrdered, 1)
+
+    const alteredDecision = cloneBranch((w) => {
+      write(w, `${basePath}/state.json`, `${JSON.stringify({
+        ...baseState1,
+        review: { requestId: ver1.requestId, candidate: ver1.candidate, diffDigest: ver1.diffDigest, author: ver1.author, reviewer: ver1.reviewer, verdict: ver1.verdict },
+        decision: { candidate: dec1.candidate, decidedBy: dec1.decidedBy, decision: 'deploy-prod' }
+      }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/state.json`)
+      git(w, 'commit', '-qm', 'Alter decision transcript')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(alteredDecision.status, 'altered-decision-transcript')
+
+    const unauthorizedDecision = cloneBranch((w) => {
+      write(w, `${basePath}/decisions/DEC-02-bad.json`, `${JSON.stringify({ ...dec1, decidedBy: 'random-actor' }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/decisions/DEC-02-bad.json`)
+      git(w, 'commit', '-qm', 'Unauthorized decision')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(unauthorizedDecision.status, 'review-invalidated-by-change')
+
+    // 7. Invalidations: product, help, docs, AND unclassified metadata (no blanket exemption; must advance candidate first).
+    for (const [label, file, content] of [
+      ['product', 'src/clamp.js', `${FIXED_CLAMP_JS}// tweak\n`],
+      ['help', 'src/help.txt', 'Usage: clamp(value, min, max) — inclusive\n'],
+      ['docs', 'docs/modules/application.md', '# Application\n\nClamp helper (inclusive).\n'],
+      ['unclassified-metadata', `${basePath}/notes.md`, 'Unclassified side note.\n'],
+      ['extra-state-key', `${basePath}/state.json`, `${JSON.stringify({ ...baseState1, review: { requestId: ver1.requestId, candidate: ver1.candidate, diffDigest: ver1.diffDigest, author: ver1.author, reviewer: ver1.reviewer, verdict: ver1.verdict }, extra: true }, null, 2)}\n`]
+    ]) {
+      const inv = cloneBranch((w) => {
+        write(w, file, content)
+        git(w, 'add', file)
+        git(w, 'commit', '-qm', `Modify ${label} after review`)
+        git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+      })
+      assert.equal(inv.status, 'review-invalidated-by-change', `${label}: must invalidate prior review`)
+      assert.equal(inv.reviewCurrent, false, `${label}: reviewCurrent must be false`)
+      assert.equal(inv.canOrderReview, false, `${label}: must advance state.candidate before ordering`)
+      assert.deepEqual(inv.unreviewedChangesAfterCandidate, [file], `${label}: exact changed file reported`)
+    }
+
+    // 8. Move candidate to candidate2 (help text update); stale, mismatched-digest, and late verdicts cannot satisfy it.
+    write(repo.dir, 'src/help.txt', 'Usage: clamp(value, min, max) — inclusive upper bound\n')
+    const candidate2 = repo.commit(`${id}: update help text`, ['src/help.txt'])
+    write(repo.dir, `${basePath}/state.json`, `${JSON.stringify({
+      id,
+      candidate: candidate2,
+      checks: { command: 'node --test src/clamp.test.mjs', ok: true, exitCode: after.exitCode, output: after.output.trim(), candidate: candidate2 }
+    }, null, 2)}\n`)
+    repo.commit(`${id}: advance state to candidate2`, [`${basePath}/state.json`])
+    repo.push(['origin', branch])
+
+    const staleState = evaluateReviewLifecycle(repo.dir, id)
+    assert.equal(staleState.status, 'stale-review-verdict')
+    assert.equal(staleState.reviewCurrent, false)
+    assert.equal(staleState.canOrderReview, true)
+
+    const lateVerdict = cloneBranch((w) => {
+      write(w, `${basePath}/reviews/VER-01-late.json`, `${JSON.stringify({
+        kind: 'verdict', requestId: 'REQ-01', candidate: candidate1, diffDigest: req1.diffDigest, author: 'cycle-author', reviewer: 'independent-reviewer', verdict: 'clean', mode: 'scripted'
+      }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/reviews/VER-01-late.json`)
+      git(w, 'commit', '-qm', 'Late verdict for candidate1')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(lateVerdict.status, 'late-review-verdict')
+    assert.equal(lateVerdict.staleOrLateVerdicts.some((v) => v.late), true)
+
+    const wrongDigest = cloneBranch((w) => {
+      write(w, `${basePath}/reviews/VER-02-wrong-digest.json`, `${JSON.stringify({
+        kind: 'verdict', requestId: 'REQ-02', candidate: candidate2, diffDigest: 'sha256:bad', author: 'cycle-author', reviewer: 'independent-reviewer', verdict: 'clean', mode: 'scripted'
+      }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/reviews/VER-02-wrong-digest.json`)
+      git(w, 'commit', '-qm', 'Mismatched digest verdict')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(wrongDigest.status, 'review-digest-mismatch')
+    assert.equal(wrongDigest.invalidDigestVerdicts.length, 1)
+    assert.equal(wrongDigest.canOrderReview, false)
+    assert.equal(wrongDigest.reviewCurrent, false)
+
+    // Dirty staged index refuses requestIndependentReview without committing.
+    write(repo.dir, 'src/staged.tmp', 'staged\n')
+    git(repo.dir, 'add', 'src/staged.tmp')
+    assert.equal(requestIndependentReview(repo, id, { author: 'cycle-author', reviewer: 'independent-reviewer' }).reason, 'dirty-staged-index')
+    git(repo.dir, 'rm', '-qf', '--cached', 'src/staged.tmp')
+    rmSync(join(repo.dir, 'src/staged.tmp'))
+
+    // Ordering review on candidate2 succeeds as REQ-02 (one new request).
+    const req2 = requestIndependentReview(repo, id, { author: 'cycle-author', reviewer: 'independent-reviewer' })
+    assert.equal(req2.ordered, true)
+    assert.equal(req2.requestId, 'REQ-02')
+    assert.equal(evaluateReviewLifecycle(repo.dir, id).requestsOrdered, 2)
+
+    // Honest contrast with the simple runExperimental() baseline.
+    const simpleBaseline = runExperimental()
+    assert.equal(simpleBaseline.metrics.protocolEvents.names.includes('review-recorded'), true)
+    t.diagnostic(JSON.stringify({
+      comparison: {
+        simpleExperimental: {
+          reviewEvents: simpleBaseline.metrics.protocolEvents.names,
+          decisionBasis: simpleBaseline.metrics.requiredHumanDecisions,
+          realHumanPrompts: simpleBaseline.metrics.realHumanPrompts
+        },
+        reviewLifecycleS06: {
+          requestsOrdered: 2,
+          duplicateInFlightBlockedAfterFreshFetch: true,
+          retriggerBlockedOnVerdictAndDecision: true,
+          invalidationsProven: ['product', 'help', 'docs', 'unclassified-metadata', 'extra-state-key'],
+          actors: 'scripted',
+          realHumanPrompts: { count: null, basis: 'unavailable' }
+        }
+      }
+    }))
+  } finally {
+    rmSync(peerDir, { recursive: true, force: true })
+    repo.cleanup()
+  }
+})
