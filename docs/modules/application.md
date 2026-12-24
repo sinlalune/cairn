@@ -370,8 +370,10 @@ strict-ancestor vs grouped-publication receipt-ref order proofs, duplicate
 in-flight orders, altered/fabricated transcripts, stale/late verdicts,
 self-reviews, unknown statuses, and post-candidate
 product/help/docs/unclassified-metadata edits), delegated integration guards
-(reusing recovery restrictions with shared `merge-to-main`/`merge` vocabulary,
-unresolved-draft history replay with no blanket metadata exemption, fresh
+(reusing recovery restrictions with a shared vocabulary covering `*`,
+`integrate`, `merge-to-main`/`merge`, and known effects — failing closed on
+unknown or invalid owner restriction entries while allowing an authorized merge
+under a known `deploy`-only hold — unresolved-draft history replay with no blanket metadata exemption, fresh
 `fetch --prune` removing stale tracking refs distinct from revocation, and
 review-lifecycle proofs; verifying exact candidate, scope digest, `writes:`,
 unrelated vs overlapping intervening trunk changes, missing/inaccessible/unknown-validity

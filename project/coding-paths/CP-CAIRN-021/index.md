@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-021
   route: full
   status: running
-  current_step: S09
+  current_step: S10
   base_commit: 42be70f01e0e7a15440a9d341685131d94013566
   branch: path/cp-cairn-021
   assigned_writer: cairn-unit
@@ -113,21 +113,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-24 (`Enregistrer et 
 - **[S07](./steps/S07.md)** — five-field request/verdict matching and order-proof variants — COMPLETE
 - **[S08](./steps/S08.md)** — delegated integration checks and side-effect guards — COMPLETE
 - **[S09](./steps/S09.md)** — harden S08 restriction vocabulary, remote-ref presence, and unresolved-draft guards — COMPLETE
+- **[S10](./steps/S10.md)** — restore wildcard/integrate restriction protections and fail closed on unknown or invalid restrictions — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 4e2758923391d46b469dcbd30c3c0a09ca6385cb
-unit   : 09
+commit : 46dfaf5c3ce6cd00444be1bb704e52ba17d74f2e
+unit   : 10
 base   : 42be70f01e0e7a15440a9d341685131d94013566
 trunk  : 42be70f01e0e7a15440a9d341685131d94013566
 ```
 
 ### Next action
 
-Run `S10` on `path/cp-cairn-021` (separate step) to implement DoD item 6 post-integration and journal verification across both `manual-git` and `pull-request` transports (distinguishing integrated, distributed, and deferred-observation-pending states, and proving resume triggers neither a second merge nor premature closure). (Remaining after `S10`: bare-remote protected-trunk closure variants under ADR-048, and final verdict in `docs/modules/application.md` and `tools/soundness.md`.)
+Run `S11` on `path/cp-cairn-021` (separate step) to implement DoD item 6 post-integration and journal verification across both `manual-git` and `pull-request` transports (distinguishing integrated, distributed, and deferred-observation-pending states, and proving resume triggers neither a second merge nor premature closure). (Remaining after `S11`: bare-remote protected-trunk closure variants under ADR-048, and final verdict in `docs/modules/application.md` and `tools/soundness.md`.)
 
 ### Owner standing communication preference
 

@@ -1242,9 +1242,9 @@ function readActiveRestrictions(dir, trunkRef, basePath, acceptedBy) {
       continue
     }
     const d = ev.data
-    if (d.kind === 'lift' && d.issuedBy === acceptedBy && typeof d.lifts === 'string' && d.lifts) {
+    if (d.kind === 'lift' && d.issuedBy === acceptedBy && isNonBlank(d.lifts)) {
       lifts.push({ lifts: d.lifts, commit })
-    } else if (d.issuedBy === acceptedBy && typeof d.id === 'string' && d.id && Array.isArray(d.forbids) && d.forbids.length > 0) {
+    } else if (d.issuedBy === acceptedBy && isNonBlank(d.id) && Array.isArray(d.forbids) && d.forbids.length > 0) {
       holds.push({ ...d, file, commit })
     } else {
       unreadable.push(file)
@@ -1312,8 +1312,13 @@ function readUnresolvedDrafts(dir, branchRef, basePath) {
   return unresolvedDrafts
 }
 
+const VALID_DELEGATION_EFFECTS = new Set(['merge', 'deploy', 'release', 'publish-site'])
+const KNOWN_RESTRICTION_ACTIONS = new Set(['*', 'integrate', 'merge-to-main', ...VALID_DELEGATION_EFFECTS])
+
 function isActionForbidden(forbidden, effect) {
-  return forbidden.has(effect) || (effect === 'merge' && forbidden.has('merge-to-main'))
+  return forbidden.has('*') || forbidden.has('integrate') || forbidden.has(effect) ||
+    (effect === 'merge' && forbidden.has('merge-to-main')) ||
+    [...forbidden].some((a) => !KNOWN_RESTRICTION_ACTIONS.has(a))
 }
 
 /**
@@ -2847,8 +2852,6 @@ test('review order-proof variants: strict ancestor vs grouped publication with s
   }))
 })
 
-const VALID_DELEGATION_EFFECTS = new Set(['merge', 'deploy', 'release', 'publish-site'])
-
 function remoteRefSha(dir, ref = 'refs/heads/main') {
   const out = git(dir, 'ls-remote', 'origin', ref)
   return out.split(/\s+/)[0] || null
@@ -3353,10 +3356,45 @@ test('delegated integration: bounded approval, unrelated trunk change, single-va
     publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest, authorizedEffects: ['merge'] })
   }, 'invalid-requested-effects', { requestedEffects: [] })
 
+  // Positive control 4 (S10): known deploy-only restriction still allows authorized merge without deployment.
+  {
+    const { repo, scopeDigest, candidate } = setup('del-pos-deploy-only-restrict')
+    try {
+      publishDelegation(repo, { candidate, scopeDigest, authorizedEffects: ['merge', 'deploy'] })
+      const restrictTip = commitTrunk(repo, `${basePath}/restrictions/R-DEPLOY.json`, `${JSON.stringify({
+        id: 'R-DEPLOY', issuedBy: 'cycle-owner', forbids: ['deploy']
+      }, null, 2)}\n`, `${id}: hold deploy only`)
+      const res = executeDelegatedIntegration(repo, id, { requestedEffects: ['merge'] })
+      assert.equal(res.integrated, true)
+      assert.equal(res.deployed, false)
+      assert.equal(res.reason, 'authorized')
+      assert.equal(res.remoteTrunkBefore, restrictTip)
+      assert.notEqual(res.remoteTrunkAfter, restrictTip)
+      assert.equal(existsSync(join(repo.dir, `deploy/${id.toLowerCase()}.deployed`)), false)
+    } finally { repo.cleanup() }
+  }
+
+  // Negatives 21-26 (S10): restore integrate/wildcard, fail closed on unknown/blank entries, and block deploy/bundled under deploy-only hold.
+  for (const [label, file, rid, forbids, authorizedEffects, requestedEffects] of [
+    ['del-neg-restrict-integrate', 'R-INT.json', 'R-INT', ['integrate'], ['merge'], ['merge']],
+    ['del-neg-restrict-wildcard', 'R-ALL.json', 'R-ALL', ['*'], ['merge'], ['merge']],
+    ['del-neg-restrict-unknown', 'R-UNK.json', 'R-UNK', ['freeze-until-audit'], ['merge'], ['merge']],
+    ['del-neg-restrict-invalid-entry', 'R-BAD.json', 'R-BAD', [''], ['merge'], ['merge']],
+    ['del-neg-restrict-deploy', 'R-DEPLOY.json', 'R-DEPLOY', ['deploy'], ['merge', 'deploy'], ['deploy']],
+    ['del-neg-restrict-deploy-bundled', 'R-DEPLOY.json', 'R-DEPLOY', ['deploy'], ['merge', 'deploy'], ['merge', 'deploy']]
+  ]) {
+    assertRefusedNoSideEffect(label, (c) => {
+      publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest, authorizedEffects })
+      commitTrunk(c.repo, `${basePath}/restrictions/${file}`, `${JSON.stringify({
+        id: rid, issuedBy: 'cycle-owner', forbids
+      }, null, 2)}\n`, `${id}: hold ${rid}`)
+    }, 'active-restriction', { requestedEffects })
+  }
+
   t.diagnostic(JSON.stringify({
     delegatedIntegration: {
-      positiveControls: 3,
-      negativeControls: 20,
+      positiveControls: 4,
+      negativeControls: 26,
       actors: 'scripted',
       realHumanPrompts: 'unavailable',
       liveGitHubRulesets: 'unavailable',
