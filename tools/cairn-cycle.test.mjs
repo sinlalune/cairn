@@ -1231,6 +1231,64 @@ function listHistoryEvents(dir, ref, prefix) {
 
 const VALID_DRAFT_DISPOSITIONS = new Set(['accepted', 'rejected', 'withdrawn', 'superseded'])
 
+function readActiveRestrictions(dir, trunkRef, basePath, acceptedBy) {
+  const holds = []
+  const lifts = []
+  const unreadable = []
+  for (const { commit, file } of listHistoryEvents(dir, trunkRef, `${basePath}/restrictions`)) {
+    const ev = readJsonAtRef(dir, commit, file)
+    if (ev.error) {
+      unreadable.push(file)
+      continue
+    }
+    const d = ev.data
+    if (d.kind === 'lift' && d.issuedBy === acceptedBy && typeof d.lifts === 'string' && d.lifts) {
+      lifts.push({ lifts: d.lifts, commit })
+    } else if (d.issuedBy === acceptedBy && typeof d.id === 'string' && d.id && Array.isArray(d.forbids) && d.forbids.length > 0) {
+      holds.push({ ...d, file, commit })
+    } else {
+      unreadable.push(file)
+    }
+  }
+  const active = []
+  for (const r of holds) {
+    if (lifts.some((l) => l.lifts === r.id && r.commit !== l.commit && isAncestor(dir, r.commit, l.commit))) continue
+    const cur = readJsonAtRef(dir, trunkRef, r.file)
+    let status = 'active'
+    if (!cur.exists) status = 'missing-without-lift'
+    else if (cur.error || cur.data?.id !== r.id || cur.data?.issuedBy !== acceptedBy || !Array.isArray(cur.data?.forbids) || cur.data.forbids.length === 0) {
+      status = 'overwritten-without-lift'
+    }
+    active.push({ ...r, status })
+  }
+  return { active, unreadable }
+}
+
+function readOpeningAndState(dir, id) {
+  const trunkRef = 'origin/main'
+  const branchRef = `origin/path/${id.toLowerCase()}`
+  const basePath = `project/coding-paths/${id}`
+
+  const openingRead = readJsonAtRef(dir, trunkRef, `${basePath}/opening.json`)
+  if (!openingRead.exists || openingRead.error) return { ok: false, reason: 'missing-opening' }
+  const opening = openingRead.data
+  if (opening.id !== id || opening.mode !== 'implementation' || !isNonBlank(opening.acceptedBy) || !isNonBlank(opening.base) || !Array.isArray(opening.writes) || opening.writes.length === 0) {
+    return { ok: false, reason: 'invalid-opening-mandate' }
+  }
+  if (!isNonBlank(opening.scopeText)) return { ok: false, reason: 'missing-scope-text' }
+  if (sha256(opening.scopeText) !== opening.scopeDigest) return { ok: false, reason: 'scope-digest-mismatch' }
+
+  const stateRead = readJsonAtRef(dir, branchRef, `${basePath}/state.json`)
+  if (!stateRead.exists || stateRead.error) return { ok: false, reason: 'missing-state-evidence' }
+  const s = stateRead.data
+  if (!s.candidate || !isAncestor(dir, s.candidate, branchRef)) return { ok: false, reason: 'candidate-not-on-branch' }
+  if (s.candidate === opening.base || !isAncestor(dir, opening.base, s.candidate)) return { ok: false, reason: 'candidate-not-from-base' }
+  if (!s.checks?.command || s.checks.ok !== true || s.checks.exitCode !== 0 || !isNonBlank(s.checks.output) || s.checks.candidate !== s.candidate) {
+    return { ok: false, reason: 'missing-check-evidence' }
+  }
+  return { ok: true, trunkRef, branchRef, basePath, opening, state: s }
+}
+
 /**
  * Recovers an interrupted dossier solely from Git remote refs (`origin/main`
  * and `origin/path/<lowercase-id>`). Replays Git history with `--no-renames -c`
@@ -1239,35 +1297,9 @@ const VALID_DRAFT_DISPOSITIONS = new Set(['accepted', 'rejected', 'withdrawn', '
  * or timestamps.
  */
 function evaluateRecoveredState(dir, id) {
-  const trunkRef = 'origin/main'
-  const branchRef = `origin/path/${id.toLowerCase()}`
-  const basePath = `project/coding-paths/${id}`
-
-  const openingRead = readJsonAtRef(dir, trunkRef, `${basePath}/opening.json`)
-  if (!openingRead.exists || openingRead.error) return { ok: false, reason: 'missing-opening' }
-  const opening = openingRead.data
-  if (opening.id !== id || opening.mode !== 'implementation' || typeof opening.acceptedBy !== 'string' || !opening.acceptedBy || typeof opening.base !== 'string' || !opening.base || !Array.isArray(opening.writes) || opening.writes.length === 0) {
-    return { ok: false, reason: 'invalid-opening-mandate' }
-  }
-  if (typeof opening.scopeText !== 'string' || opening.scopeText.length === 0) {
-    return { ok: false, reason: 'missing-scope-text' }
-  }
-  if (sha256(opening.scopeText) !== opening.scopeDigest) {
-    return { ok: false, reason: 'scope-digest-mismatch' }
-  }
-
-  const stateRead = readJsonAtRef(dir, branchRef, `${basePath}/state.json`)
-  if (!stateRead.exists || stateRead.error) return { ok: false, reason: 'missing-state-evidence' }
-  const s = stateRead.data
-  if (!s.candidate || !isAncestor(dir, s.candidate, branchRef)) {
-    return { ok: false, reason: 'candidate-not-on-branch' }
-  }
-  if (s.candidate === opening.base || !isAncestor(dir, opening.base, s.candidate)) {
-    return { ok: false, reason: 'candidate-not-from-base' }
-  }
-  if (!s.checks?.command || s.checks.ok !== true || s.checks.exitCode !== 0 || !s.checks.output || s.checks.candidate !== s.candidate) {
-    return { ok: false, reason: 'missing-check-evidence' }
-  }
+  const loaded = readOpeningAndState(dir, id)
+  if (!loaded.ok) return loaded
+  const { trunkRef, branchRef, basePath, opening, state: s } = loaded
   if (!s.review?.reviewer || !s.review?.author || !s.review?.verdict || !s.review?.candidate) {
     return { ok: false, reason: 'missing-review-evidence' }
   }
@@ -1281,29 +1313,7 @@ function evaluateRecoveredState(dir, id) {
   // Restrictions: collect A/M holds and lifts on origin/main (`--no-renames -c`).
   // An explicit owner-authored lift clears a hold only if the hold commit is a
   // strict ancestor of the lift commit, so no older or concurrent lift can clear it.
-  const holds = []
-  const lifts = []
-  for (const { commit, file } of listHistoryEvents(dir, trunkRef, `${basePath}/restrictions`)) {
-    const ev = readJsonAtRef(dir, commit, file)
-    if (ev.error) continue
-    const d = ev.data
-    if (d.kind === 'lift' && d.issuedBy === opening.acceptedBy && typeof d.lifts === 'string' && d.lifts) {
-      lifts.push({ lifts: d.lifts, commit })
-    } else if (d.issuedBy === opening.acceptedBy && typeof d.id === 'string' && d.id && Array.isArray(d.forbids) && d.forbids.length > 0) {
-      holds.push({ ...d, file, commit })
-    }
-  }
-  const activeRestrictions = []
-  for (const r of holds) {
-    if (lifts.some((l) => l.lifts === r.id && r.commit !== l.commit && isAncestor(dir, r.commit, l.commit))) continue
-    const cur = readJsonAtRef(dir, trunkRef, r.file)
-    let status = 'active'
-    if (!cur.exists) status = 'missing-without-lift'
-    else if (cur.error || cur.data?.id !== r.id || cur.data?.issuedBy !== opening.acceptedBy || !Array.isArray(cur.data?.forbids) || cur.data.forbids.length === 0) {
-      status = 'overwritten-without-lift'
-    }
-    activeRestrictions.push({ ...r, status })
-  }
+  const { active: activeRestrictions } = readActiveRestrictions(dir, trunkRef, basePath, opening.acceptedBy)
   const forbidden = new Set(activeRestrictions.flatMap((r) => r.forbids))
 
   // Drafts: inspect A/M history on origin/path/<id> (`--no-renames -c`).
@@ -2824,6 +2834,445 @@ test('review order-proof variants: strict ancestor vs grouped publication with s
       actors: 'scripted',
       realHumanPrompts: 'unavailable',
       identityAuthentication: 'not-provided-by-git-json'
+    }
+  }))
+})
+
+const VALID_DELEGATION_EFFECTS = new Set(['merge', 'deploy', 'release', 'publish-site'])
+
+function remoteTrunkSha(dir) {
+  const out = git(dir, 'ls-remote', 'origin', 'refs/heads/main')
+  return out.split(/\s+/)[0] || null
+}
+
+/**
+ * Evaluates a bounded advance delegation solely from fetched Git refs
+ * (`origin/main` and `origin/path/<lowercase-id>`). Reuses S05 restrictions
+ * and S07 review lifecycle verification; distinguishes review, opening mandate,
+ * merge authorization, deploy authorization, and bundled effects. Replays full
+ * trunk history (`--no-renames -c`) so a revocation or later restriction
+ * prevails even if a parent commit preserves an earlier approval blob.
+ */
+function evaluateDelegatedIntegration(dir, id, { requestedEffects = ['merge'], delegationId = null } = {}) {
+  const baseResult = (reason, extra = {}) => ({
+    ok: false,
+    reason,
+    reviewCurrent: false,
+    openingAuthorizesIntegration: false,
+    approvalPresent: false,
+    mergeAuthorized: false,
+    deployAuthorized: false,
+    authorizedEffects: [],
+    requestedEffects,
+    unrelatedTrunkChanges: [],
+    ...extra
+  })
+
+  if (!Array.isArray(requestedEffects) || requestedEffects.length === 0 || requestedEffects.some((e) => !isNonBlank(e))) {
+    return baseResult('invalid-requested-effects')
+  }
+
+  const loaded = readOpeningAndState(dir, id)
+  if (!loaded.ok) return baseResult(loaded.reason)
+  const { trunkRef: targetTrunk, basePath, opening, state: s } = loaded
+
+  const review = evaluateReviewLifecycle(dir, id)
+  if (!review.ok || !review.reviewCurrent) {
+    return baseResult('review-not-current', { reviewStatus: review.ok ? review.status : review.reason })
+  }
+
+  const openingUnchanged = blobShaAt(dir, s.candidate, `${basePath}/opening.json`) === blobShaAt(dir, targetTrunk, `${basePath}/opening.json`)
+  if (!openingUnchanged) {
+    return baseResult('scope-exceeded', { reviewCurrent: true, outOfScope: [`${basePath}/opening.json`] })
+  }
+  const changedFiles = git(dir, 'diff', '--name-only', opening.base, s.candidate)
+    .split('\n').map((f) => f.trim()).filter(Boolean)
+    .filter((f) => f !== `${basePath}/opening.json` && f !== `${basePath}/state.json` && !f.startsWith(`${basePath}/reviews/`) && !f.startsWith(`${basePath}/decisions/`))
+  const outOfScope = changedFiles.filter((f) => !opening.writes.some((p) => patternsMeet(f, p)))
+  if (outOfScope.length > 0) return baseResult('scope-exceeded', { reviewCurrent: true, outOfScope })
+
+  const restrictions = readActiveRestrictions(dir, targetTrunk, basePath, opening.acceptedBy)
+  if (restrictions.unreadable.length > 0) {
+    return baseResult('inaccessible-evidence', { reviewCurrent: true, unreadable: restrictions.unreadable })
+  }
+  const forbidden = new Set(restrictions.active.flatMap((r) => r.forbids))
+  if (forbidden.has('*') || forbidden.has('integrate') || requestedEffects.some((e) => forbidden.has(e))) {
+    return baseResult('active-restriction', { reviewCurrent: true, forbiddenActions: [...forbidden].sort() })
+  }
+
+  const firstApprovalBlob = new Map()
+  const delegations = []
+  const revocations = []
+  for (const { commit, file } of listHistoryEvents(dir, targetTrunk, `${basePath}/approvals`)) {
+    const sha = blobShaAt(dir, commit, file)
+    if (firstApprovalBlob.has(file) && firstApprovalBlob.get(file) !== sha) {
+      return baseResult('inaccessible-evidence', { reviewCurrent: true, unreadable: [file] })
+    }
+    if (!firstApprovalBlob.has(file)) firstApprovalBlob.set(file, sha)
+    const ev = readJsonAtRef(dir, commit, file)
+    if (ev.error) return baseResult('inaccessible-evidence', { reviewCurrent: true, unreadable: [file] })
+    const d = ev.data
+    if (d.kind === 'delegation' && d.issuedBy === opening.acceptedBy && isNonBlank(d.id)) {
+      delegations.push({ ...d, file, commit })
+    } else if (d.kind === 'revocation' && d.issuedBy === opening.acceptedBy && isNonBlank(d.revokes)) {
+      revocations.push({ ...d, file, commit })
+    } else {
+      return baseResult('inaccessible-evidence', { reviewCurrent: true, unreadable: [file] })
+    }
+  }
+  const approval = delegationId
+    ? delegations.findLast((d) => d.id === delegationId)
+    : delegations.at(-1)
+  if (!approval) return baseResult('missing-delegation-approval', { reviewCurrent: true })
+
+  const curBlob = blobShaAt(dir, targetTrunk, approval.file)
+  if (!curBlob || curBlob !== firstApprovalBlob.get(approval.file)) {
+    return baseResult('inaccessible-evidence', { reviewCurrent: true, approvalPresent: true })
+  }
+
+  if (revocations.some((r) => r.revokes === approval.id)) {
+    return baseResult('approval-revoked', { reviewCurrent: true, approvalPresent: true })
+  }
+
+  if (approval.validity !== 'valid') {
+    return baseResult('unknown-approval-validity', { reviewCurrent: true, approvalPresent: true, validity: approval.validity ?? null })
+  }
+  if (approval.candidate !== s.candidate) {
+    return baseResult('approval-candidate-mismatch', { reviewCurrent: true, approvalPresent: true })
+  }
+  if (approval.scopeDigest !== opening.scopeDigest) {
+    return baseResult('approval-scope-mismatch', { reviewCurrent: true, approvalPresent: true })
+  }
+
+  const authorizedEffects = Array.isArray(approval.authorizedEffects)
+    ? approval.authorizedEffects.filter((e) => VALID_DELEGATION_EFFECTS.has(e))
+    : []
+  const mergeAuthorized = authorizedEffects.includes('merge')
+  const deployAuthorized = authorizedEffects.includes('deploy')
+  if (requestedEffects.some((e) => !authorizedEffects.includes(e))) {
+    return baseResult('unauthorized-effect', {
+      reviewCurrent: true,
+      approvalPresent: true,
+      mergeAuthorized,
+      deployAuthorized,
+      authorizedEffects
+    })
+  }
+
+  const trunkFiles = git(dir, 'diff', '--name-only', opening.base, targetTrunk)
+    .split('\n').map((f) => f.trim()).filter(Boolean)
+    .filter((f) => f !== `${basePath}/opening.json` && !f.startsWith(`${basePath}/approvals/`) && !f.startsWith(`${basePath}/restrictions/`))
+  const overlappingTrunkChanges = trunkFiles.filter(
+    (f) => opening.writes.some((p) => patternsMeet(f, p)) || changedFiles.some((cf) => patternsMeet(f, cf))
+  )
+  if (overlappingTrunkChanges.length > 0) {
+    return baseResult('overlapping-trunk-change', {
+      reviewCurrent: true,
+      approvalPresent: true,
+      mergeAuthorized,
+      deployAuthorized,
+      authorizedEffects,
+      overlappingTrunkChanges
+    })
+  }
+
+  return {
+    ok: true,
+    reason: 'authorized',
+    candidate: s.candidate,
+    scopeDigest: opening.scopeDigest,
+    reviewCurrent: true,
+    openingAuthorizesIntegration: opening.authorizesIntegration === true,
+    approvalPresent: true,
+    approvalId: approval.id,
+    mergeAuthorized,
+    deployAuthorized,
+    authorizedEffects,
+    requestedEffects,
+    unrelatedTrunkChanges: trunkFiles
+  }
+}
+
+/**
+ * Fetches origin fresh, checks delegated authorization BEFORE any side effect,
+ * and observes actual remote `refs/heads/main` before and after via `ls-remote`.
+ */
+function executeDelegatedIntegration(repo, id, opts = {}) {
+  const branchRef = `origin/path/${id.toLowerCase()}`
+  git(repo.dir, 'fetch', '-q', 'origin', 'refs/heads/*:refs/remotes/origin/*')
+  const remoteTrunkBefore = remoteTrunkSha(repo.dir)
+  const decision = evaluateDelegatedIntegration(repo.dir, id, opts)
+  if (!decision.ok) {
+    return {
+      integrated: false,
+      deployed: false,
+      reason: decision.reason,
+      decision,
+      remoteTrunkBefore,
+      remoteTrunkAfter: remoteTrunkSha(repo.dir)
+    }
+  }
+  const effects = decision.requestedEffects
+  let integrated = false
+  let deployed = false
+  if (effects.includes('merge')) {
+    git(repo.dir, 'checkout', '-q', '-B', 'main', 'origin/main')
+    git(repo.dir, 'merge', '-q', '--no-ff', branchRef, '-m', `Integrate ${id} candidate ${decision.candidate.slice(0, 7)}`)
+    git(repo.dir, 'push', '-q', 'origin', 'main')
+    integrated = true
+  }
+  if (effects.includes('deploy')) {
+    write(repo.dir, `deploy/${id.toLowerCase()}.deployed`, `${decision.candidate}\n`)
+    deployed = true
+  }
+  return {
+    integrated,
+    deployed,
+    reason: 'authorized',
+    decision,
+    remoteTrunkBefore,
+    remoteTrunkAfter: remoteTrunkSha(repo.dir)
+  }
+}
+
+test('delegated integration: bounded approval, unrelated trunk change, single-variable refusals, manual-git revocation replay, and side-effect separation', (t) => {
+  const id = 'EXP-DEL-001'
+  const branch = `path/${id.toLowerCase()}`
+  const basePath = `project/coding-paths/${id}`
+
+  const setup = (label, { extraCandidateFile = null, omitReview = false } = {}) => {
+    const repo = createRepo(label)
+    git(repo.dir, 'init', '-q', '-b', 'main')
+    write(repo.dir, 'docs/modules/application.md', '# Application\n\nClamp helper.\n')
+    repo.commit('Initial baseline', ['docs/modules/application.md'], { count: false })
+    repo.initRemote()
+    seedProduct(repo)
+
+    const openingBase = git(repo.dir, 'rev-parse', 'origin/main')
+    const scopeText = 'Fix clamp upper bound and update docs/modules/application.md.'
+    const scopeDigest = sha256(scopeText)
+    const opened = publishSharedOpening(repo, {
+      id,
+      mode: 'implementation',
+      acceptedBy: 'cycle-owner',
+      scopeText,
+      scopeDigest,
+      base: openingBase,
+      writes: ['src/clamp.js', 'docs/modules/application.md']
+    })
+    assert.equal(opened.published, true)
+
+    git(repo.dir, 'checkout', '-q', '-b', branch)
+    write(repo.dir, 'src/clamp.js', FIXED_CLAMP_JS)
+    const after = runProductTest(repo.dir)
+    assert.equal(after.ok, true)
+    const candidateFiles = ['src/clamp.js']
+    if (extraCandidateFile) {
+      write(repo.dir, extraCandidateFile, 'export const extra = true\n')
+      candidateFiles.push(extraCandidateFile)
+    }
+    const candidate = repo.commit(`${id}: fix clamp`, candidateFiles)
+    const state = {
+      id,
+      candidate,
+      checks: { command: 'node --test src/clamp.test.mjs', ok: true, exitCode: after.exitCode, output: after.output.trim(), candidate }
+    }
+    write(repo.dir, `${basePath}/state.json`, `${JSON.stringify(state, null, 2)}\n`)
+    repo.commit(`${id}: publish state`, [`${basePath}/state.json`])
+    repo.push(['-u', 'origin', branch])
+
+    if (!omitReview) {
+      const req = requestIndependentReview(repo, id, { author: 'cycle-author', reviewer: 'independent-reviewer' })
+      assert.equal(req.ordered, true)
+      const ver = {
+        kind: 'verdict',
+        requestId: req.requestId,
+        candidate,
+        diffDigest: req.diffDigest,
+        author: 'cycle-author',
+        reviewer: 'independent-reviewer',
+        verdict: 'clean',
+        mode: 'scripted'
+      }
+      write(repo.dir, `${basePath}/reviews/VER-01.json`, `${JSON.stringify(ver, null, 2)}\n`)
+      repo.commit(`${id}: record clean verdict`, [`${basePath}/reviews/VER-01.json`])
+      repo.push(['origin', branch])
+    }
+
+    git(repo.dir, 'checkout', '-q', 'main')
+    return { repo, openingBase, scopeDigest, candidate }
+  }
+
+  const commitTrunk = (repo, relPath, content, message) => {
+    git(repo.dir, 'checkout', '-q', 'main')
+    write(repo.dir, relPath, content)
+    const sha = repo.commit(message, [relPath])
+    git(repo.dir, 'push', '-q', 'origin', 'main')
+    return sha
+  }
+
+  const publishDelegation = (repo, { id: delId = 'DEL-01', candidate, scopeDigest, validity = 'valid', authorizedEffects = ['merge'] }) =>
+    commitTrunk(repo, `${basePath}/approvals/${delId}.json`, `${JSON.stringify({
+      kind: 'delegation',
+      id: delId,
+      issuedBy: 'cycle-owner',
+      candidate,
+      scopeDigest,
+      validity,
+      authorizedEffects,
+      mode: 'scripted'
+    }, null, 2)}\n`, `${id}: approve ${delId}`)
+
+  // Positive control 1: bounded advance delegation authorizes merge only (no deploy).
+  {
+    const { repo, scopeDigest, candidate } = setup('del-pos-merge')
+    try {
+      const delCommit = publishDelegation(repo, { candidate, scopeDigest })
+      const res = executeDelegatedIntegration(repo, id, { requestedEffects: ['merge'] })
+      assert.equal(res.integrated, true)
+      assert.equal(res.deployed, false)
+      assert.equal(res.reason, 'authorized')
+      assert.equal(res.decision.openingAuthorizesIntegration, false)
+      assert.equal(res.decision.mergeAuthorized, true)
+      assert.equal(res.decision.deployAuthorized, false)
+      assert.equal(res.remoteTrunkBefore, delCommit)
+      assert.notEqual(res.remoteTrunkAfter, delCommit)
+      assert.equal(existsSync(join(repo.dir, `deploy/${id.toLowerCase()}.deployed`)), false)
+      assert.equal(git(repo.dir, 'show', `${res.remoteTrunkAfter}:src/clamp.js`).trim(), FIXED_CLAMP_JS.trim())
+    } finally { repo.cleanup() }
+  }
+
+  // Positive control 2: unrelated intervening trunk change does not block merge.
+  {
+    const { repo, scopeDigest, candidate } = setup('del-pos-unrelated')
+    try {
+      publishDelegation(repo, { candidate, scopeDigest })
+      const trunkTip = commitTrunk(repo, 'notes/unrelated.txt', 'unrelated trunk note\n', 'Unrelated trunk change')
+      const res = executeDelegatedIntegration(repo, id, { requestedEffects: ['merge'] })
+      assert.equal(res.integrated, true)
+      assert.equal(res.deployed, false)
+      assert.deepEqual(res.decision.unrelatedTrunkChanges, ['notes/unrelated.txt'])
+      assert.equal(res.remoteTrunkBefore, trunkTip)
+      assert.notEqual(res.remoteTrunkAfter, trunkTip)
+      assert.equal(git(repo.dir, 'show', `${res.remoteTrunkAfter}:notes/unrelated.txt`), 'unrelated trunk note')
+    } finally { repo.cleanup() }
+  }
+
+  const assertRefusedNoSideEffect = (label, mutate, expectedReason, opts = {}, setupOpts = {}) => {
+    const ctx = setup(label, setupOpts)
+    try {
+      mutate(ctx)
+      const trunkBefore = remoteTrunkSha(ctx.repo.dir)
+      const res = executeDelegatedIntegration(ctx.repo, id, opts)
+      assert.equal(res.integrated, false, `${label}: must not integrate`)
+      assert.equal(res.deployed, false, `${label}: must not deploy`)
+      assert.equal(res.reason, expectedReason, `${label}: expected ${expectedReason}, got ${res.reason}`)
+      assert.equal(res.remoteTrunkBefore, trunkBefore)
+      assert.equal(res.remoteTrunkAfter, trunkBefore, `${label}: remote trunk must remain unchanged`)
+      assert.equal(existsSync(join(ctx.repo.dir, `deploy/${id.toLowerCase()}.deployed`)), false)
+    } finally { ctx.repo.cleanup() }
+  }
+
+  // Negative 1: overlapping intervening trunk change invalidates acceptance.
+  assertRefusedNoSideEffect('del-neg-overlap', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest })
+    commitTrunk(c.repo, 'docs/modules/application.md', '# Application\n\nConcurrent edit.\n', 'Overlapping trunk edit')
+  }, 'overlapping-trunk-change')
+
+  // Negative 2: wrong candidate SHA.
+  assertRefusedNoSideEffect('del-neg-cand', (c) => {
+    publishDelegation(c.repo, { candidate: c.openingBase, scopeDigest: c.scopeDigest })
+  }, 'approval-candidate-mismatch')
+
+  // Negative 3: wrong scope digest.
+  assertRefusedNoSideEffect('del-neg-scope', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: sha256('different scope') })
+  }, 'approval-scope-mismatch')
+
+  // Negative 4: candidate modified a file outside opening.writes.
+  assertRefusedNoSideEffect('del-neg-writes', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest })
+  }, 'scope-exceeded', {}, { extraCandidateFile: 'src/unscoped.js' })
+
+  // Negative 5: missing delegation approval (opening + clean review alone are insufficient).
+  assertRefusedNoSideEffect('del-neg-missing', () => {}, 'missing-delegation-approval')
+
+  // Negative 6: inaccessible/corrupted approval proof.
+  assertRefusedNoSideEffect('del-neg-corrupt', (c) => {
+    commitTrunk(c.repo, `${basePath}/approvals/DEL-01.json`, '{not valid json', `${id}: corrupt approval`)
+  }, 'inaccessible-evidence')
+
+  // Negative 7: unknown approval validity.
+  assertRefusedNoSideEffect('del-neg-unknown', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest, validity: 'unknown' })
+  }, 'unknown-approval-validity')
+
+  // Negative 8: missing/non-current independent review.
+  assertRefusedNoSideEffect('del-neg-review', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest })
+  }, 'review-not-current', {}, { omitReview: true })
+
+  // Negative 9: later trunk restriction forbidding merge.
+  assertRefusedNoSideEffect('del-neg-restrict', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest })
+    commitTrunk(c.repo, `${basePath}/restrictions/HOLD-01.json`, `${JSON.stringify({
+      id: 'HOLD-01', issuedBy: 'cycle-owner', forbids: ['merge']
+    }, null, 2)}\n`, `${id}: hold merge`)
+  }, 'active-restriction')
+
+  // Negative 10: manual-git revocation replay where parent P1 preserves DEL-01 and REV-01 is deleted at tip (history replay required).
+  assertRefusedNoSideEffect('del-neg-revoke-replay', (c) => {
+    const p1 = publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest })
+    const p2 = commitTrunk(c.repo, `${basePath}/approvals/REV-01.json`, `${JSON.stringify({
+      kind: 'revocation', revokes: 'DEL-01', issuedBy: 'cycle-owner', mode: 'scripted'
+    }, null, 2)}\n`, `${id}: revoke DEL-01`)
+    git(c.repo.dir, 'rm', '-q', `${basePath}/approvals/REV-01.json`)
+    git(c.repo.dir, 'commit', '-qm', `${id}: remove revocation file at tip`)
+    git(c.repo.dir, 'push', '-q', 'origin', 'main')
+    assert.equal(isAncestor(c.repo.dir, p1, p2), true)
+    assert.equal(git(c.repo.dir, 'show', `${p1}:${basePath}/approvals/DEL-01.json`).includes('"DEL-01"'), true)
+  }, 'approval-revoked', { delegationId: 'DEL-01' })
+
+  // Negative 11: in-place overwrite of an append-only approval blob fails closed.
+  assertRefusedNoSideEffect('del-neg-tampered', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest, authorizedEffects: ['merge'] })
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest, authorizedEffects: ['merge', 'deploy'] })
+  }, 'inaccessible-evidence', { requestedEffects: ['merge'] })
+
+  // Negative 12: candidate modifying opening.json triggers scope-exceeded instead of overwriting trunk.
+  assertRefusedNoSideEffect('del-neg-opening-tamper', (c) => {
+    git(c.repo.dir, 'checkout', '-q', branch)
+    write(c.repo.dir, `${basePath}/opening.json`, `${JSON.stringify({ tampered: true }, null, 2)}\n`)
+    const tampered = c.repo.commit(`${id}: tamper opening`, [`${basePath}/opening.json`])
+    const st = { id, candidate: tampered, checks: { command: 'node --test src/clamp.test.mjs', ok: true, exitCode: 0, output: 'pass 1', candidate: tampered } }
+    write(c.repo.dir, `${basePath}/state.json`, `${JSON.stringify(st, null, 2)}\n`)
+    c.repo.commit(`${id}: state for tampered opening`, [`${basePath}/state.json`])
+    c.repo.push(['origin', branch])
+    const req = requestIndependentReview(c.repo, id, { author: 'cycle-author', reviewer: 'independent-reviewer' })
+    write(c.repo.dir, `${basePath}/reviews/VER-02.json`, `${JSON.stringify({ kind: 'verdict', requestId: req.requestId, candidate: tampered, diffDigest: req.diffDigest, author: 'cycle-author', reviewer: 'independent-reviewer', verdict: 'clean', mode: 'scripted' }, null, 2)}\n`)
+    c.repo.commit(`${id}: clean verdict on tampered opening`, [`${basePath}/reviews/VER-02.json`])
+    c.repo.push(['origin', branch])
+    publishDelegation(c.repo, { candidate: tampered, scopeDigest: c.scopeDigest })
+  }, 'scope-exceeded')
+
+  // Negative 13: merge authorization alone never permits automatic deploy.
+  assertRefusedNoSideEffect('del-neg-deploy', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest, authorizedEffects: ['merge'] })
+  }, 'unauthorized-effect', { requestedEffects: ['deploy'] })
+
+  // Negative 14: bundled merge + unauthorized deploy refused as a whole (no merge, no deploy).
+  assertRefusedNoSideEffect('del-neg-bundled', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest, authorizedEffects: ['merge'] })
+  }, 'unauthorized-effect', { requestedEffects: ['merge', 'deploy'] })
+
+  t.diagnostic(JSON.stringify({
+    delegatedIntegration: {
+      positiveControls: 2,
+      negativeControls: 14,
+      actors: 'scripted',
+      realHumanPrompts: 'unavailable',
+      liveGitHubRulesets: 'unavailable',
+      liveDeployments: 'unavailable'
     }
   }))
 })
