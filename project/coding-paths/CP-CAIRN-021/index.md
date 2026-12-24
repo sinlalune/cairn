@@ -104,26 +104,43 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-24 (`Enregistrer et 
 
 ## Steps
 
-- **S01** — not started; created by the first unit on `path/cp-cairn-021` after registration lands on `origin/main`
+- **[S01](./steps/S01.md)** — apples-to-apples comparative harness on disposable repositories — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : registration commit on register/cp-cairn-021 (pending registration-only merge into origin/main)
-unit   : 0
+commit : 5b9f5a467ae1c74f1d5fa93502118307b548fb54
+unit   : 01
 base   : 42be70f01e0e7a15440a9d341685131d94013566
 trunk  : 42be70f01e0e7a15440a9d341685131d94013566
 ```
 
 ### Next action
 
-Land the metadata-only registration pull request from `register/cp-cairn-021` into `origin/main` as a merge commit or fast-forward (never squash or rebase-merge) after green CI and independent verification, confirm `git merge-base --is-ancestor register/cp-cairn-021 origin/main`, then create and publish `path/cp-cairn-021` in its dedicated worktree and start `S01` with `cairn-unit`.
+Run `S02` on `path/cp-cairn-021` to add the remaining DoD scenarios to `tools/cairn-cycle.test.mjs`:
+1. Concurrent multi-path opening and agreed shared-surface split (with crossing openings).
+2. Lost-working-copy recovery from repository state alone (newer restriction prevails, provisional draft unmasked) plus a real fresh-session blind handoff read reported separately from scripted approvals.
+3. Review non-retriggering on faithful verdict/decision transcription, invalidation on candidate/doc edits, no duplicate in-flight review, and author != reviewer enforcement.
+4. Delegated integration checks (intervening trunk edits, missing evidence, withdrawn approval replay in `manual-git`, unauthorized side-effect / auto-deploy refusal).
+5. Post-integration trunk and journal verification across `manual-git` and `pull-request`, state separation (integrated / distributed / deferred-observation-pending), and idempotent resume.
+6. Bare-remote `pre-receive` direct-push refusal and two protected-trunk closure variants distinguishing pinned `1.2.0` refusal from post-`CP-CAIRN-020` host admission (`integrate/` PR closure under ADR-048), plus local-simulation vs hosted-GitHub limits.
+7. Recommendation threshold verdict and updates to `docs/modules/application.md` and `tools/soundness.md`.
+
+### Owner standing communication preference
+
+Information alone requires no reply: continue authorized work without stopping, interrupt only for necessary decisions or required boundaries, and give clickable options when input is needed.
 
 ### Blockers
 
-None (awaiting independent verification and green CI on the registration PR before merge).
+None.
+
+### Tried and rejected
+
+- Spawning child `node --test src/clamp.test.mjs` inside `node --test` without stripping `NODE_TEST_CONTEXT` silently returned exit code `0` on a failing test; fixed by deleting `NODE_TEST_CONTEXT` from child env and asserting `9 !== 10` before / `pass 1` after.
+- Counting `git push` inside `seedProduct` inflated `remotePushes` relative to post-seed `commits`, and lumping `origin --delete` into `remotePushes` masked branch deletes; fixed by excluding seed push and tracking `remoteContentPushes` and `remoteBranchDeletes` separately.
+- Duplicating `runPilot({ transport: 'pull-request' })` and installing unused pinned tools in `runExperimental()` were removed after fresh `cairn-reviewer` feedback.
 
 ### Reading order
 

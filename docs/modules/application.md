@@ -355,7 +355,13 @@ Relevant reader, compatibility, and fixture suites:
 [`cairn-audit.test.mjs`](../../tools/cairn-audit.test.mjs),
 [`cairn-postmortem.test.mjs`](../../tools/cairn-postmortem.test.mjs),
 [`cairn-fixture.test.mjs`](../../tools/cairn-fixture.test.mjs),
-[`cairn-pilot.test.mjs`](../../tools/cairn-pilot.test.mjs), and
+[`cairn-pilot.test.mjs`](../../tools/cairn-pilot.test.mjs),
+[`cairn-cycle.test.mjs`](../../tools/cairn-cycle.test.mjs)
+(the `CP-CAIRN-021` apples-to-apples baseline suite running the same bounded
+`src/clamp.js` defect and `node:test` check across `git-review`, pinned
+`cairn-1.2.0`, pinned `post-020-host` `42be70f`, and a local `experimental`
+harness without modifying any active kit tool, separating measured Git actions
+from scripted decisions and unavailable hosted metrics), and
 [`cairn-protected-closure.test.mjs`](../../tools/cairn-protected-closure.test.mjs)
 (the pinned `940708e04bc891c158c09d128e4c8c1190fd3921` baseline-vs-candidate
 suite for `CP-CAIRN-020`, covering registration, closure surface/field
