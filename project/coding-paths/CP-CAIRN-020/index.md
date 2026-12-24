@@ -7,13 +7,13 @@ timestamp: 2026-12-23T00:00:00Z
 cairn:
   id: CP-CAIRN-020
   route: full
-  status: running
+  status: ready
   current_step: S07
   base_commit: 940708e04bc891c158c09d128e4c8c1190fd3921
   branch: path/cp-cairn-020
   assigned_writer: cairn-unit
   depends_on: []
-  subject_commit: null
+  subject_commit: 6ecf25d9c49761ccb95109cfbc5486d7ad3d84d5
   resolution: null
   writes:
     - cairn.config.json
@@ -165,7 +165,7 @@ Reviewed and accepted by `sinlalune` in the chat on `2026-12-23T15:49:13Z` (incl
 ### Checkpoint
 
 ```text
-commit : a16358211840fa9fa6a96586fb2c7dc2244a5ccc
+commit : 6ecf25d9c49761ccb95109cfbc5486d7ad3d84d5
 unit   : 6
 base   : 940708e04bc891c158c09d128e4c8c1190fd3921
 trunk  : d70c380dce22b1956d68a8ec8911f4d0c666cc2f
