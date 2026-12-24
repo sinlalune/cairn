@@ -360,8 +360,10 @@ Relevant reader, compatibility, and fixture suites:
 (the `CP-CAIRN-021` apples-to-apples baseline suite running the same bounded
 `src/clamp.js` defect and `node:test` check across `git-review`, pinned
 `cairn-1.2.0`, pinned `post-020-host` `42be70f`, and a local `experimental`
-harness without modifying any active kit tool, separating measured Git actions
-from scripted decisions and unavailable hosted metrics), and
+harness with shared pre-edit openings, concurrent-entrant conflict checks
+reusing `patternsMeet`, automatic tool-invocation event counts in pinned
+regimes separate from scripted decisions and unavailable real prompts/hosted
+metrics, and no active kit changes), and
 [`cairn-protected-closure.test.mjs`](../../tools/cairn-protected-closure.test.mjs)
 (the pinned `940708e04bc891c158c09d128e4c8c1190fd3921` baseline-vs-candidate
 suite for `CP-CAIRN-020`, covering registration, closure surface/field

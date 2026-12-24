@@ -11,8 +11,12 @@
  *   4. experimental  — prototype low-interruption cycle harness (no active kit change)
  *
  * All confirmations/approvals inside these automated runs are `scripted`;
- * live human timings, UX prompt counts, and hosted GitHub Pages deployments
- * are reported as `unavailable` rather than estimated or inferred.
+ * protocol events are observed at runtime inside the fixture, while live human
+ * timings, real UX prompts, and hosted GitHub Pages deployments are reported as
+ * `unavailable` rather than estimated or inferred.
+ *
+ * Opening mandates authorize implementation only (`authorizesIntegration: false`),
+ * never delegated integration or production deployment.
  */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -22,6 +26,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
+import { patternsMeet } from './cairn-check.mjs'
 
 const WORKSPACE = process.cwd()
 const TODAY = new Date().toISOString().slice(0, 10)
@@ -82,9 +87,11 @@ function git(dir, ...args) {
   }).trim()
 }
 
-function runNode(dir, script, ...args) {
+function runTool(repo, script, ...args) {
+  const label = script.replace(/^tools\//, '').replace(/\.mjs$/, '') + (args[0] === '--scope-digest' ? ':scope-digest' : '')
+  repo.event(label)
   return execFileSync(process.execPath, [script, ...args], {
-    cwd: dir,
+    cwd: repo.dir,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe']
   })
@@ -121,7 +128,8 @@ function createRepo(label) {
     remoteContentPushes: 0,
     remoteBranchDeletes: 0,
     trunkWrites: 0,
-    authoredArtifactSet: new Set()
+    authoredArtifactSet: new Set(),
+    protocolEvents: []
   }
   const cleanup = () => {
     rmSync(dir, { recursive: true, force: true })
@@ -166,6 +174,9 @@ function createRepo(label) {
       if (!count) return
       if (args.includes('--delete')) metrics.remoteBranchDeletes += 1
       else metrics.remoteContentPushes += 1
+    },
+    event(name) {
+      metrics.protocolEvents.push(name)
     }
   }
 }
@@ -220,9 +231,9 @@ function seedProduct(repo) {
   return seed
 }
 
-function gate(dir, ...args) {
+function gate(repo, ...args) {
   try {
-    const out = runNode(dir, 'tools/cairn-check.mjs', '--json', ...args)
+    const out = runTool(repo, 'tools/cairn-check.mjs', '--json', ...args)
     const parsed = JSON.parse(out)
     return { ok: true, blocking: (parsed.findings ?? []).filter((f) => f.level === 'blocking').map((f) => f.rule) }
   } catch (error) {
@@ -231,8 +242,8 @@ function gate(dir, ...args) {
   }
 }
 
-function digestOf(dir, recordPath) {
-  return runNode(dir, 'tools/cairn-check.mjs', '--scope-digest', `${recordPath}#definition-of-done`).trim()
+function digestOf(repo, recordPath) {
+  return runTool(repo, 'tools/cairn-check.mjs', '--scope-digest', `${recordPath}#definition-of-done`).trim()
 }
 
 const pathRecord = ({ id, branch, base, digest, status = 'running', subject = null, stepLinked = false }) => `---
@@ -433,7 +444,8 @@ function runGitReview() {
         trunkWrites: repo.metrics.trunkWrites,
         authoredArtifacts: [...repo.metrics.authoredArtifactSet].sort(),
         requiredHumanDecisions: { count: 1, basis: 'scripted' },
-        protocolPrompts: { count: 0, basis: 'measured-in-fixture' },
+        protocolEvents: { count: repo.metrics.protocolEvents.length, names: repo.metrics.protocolEvents, basis: 'observed-in-fixture' },
+        realHumanPrompts: { count: null, basis: 'unavailable' },
         publications: { local: 0, hostedPagesRuns: 'unavailable' }
       }
     }
@@ -464,19 +476,19 @@ async function runPinnedCairn(regime, pin) {
 
     // Registration on register/ branch (pull-request transport).
     write(repo.dir, recordPath, pathRecord({ id, branch, base, digest: 'x' }))
-    write(repo.dir, recordPath, pathRecord({ id, branch, base, digest: digestOf(repo.dir, recordPath) }))
-    runNode(repo.dir, 'tools/cairn-active.mjs')
+    write(repo.dir, recordPath, pathRecord({ id, branch, base, digest: digestOf(repo, recordPath) }))
+    runTool(repo, 'tools/cairn-active.mjs')
     git(repo.dir, 'checkout', '-q', '-b', register)
     repo.commit(`Register ${id}`, [recordPath, 'project/coding-paths/ACTIVE.md'])
     repo.push(['-u', 'origin', register])
-    assert.deepEqual(gate(repo.dir, '--base', 'origin/main'), { ok: true, blocking: [] }, `${regime}: registration gate`)
+    assert.deepEqual(gate(repo, '--base', 'origin/main'), { ok: true, blocking: [] }, `${regime}: registration gate`)
 
     git(repo.dir, 'checkout', '-q', 'main')
     repo.mergeNoFf(register, `Merge ${register}`, { isTrunk: true })
     repo.push(['origin', 'main'])
     repo.push(['origin', '--delete', register])
     git(repo.dir, 'branch', '-q', '-D', register)
-    assert.deepEqual(gate(repo.dir, '--base', base), { ok: true, blocking: [] }, `${regime}: registration trunk gate`)
+    assert.deepEqual(gate(repo, '--base', base), { ok: true, blocking: [] }, `${regime}: registration trunk gate`)
 
     // Implementation unit on path branch.
     git(repo.dir, 'checkout', '-q', '-b', branch)
@@ -485,20 +497,20 @@ async function runPinnedCairn(regime, pin) {
     assert.equal(after.ok, true, `${regime}: product test must pass after fix`)
     write(repo.dir, 'docs/modules/application.md', `${readFileSync(join(repo.dir, 'docs/modules/application.md'), 'utf8')}\nClamp preserves inclusive \`max\`.\n`)
     write(repo.dir, stepPath, stepRecord(id))
-    write(repo.dir, recordPath, pathRecord({ id, branch, base, digest: digestOf(repo.dir, recordPath), stepLinked: true })
+    write(repo.dir, recordPath, pathRecord({ id, branch, base, digest: digestOf(repo, recordPath), stepLinked: true })
       .replace('Close the path.', 'Close the path on candidate S01.'))
-    assert.deepEqual(gate(repo.dir), { ok: true, blocking: [] }, `${regime}: unit pre-commit gate`)
+    assert.deepEqual(gate(repo), { ok: true, blocking: [] }, `${regime}: unit pre-commit gate`)
     const candidate = repo.commit(`${id} S01: fix clamp`, ['src/clamp.js', 'docs/modules/application.md', recordPath, stepPath])
     repo.push(['-u', 'origin', branch])
 
     // Audit & administrative closure commit.
-    const audit = runNode(repo.dir, 'tools/cairn-audit.mjs', '--subject', candidate, '--branch', branch)
+    const audit = runTool(repo, 'tools/cairn-audit.mjs', '--subject', candidate, '--branch', branch)
     assert.ok(audit.includes(candidate), `${regime}: cairn-audit names candidate`)
-    write(repo.dir, recordPath, pathRecord({ id, branch, base, digest: digestOf(repo.dir, recordPath), status: 'ready', subject: candidate, stepLinked: true })
+    write(repo.dir, recordPath, pathRecord({ id, branch, base, digest: digestOf(repo, recordPath), status: 'ready', subject: candidate, stepLinked: true })
       .replace('Close the path.', 'Close the path on candidate S01.')
       .replace(`commit : ${base}\nunit   : 0`, `commit : ${candidate}\nunit   : 01`))
-    runNode(repo.dir, 'tools/cairn-active.mjs')
-    assert.deepEqual(gate(repo.dir, '--base', 'origin/main'), { ok: true, blocking: [] }, `${regime}: ready gate`)
+    runTool(repo, 'tools/cairn-active.mjs')
+    assert.deepEqual(gate(repo, '--base', 'origin/main'), { ok: true, blocking: [] }, `${regime}: ready gate`)
     repo.commit(`Close ${id} candidate ${candidate.slice(0, 7)}`, [recordPath, 'project/coding-paths/ACTIVE.md'])
     repo.push(['origin', branch])
 
@@ -508,10 +520,10 @@ async function runPinnedCairn(regime, pin) {
     write(repo.dir, recordPath, readFileSync(join(repo.dir, recordPath), 'utf8')
       .replace('  status: ready\n', '  status: done\n')
       .replace('  resolution: null\n', '  resolution: completed\n'))
-    runNode(repo.dir, 'tools/cairn-active.mjs')
+    runTool(repo, 'tools/cairn-active.mjs')
     const journalPath = `project/log/${TODAY}-${id.toLowerCase()}.md`
     write(repo.dir, journalPath, journalEntry({ id, subject: candidate, merged }))
-    assert.deepEqual(gate(repo.dir), { ok: true, blocking: [] }, `${regime}: integrating gate`)
+    assert.deepEqual(gate(repo), { ok: true, blocking: [] }, `${regime}: integrating gate`)
     repo.commit(`Integrate ${id}`, [recordPath, 'project/coding-paths/ACTIVE.md', journalPath], { isTrunk: true })
     repo.push(['origin', 'main'])
     assert.equal(git(repo.dir, 'merge-base', '--is-ancestor', candidate, 'origin/main'), '')
@@ -530,7 +542,8 @@ async function runPinnedCairn(regime, pin) {
         trunkWrites: repo.metrics.trunkWrites,
         authoredArtifacts: [...repo.metrics.authoredArtifactSet].sort(),
         requiredHumanDecisions: { count: 2, basis: 'scripted' }, // opening acceptance + closing acceptance
-        protocolPrompts: { count: 4, basis: 'measured-in-fixture' }, // register, unit, audit/ready, integrate
+        protocolEvents: { count: repo.metrics.protocolEvents.length, names: repo.metrics.protocolEvents, basis: 'observed-in-fixture' },
+        realHumanPrompts: { count: null, basis: 'unavailable' },
         publications: { local: 0, hostedPagesRuns: 'unavailable' }
       }
     }
@@ -539,18 +552,82 @@ async function runPinnedCairn(regime, pin) {
   }
 }
 
+function readRemoteOpenings(dir) {
+  const trunk = git(dir, 'rev-parse', '--verify', 'origin/main')
+  const listed = git(dir, 'ls-tree', '-r', '--name-only', trunk, 'project/coding-paths')
+  const files = listed ? listed.split('\n').filter((f) => /^project\/coding-paths\/[^/]+\/opening\.json$/.test(f)) : []
+  const openings = files.map((f) => JSON.parse(git(dir, 'show', `${trunk}:${f}`)))
+  return { trunk, openings }
+}
+
 /**
- * Minimal prototype evaluator for the experimental low-interruption cycle.
+ * Minimal prototype evaluator and shared publisher for the experimental cycle.
  * Lives only inside this test suite; never modifies active kit tools.
+ * An opening mandate authorizes implementation only — never integration consent.
  */
-function evaluateExperimentalMandate(mandate) {
+function evaluateExperimentalOpening(mandate, { trunk, running = [], peers = [], sharedSplit = null } = {}) {
   if (mandate.mode === 'analysis-only') {
     return { ok: false, reason: 'analysis-only-does-not-authorize-implementation' }
   }
-  if (!mandate.acceptedBy || !mandate.scopeDigest) {
-    return { ok: false, reason: 'missing-single-opening-acceptance' }
+  if (!mandate.id || !mandate.acceptedBy || !mandate.scopeDigest || !mandate.base || !Array.isArray(mandate.writes) || mandate.writes.length === 0) {
+    return { ok: false, reason: 'missing-opening-evidence' }
   }
-  return { ok: true, openingConfirmationsRequired: 1 }
+  if (!trunk) {
+    return { ok: false, reason: 'missing-remote-trunk-evidence' }
+  }
+  if (mandate.base !== trunk) {
+    return { ok: false, reason: 'stale-base-must-reconcile-first' }
+  }
+  if (running.some((r) => r.id === mandate.id)) {
+    return { ok: false, reason: 'duplicate-running-path-id' }
+  }
+  const hasSplitFor = (otherId, a, b) => Boolean(
+    sharedSplit?.agreements?.some((ag) => ag.between?.includes(mandate.id) && ag.between?.includes(otherId) && (ag.surface === a || ag.surface === b) && ag.owner)
+  )
+  const groups = [
+    { reason: 'running-path-overlap-without-split', items: running },
+    { reason: 'peer-entrant-overlap-without-split', items: peers }
+  ]
+  for (const { reason, items } of groups) {
+    for (const other of items) {
+      if (other.id === mandate.id) continue
+      for (const w of mandate.writes) {
+        for (const ow of (other.writes ?? [])) {
+          if (patternsMeet(w, ow) && !hasSplitFor(other.id, w, ow)) {
+            return { ok: false, reason, conflict: { with: other.id, surface: ow } }
+          }
+        }
+      }
+    }
+  }
+  return {
+    ok: true,
+    openingConfirmationsRequired: 1,
+    authorizesIntegration: false,
+    acknowledgedRunning: running.map((r) => r.id).sort()
+  }
+}
+
+function publishSharedOpening(repo, mandate, { peers = [], sharedSplit = null } = {}) {
+  git(repo.dir, 'fetch', '-q', 'origin', 'main')
+  const { trunk, openings } = readRemoteOpenings(repo.dir)
+  const check = evaluateExperimentalOpening(mandate, { trunk, running: openings, peers, sharedSplit })
+  if (!check.ok) return { ...check, published: false, commit: null }
+  if (git(repo.dir, 'rev-parse', 'HEAD') !== trunk) {
+    return { ok: false, reason: 'local-head-behind-remote-trunk', published: false, commit: null }
+  }
+  const openingPath = `project/coding-paths/${mandate.id}/opening.json`
+  const payload = {
+    ...mandate,
+    authorizesIntegration: false,
+    acknowledgedRunning: check.acknowledgedRunning,
+    sharedSplit: sharedSplit ?? null
+  }
+  write(repo.dir, openingPath, `${JSON.stringify(payload, null, 2)}\n`)
+  const openingCommit = repo.commit(`${mandate.id}: publish shared opening`, [openingPath], { isTrunk: true })
+  repo.push(['origin', 'main'])
+  repo.event('opening-shared')
+  return { ...check, published: true, commit: openingCommit, openingPath }
 }
 
 /** Regime 4: Experimental low-interruption cycle (no active kit install). */
@@ -563,25 +640,41 @@ function runExperimental() {
     repo.initRemote()
     seedProduct(repo)
 
-    // Negative check: analysis-only request must NOT authorize implementation.
-    const analysisOnly = evaluateExperimentalMandate({ mode: 'analysis-only', acceptedBy: 'cycle-owner', scopeDigest: 'sha256:x' })
-    assert.deepEqual(analysisOnly, { ok: false, reason: 'analysis-only-does-not-authorize-implementation' })
+    // Negative check: analysis-only request must NOT authorize implementation or write.
+    const headBeforeRefusal = git(repo.dir, 'rev-parse', 'HEAD')
+    const analysisOnly = publishSharedOpening(repo, {
+      id: 'EXP-ANALYSIS-001',
+      mode: 'analysis-only',
+      acceptedBy: 'cycle-owner',
+      scopeDigest: 'sha256:x',
+      base: headBeforeRefusal,
+      writes: ['src/clamp.js']
+    })
+    assert.deepEqual(analysisOnly, { ok: false, reason: 'analysis-only-does-not-authorize-implementation', published: false, commit: null })
+    assert.equal(git(repo.dir, 'rev-parse', 'origin/main'), headBeforeRefusal)
 
     const before = runProductTest(repo.dir)
     assert.equal(before.ok, false, 'experimental: product test must fail before fix')
 
-    // One opening acceptance authorizes execution (no redundant second opening confirmation).
-    const base = git(repo.dir, 'rev-parse', 'HEAD')
+    // One opening acceptance is shared on origin/main BEFORE any product edit.
     const mandate = {
       id: 'EXP-CLAMP-001',
       mode: 'implementation',
       acceptedBy: 'cycle-owner',
       author: 'cycle-author',
       scopeDigest: sha256('Fix clamp so value === max returns max; pass src/clamp.test.mjs.'),
-      base
+      base: headBeforeRefusal,
+      writes: ['src/clamp.js', 'docs/modules/application.md']
     }
-    const auth = evaluateExperimentalMandate(mandate)
-    assert.deepEqual(auth, { ok: true, openingConfirmationsRequired: 1 })
+    const opening = publishSharedOpening(repo, mandate)
+    assert.equal(opening.ok, true)
+    assert.equal(opening.published, true)
+    assert.equal(opening.openingConfirmationsRequired, 1)
+    assert.equal(opening.authorizesIntegration, false)
+
+    // Confirm the shared opening commit touched no product file.
+    const openingFiles = git(repo.dir, 'diff-tree', '--no-commit-id', '--name-only', '-r', opening.commit).split('\n').filter(Boolean)
+    assert.deepEqual(openingFiles, [opening.openingPath])
 
     // Single compact dossier (no mandatory intermediate step narrative file).
     const dossierPath = 'project/coding-paths/EXP-CLAMP-001/dossier.json'
@@ -601,8 +694,9 @@ function runExperimental() {
       mode: 'scripted'
     }
     assert.notEqual(review.reviewer, mandate.author)
-    write(repo.dir, dossierPath, `${JSON.stringify({ mandate, productTest: { before, after }, review, status: 'ready' }, null, 2)}\n`)
+    write(repo.dir, dossierPath, `${JSON.stringify({ mandate, authorizesIntegration: false, openingCommit: opening.commit, productTest: { before, after }, review, status: 'ready' }, null, 2)}\n`)
     repo.commit('EXP-CLAMP-001: record compact dossier and single review', [dossierPath])
+    repo.event('review-recorded')
     repo.push(['-u', 'origin', 'exp/clamp-001'])
 
     git(repo.dir, 'checkout', '-q', 'main')
@@ -621,7 +715,9 @@ function runExperimental() {
       candidate,
       merged,
       analysisOnlyRefused: !analysisOnly.ok,
-      openingConfirmationsRequired: auth.openingConfirmationsRequired,
+      openingConfirmationsRequired: opening.openingConfirmationsRequired,
+      authorizesIntegration: opening.authorizesIntegration,
+      sharedOpeningBeforeProductEdit: true,
       intermediateNarrativeRequired: false,
       metrics: {
         commits: repo.metrics.commits,
@@ -630,7 +726,8 @@ function runExperimental() {
         trunkWrites: repo.metrics.trunkWrites,
         authoredArtifacts: [...repo.metrics.authoredArtifactSet].sort(),
         requiredHumanDecisions: { count: 1, basis: 'scripted' },
-        protocolPrompts: { count: 1, basis: 'measured-in-fixture' },
+        protocolEvents: { count: repo.metrics.protocolEvents.length, names: repo.metrics.protocolEvents, basis: 'observed-in-fixture' },
+        realHumanPrompts: { count: null, basis: 'unavailable' },
         publications: { local: 0, hostedPagesRuns: 'unavailable' }
       }
     }
@@ -659,7 +756,9 @@ test('apples-to-apples comparison runs the identical clamp defect and test acros
     assert.match(r.productTest.after.output, /pass 1/, `${r.regime}: after test must report passing test`)
     assert.equal(r.metrics.publications.hostedPagesRuns, 'unavailable')
     assert.equal(r.metrics.requiredHumanDecisions.basis, 'scripted')
-    t.diagnostic(`${r.regime}: commits=${r.metrics.commits} contentPushes=${r.metrics.remoteContentPushes} branchDeletes=${r.metrics.remoteBranchDeletes} trunkWrites=${r.metrics.trunkWrites} protocolArtifacts=${r.metrics.authoredArtifacts.length} decisions=${r.metrics.requiredHumanDecisions.count}(${r.metrics.requiredHumanDecisions.basis}) prompts=${r.metrics.protocolPrompts.count} pages=${r.metrics.publications.hostedPagesRuns}`)
+    assert.equal(r.metrics.protocolEvents.basis, 'observed-in-fixture')
+    assert.deepEqual(r.metrics.realHumanPrompts, { count: null, basis: 'unavailable' })
+    t.diagnostic(`${r.regime}: commits=${r.metrics.commits} contentPushes=${r.metrics.remoteContentPushes} branchDeletes=${r.metrics.remoteBranchDeletes} trunkWrites=${r.metrics.trunkWrites} protocolArtifacts=${r.metrics.authoredArtifacts.length} decisions=${r.metrics.requiredHumanDecisions.count}(${r.metrics.requiredHumanDecisions.basis}) events=${r.metrics.protocolEvents.count}(${r.metrics.protocolEvents.basis}) realPrompts=${r.metrics.realHumanPrompts.basis} pages=${r.metrics.publications.hostedPagesRuns}`)
   }
 
   const byRegime = Object.fromEntries(results.map((r) => [r.regime, r]))
@@ -672,7 +771,9 @@ test('apples-to-apples comparison runs the identical clamp defect and test acros
   assert.notEqual(byRegime['cairn-1.2.0'].provenance.sourceCommit, byRegime['post-020-host'].provenance.sourceCommit)
 
   // Exact post-seed action counts (unprotected pull-request baseline; protected-trunk
-  // integrate/ closure-variant divergence between 1.2.0 and post-020-host is S02+).
+  // integrate/ closure-variant divergence between 1.2.0 and post-020-host is deferred).
+  // Experimental now publishes its shared opening before editing product code, so its
+  // measured costs honestly rise from S01 (commits 3->4, contentPushes 2->3, trunkWrites 1->2, artifacts 1->2).
   assert.deepEqual(
     { c: byRegime['git-review'].metrics.commits, p: byRegime['git-review'].metrics.remoteContentPushes, d: byRegime['git-review'].metrics.remoteBranchDeletes, t: byRegime['git-review'].metrics.trunkWrites },
     { c: 2, p: 2, d: 0, t: 1 }
@@ -687,12 +788,21 @@ test('apples-to-apples comparison runs the identical clamp defect and test acros
   )
   assert.deepEqual(
     { c: byRegime.experimental.metrics.commits, p: byRegime.experimental.metrics.remoteContentPushes, d: byRegime.experimental.metrics.remoteBranchDeletes, t: byRegime.experimental.metrics.trunkWrites },
-    { c: 3, p: 2, d: 0, t: 1 }
+    { c: 4, p: 3, d: 0, t: 2 }
   )
+
+  // Automatically recorded tool invocations (in pinned regimes) and explicit
+  // harness steps (in experimental) — never real human prompt counts.
+  assert.equal(byRegime['git-review'].metrics.protocolEvents.count, 0)
+  assert.equal(byRegime['cairn-1.2.0'].metrics.protocolEvents.count, 12)
+  assert.equal(byRegime['post-020-host'].metrics.protocolEvents.count, 12)
+  assert.equal(byRegime.experimental.metrics.protocolEvents.count, 2)
 
   // Experimental low-interruption properties on the single-pass correction.
   assert.equal(byRegime.experimental.analysisOnlyRefused, true)
   assert.equal(byRegime.experimental.openingConfirmationsRequired, 1)
+  assert.equal(byRegime.experimental.authorizesIntegration, false)
+  assert.equal(byRegime.experimental.sharedOpeningBeforeProductEdit, true)
   assert.equal(byRegime.experimental.intermediateNarrativeRequired, false)
   assert.ok(
     byRegime.experimental.metrics.commits < byRegime['post-020-host'].metrics.commits,
@@ -702,4 +812,126 @@ test('apples-to-apples comparison runs the identical clamp defect and test acros
     byRegime.experimental.metrics.authoredArtifacts.length < byRegime['post-020-host'].metrics.authoredArtifacts.length,
     'experimental cycle should author fewer governance artifacts than full post-020 host lifecycle'
   )
+})
+
+test('concurrent openings: shared before writes, peer comparison on empty trunk, crossing starts, missing evidence, and analysis-only refusal', () => {
+  const repo = createRepo('concurrent')
+  try {
+    git(repo.dir, 'init', '-q', '-b', 'main')
+    write(repo.dir, 'docs/modules/application.md', '# Application\n')
+    repo.commit('Initial baseline', ['docs/modules/application.md'], { count: false })
+    repo.initRemote()
+    const seedTrunk = git(repo.dir, 'rev-parse', 'origin/main')
+
+    // 1. Refusal before write: analysis-only and missing evidence leave trunk untouched.
+    const analysisRefusal = publishSharedOpening(repo, {
+      id: 'EXP-AN',
+      mode: 'analysis-only',
+      acceptedBy: 'owner',
+      scopeDigest: 'sha256:a',
+      base: seedTrunk,
+      writes: ['src/a.js']
+    })
+    assert.equal(analysisRefusal.reason, 'analysis-only-does-not-authorize-implementation')
+    assert.equal(analysisRefusal.published, false)
+
+    const missingEvidence = publishSharedOpening(repo, {
+      id: 'EXP-MISS',
+      mode: 'implementation',
+      acceptedBy: 'owner',
+      scopeDigest: null,
+      base: seedTrunk,
+      writes: ['src/a.js']
+    })
+    assert.equal(missingEvidence.reason, 'missing-opening-evidence')
+    assert.equal(missingEvidence.published, false)
+    assert.equal(git(repo.dir, 'rev-parse', 'origin/main'), seedTrunk)
+
+    // 2. Empty trunk: two new entrants compared against each other before either writes.
+    const entrantA = {
+      id: 'EXP-A',
+      mode: 'implementation',
+      acceptedBy: 'owner',
+      scopeDigest: sha256('A'),
+      base: seedTrunk,
+      writes: ['src/a.js', 'docs/modules/application.md']
+    }
+    const entrantB = {
+      id: 'EXP-B',
+      mode: 'implementation',
+      acceptedBy: 'owner',
+      scopeDigest: sha256('B'),
+      base: seedTrunk,
+      writes: ['src/b.js', 'docs/modules/application.md']
+    }
+
+    const noSplit = publishSharedOpening(repo, entrantA, { peers: [entrantB] })
+    assert.equal(noSplit.reason, 'peer-entrant-overlap-without-split')
+    assert.deepEqual(noSplit.conflict, { with: 'EXP-B', surface: 'docs/modules/application.md' })
+    assert.equal(noSplit.published, false)
+    assert.equal(git(repo.dir, 'rev-parse', 'origin/main'), seedTrunk)
+
+    // Agreed shared-surface split permits EXP-A to publish its opening first.
+    const sharedSplit = {
+      agreements: [{ between: ['EXP-A', 'EXP-B'], surface: 'docs/modules/application.md', owner: 'EXP-A' }]
+    }
+    const openA = publishSharedOpening(repo, entrantA, { peers: [entrantB], sharedSplit })
+    assert.equal(openA.ok, true)
+    assert.equal(openA.published, true)
+    assert.equal(openA.authorizesIntegration, false)
+
+    // 3. Crossing start: EXP-B still using seedTrunk is refused until it reconciles against openA.
+    const staleB = publishSharedOpening(repo, entrantB, { sharedSplit })
+    assert.equal(staleB.reason, 'stale-base-must-reconcile-first')
+    assert.equal(staleB.published, false)
+
+    const trunkAfterA = git(repo.dir, 'rev-parse', 'origin/main')
+    assert.notEqual(trunkAfterA, seedTrunk)
+
+    // Reconciled EXP-B accounts for running EXP-A and succeeds with the agreed split.
+    const openB = publishSharedOpening(repo, { ...entrantB, base: trunkAfterA }, { sharedSplit })
+    assert.equal(openB.ok, true)
+    assert.equal(openB.published, true)
+    assert.deepEqual(openB.acknowledgedRunning, ['EXP-A'])
+
+    // 4. Later entrant compared against already-running paths on origin/main is refused
+    //    without split — including non-identical glob overlap (src/** vs src/a.js) and duplicate id.
+    const trunkAfterB = git(repo.dir, 'rev-parse', 'origin/main')
+    const conflictC = publishSharedOpening(repo, {
+      id: 'EXP-C',
+      mode: 'implementation',
+      acceptedBy: 'owner',
+      scopeDigest: sha256('C'),
+      base: trunkAfterB,
+      writes: ['src/**']
+    })
+    assert.equal(conflictC.reason, 'running-path-overlap-without-split')
+    assert.deepEqual(conflictC.conflict, { with: 'EXP-A', surface: 'src/a.js' })
+    assert.equal(conflictC.published, false)
+
+    const dupA = publishSharedOpening(repo, { ...entrantA, base: trunkAfterB })
+    assert.equal(dupA.reason, 'duplicate-running-path-id')
+    assert.equal(dupA.published, false)
+
+    // Detached checkout lagging behind origin/main refuses local write before commit.
+    git(repo.dir, 'checkout', '-q', '--detach', seedTrunk)
+    const behindHead = publishSharedOpening(repo, {
+      id: 'EXP-D',
+      mode: 'implementation',
+      acceptedBy: 'owner',
+      scopeDigest: sha256('D'),
+      base: trunkAfterB,
+      writes: ['src/d.js']
+    })
+    assert.equal(behindHead.reason, 'local-head-behind-remote-trunk')
+    assert.equal(behindHead.published, false)
+    git(repo.dir, 'checkout', '-q', 'main')
+
+    // Real remote evidence holds only EXP-A and EXP-B openings; zero product writes occurred.
+    const finalOpenings = readRemoteOpenings(repo.dir).openings.map((o) => o.id).sort()
+    assert.deepEqual(finalOpenings, ['EXP-A', 'EXP-B'])
+    assert.equal(git(repo.dir, 'diff', '--name-only', seedTrunk, trunkAfterB).split('\n').every((f) => f.endsWith('/opening.json')), true)
+  } finally {
+    repo.cleanup()
+  }
 })

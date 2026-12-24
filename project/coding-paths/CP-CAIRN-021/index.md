@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-021
   route: full
   status: running
-  current_step: S01
+  current_step: S02
   base_commit: 42be70f01e0e7a15440a9d341685131d94013566
   branch: path/cp-cairn-021
   assigned_writer: cairn-unit
@@ -105,32 +105,32 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-24 (`Enregistrer et 
 ## Steps
 
 - **[S01](./steps/S01.md)** — apples-to-apples comparative harness on disposable repositories — COMPLETE
+- **[S02](./steps/S02.md)** — shared openings, concurrent entrants, and honest event counts — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 5b9f5a467ae1c74f1d5fa93502118307b548fb54
-unit   : 01
+commit : c7e78a6d723fade2b54a5d300a74ee71e2f4ceed
+unit   : 02
 base   : 42be70f01e0e7a15440a9d341685131d94013566
 trunk  : 42be70f01e0e7a15440a9d341685131d94013566
 ```
 
 ### Next action
 
-Run `S02` on `path/cp-cairn-021` to add the remaining DoD scenarios to `tools/cairn-cycle.test.mjs`:
-1. Concurrent multi-path opening and agreed shared-surface split (with crossing openings).
-2. Lost-working-copy recovery from repository state alone (newer restriction prevails, provisional draft unmasked) plus a real fresh-session blind handoff read reported separately from scripted approvals.
-3. Review non-retriggering on faithful verdict/decision transcription, invalidation on candidate/doc edits, no duplicate in-flight review, and author != reviewer enforcement.
-4. Delegated integration checks (intervening trunk edits, missing evidence, withdrawn approval replay in `manual-git`, unauthorized side-effect / auto-deploy refusal).
-5. Post-integration trunk and journal verification across `manual-git` and `pull-request`, state separation (integrated / distributed / deferred-observation-pending), and idempotent resume.
-6. Bare-remote `pre-receive` direct-push refusal and two protected-trunk closure variants distinguishing pinned `1.2.0` refusal from post-`CP-CAIRN-020` host admission (`integrate/` PR closure under ADR-048), plus local-simulation vs hosted-GitHub limits.
-7. Recommendation threshold verdict and updates to `docs/modules/application.md` and `tools/soundness.md`.
+Run `S03` on `path/cp-cairn-021` (separate step) to add the next remaining DoD scenarios to `tools/cairn-cycle.test.mjs`:
+1. Lost-working-copy recovery from repository state alone (newer restriction prevails, provisional draft unmasked) plus a real fresh-session blind handoff read reported separately from scripted approvals.
+2. Review non-retriggering on faithful verdict/decision transcription, invalidation on candidate/doc edits, no duplicate in-flight review, and author != reviewer enforcement.
+3. Delegated integration checks (intervening trunk edits, missing evidence, withdrawn approval replay in `manual-git`, unauthorized side-effect / auto-deploy refusal).
+4. Post-integration trunk and journal verification across `manual-git` and `pull-request`, state separation (integrated / distributed / deferred-observation-pending), and idempotent resume.
+5. Bare-remote `pre-receive` direct-push refusal and two protected-trunk closure variants distinguishing pinned `1.2.0` refusal from post-`CP-CAIRN-020` host admission (`integrate/` PR closure under ADR-048), plus local-simulation vs hosted-GitHub limits.
+6. Recommendation threshold verdict and updates to `docs/modules/application.md` and `tools/soundness.md`.
 
 ### Owner standing communication preference
 
-Information alone requires no reply: continue authorized work without stopping, interrupt only for necessary decisions or required boundaries, and give clickable options when input is needed.
+Information alone requires no reply: proceed without further input within authorized Chantier B (`CP-CAIRN-021`) across separate units, interrupt only for genuine decisions or required boundaries, and give clickable options when input is needed.
 
 ### Blockers
 
