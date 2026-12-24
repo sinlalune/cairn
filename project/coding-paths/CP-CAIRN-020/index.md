@@ -7,14 +7,14 @@ timestamp: 2026-12-23T00:00:00Z
 cairn:
   id: CP-CAIRN-020
   route: full
-  status: ready
+  status: done
   current_step: S07
   base_commit: 940708e04bc891c158c09d128e4c8c1190fd3921
   branch: path/cp-cairn-020
   assigned_writer: cairn-unit
   depends_on: []
   subject_commit: 6ecf25d9c49761ccb95109cfbc5486d7ad3d84d5
-  resolution: null
+  resolution: completed
   writes:
     - cairn.config.json
     - project/coding-paths/binding.md
