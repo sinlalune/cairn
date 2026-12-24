@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-021
   route: full
   status: running
-  current_step: S06
+  current_step: S07
   base_commit: 42be70f01e0e7a15440a9d341685131d94013566
   branch: path/cp-cairn-021
   assigned_writer: cairn-unit
@@ -110,21 +110,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-24 (`Enregistrer et 
 - **[S04](./steps/S04.md)** — lost-working-copy recovery from bare Git remote and two fresh-session blind handoff reads — COMPLETE
 - **[S05](./steps/S05.md)** — harden recovery against vanished evidence, unapproved lifts, and stale reviews — COMPLETE
 - **[S06](./steps/S06.md)** — review-lifecycle guards, transcription fidelity, and invalidation — COMPLETE
+- **[S07](./steps/S07.md)** — five-field request/verdict matching and order-proof variants — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 0eb709346ffae120d6ef569c60fcd9485dda89bc
-unit   : 06
+commit : e01fe2e9f472e763411776c826d98637590baed0
+unit   : 07
 base   : 42be70f01e0e7a15440a9d341685131d94013566
 trunk  : 42be70f01e0e7a15440a9d341685131d94013566
 ```
 
 ### Next action
 
-Run `S07` on `path/cp-cairn-021` (separate step) to implement DoD item 5 delegated integration checks in `tools/cairn-cycle.test.mjs`: scope/candidate/intervening-trunk verification, refusal on missing evidence or withdrawn approval (including replayed withdrawal in `manual-git`), and keeping merge authorization separate from deploy or unauthorized side effects. (Remaining after `S07`: post-integration/journal verification across `manual-git` and `pull-request`, bare-remote protected-trunk closure variants under ADR-048, and final verdict in `docs/modules/application.md` and `tools/soundness.md`.)
+Run `S08` on `path/cp-cairn-021` (separate step) to implement DoD item 5 delegated integration checks in `tools/cairn-cycle.test.mjs`: scope/candidate/intervening-trunk verification, refusal on missing evidence or withdrawn approval (including replayed withdrawal in `manual-git`), and keeping merge authorization separate from deploy or unauthorized side effects. (Remaining after `S08`: post-integration/journal verification across `manual-git` and `pull-request`, bare-remote protected-trunk closure variants under ADR-048, and final verdict in `docs/modules/application.md` and `tools/soundness.md`.)
 
 ### Owner standing communication preference
 
