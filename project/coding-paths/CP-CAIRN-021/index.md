@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-021
   route: full
   status: running
-  current_step: S03
+  current_step: S04
   base_commit: 42be70f01e0e7a15440a9d341685131d94013566
   branch: path/cp-cairn-021
   assigned_writer: cairn-unit
@@ -107,27 +107,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-24 (`Enregistrer et 
 - **[S01](./steps/S01.md)** — apples-to-apples comparative harness on disposable repositories — COMPLETE
 - **[S02](./steps/S02.md)** — shared openings, concurrent entrants, and honest event counts — COMPLETE (five publisher defects later corrected in `S03`)
 - **[S03](./steps/S03.md)** — harden experimental shared-opening publisher against all five S02 defects — COMPLETE
+- **[S04](./steps/S04.md)** — lost-working-copy recovery from bare Git remote and two fresh-session blind handoff reads — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : f19ae23f91e7344abe79cfd5d2223729f9be4ce8
-unit   : 03
+commit : 0ac7aac6d8b1d65b2c5e504a3ef90dcc2fe3785a
+unit   : 04
 base   : 42be70f01e0e7a15440a9d341685131d94013566
 trunk  : 42be70f01e0e7a15440a9d341685131d94013566
 ```
 
 ### Next action
 
-Run `S04` on `path/cp-cairn-021` (separate step; only when authorized to continue beyond S03 correction) to add the next remaining DoD scenarios to `tools/cairn-cycle.test.mjs`:
-1. Lost-working-copy recovery from repository state alone (newer restriction prevails, provisional draft unmasked) plus a real fresh-session blind handoff read reported separately from scripted approvals.
-2. Review non-retriggering on faithful verdict/decision transcription, invalidation on candidate/doc edits, no duplicate in-flight review, and author != reviewer enforcement.
-3. Delegated integration checks (intervening trunk edits, missing evidence, withdrawn approval replay in `manual-git`, unauthorized side-effect / auto-deploy refusal).
-4. Post-integration trunk and journal verification across `manual-git` and `pull-request`, state separation (integrated / distributed / deferred-observation-pending), and idempotent resume.
-5. Bare-remote `pre-receive` direct-push refusal and two protected-trunk closure variants distinguishing pinned `1.2.0` refusal from post-`CP-CAIRN-020` host admission (`integrate/` PR closure under ADR-048), plus local-simulation vs hosted-GitHub limits.
-6. Recommendation threshold verdict and updates to `docs/modules/application.md` and `tools/soundness.md`.
+Run `S05` on `path/cp-cairn-021` (separate step) to add DoD item 4 review-invalidation scenarios to `tools/cairn-cycle.test.mjs`: non-retriggering on faithful verdict/decision transcription, invalidation on candidate or documentation edits, no duplicate in-flight review, and author != reviewer enforcement. (Remaining after `S05`: delegated integration checks, post-integration/journal verification across `manual-git` and `pull-request`, bare-remote protected-trunk closure variants under ADR-048, and final verdict in `docs/modules/application.md` and `tools/soundness.md`.)
 
 ### Owner standing communication preference
 

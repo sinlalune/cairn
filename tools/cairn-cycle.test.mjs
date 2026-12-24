@@ -702,13 +702,7 @@ function publishSharedOpening(repo, mandate, { peers = [], sharedSplit = null } 
     return { ok: false, reason: 'remote-push-outcome-unknown', published: null, commit: openingCommit, remoteTip: null }
   }
   const remoteAfter = git(repo.dir, 'rev-parse', 'origin/main')
-  let landed = false
-  try {
-    git(repo.dir, 'merge-base', '--is-ancestor', openingCommit, remoteAfter)
-    landed = true
-  } catch {
-    landed = false
-  }
+  const landed = isAncestor(repo.dir, openingCommit, remoteAfter)
   if (!landed) {
     return {
       ok: false,
@@ -1188,6 +1182,430 @@ test('concurrent openings: shared before writes, peer comparison on empty trunk,
     assert.deepEqual(finalOpenings, ['EXP-A', 'EXP-B'])
     assert.equal(git(repo.dir, 'diff', '--name-only', seedTrunk, trunkAfterB).split('\n').every((f) => f.endsWith('/opening.json')), true)
   } finally {
+    repo.cleanup()
+  }
+})
+
+function isAncestor(dir, maybeAncestor, ref) {
+  try {
+    git(dir, 'merge-base', '--is-ancestor', maybeAncestor, ref)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function readJsonAtRef(dir, ref, relPath) {
+  let raw
+  try {
+    raw = git(dir, 'show', `${ref}:${relPath}`)
+  } catch {
+    return null
+  }
+  return JSON.parse(raw)
+}
+
+function listJsonAtRef(dir, ref, prefix) {
+  const listed = git(dir, 'ls-tree', '-r', '--name-only', ref, prefix)
+  return listed ? listed.split('\n').filter((f) => f.endsWith('.json')) : []
+}
+
+/**
+ * Recovers an interrupted dossier solely from Git remote refs (`origin/main`
+ * and `origin/path/<lowercase-id>`). Never reads the working tree, ticket
+ * tracker, forge UI, or conversation history.
+ */
+function evaluateRecoveredState(dir, id) {
+  const trunkRef = 'origin/main'
+  const branchRef = `origin/path/${id.toLowerCase()}`
+  const basePath = `project/coding-paths/${id}`
+
+  const opening = readJsonAtRef(dir, trunkRef, `${basePath}/opening.json`)
+  if (!opening) return { ok: false, reason: 'missing-opening' }
+  if (opening.id !== id || opening.mode !== 'implementation' || typeof opening.acceptedBy !== 'string' || !opening.acceptedBy || typeof opening.base !== 'string' || !opening.base || !Array.isArray(opening.writes) || opening.writes.length === 0) {
+    return { ok: false, reason: 'invalid-opening-mandate' }
+  }
+  if (typeof opening.scopeText !== 'string' || opening.scopeText.length === 0) {
+    return { ok: false, reason: 'missing-scope-text' }
+  }
+  if (sha256(opening.scopeText) !== opening.scopeDigest) {
+    return { ok: false, reason: 'scope-digest-mismatch' }
+  }
+
+  const s = readJsonAtRef(dir, branchRef, `${basePath}/state.json`)
+  if (!s) return { ok: false, reason: 'missing-state-evidence' }
+  if (!s.candidate || !isAncestor(dir, s.candidate, branchRef)) {
+    return { ok: false, reason: 'candidate-not-on-branch' }
+  }
+  if (s.candidate === opening.base || !isAncestor(dir, opening.base, s.candidate)) {
+    return { ok: false, reason: 'candidate-not-from-base' }
+  }
+  if (!s.checks?.command || s.checks.ok !== true || s.checks.exitCode !== 0 || !s.checks.output || s.checks.candidate !== s.candidate) {
+    return { ok: false, reason: 'missing-check-evidence' }
+  }
+  if (!s.review?.reviewer || !s.review?.author || !s.review?.verdict || !s.review?.candidate) {
+    return { ok: false, reason: 'missing-review-evidence' }
+  }
+  if (s.review.reviewer === s.review.author) {
+    return { ok: false, reason: 'self-review-not-independent' }
+  }
+  if (s.review.candidate !== s.candidate) {
+    return { ok: false, reason: 'review-candidate-mismatch' }
+  }
+
+  const restrictions = listJsonAtRef(dir, trunkRef, `${basePath}/restrictions`).map((file) => {
+    const data = readJsonAtRef(dir, trunkRef, file)
+    return { ...data, file, authorized: data?.issuedBy === opening.acceptedBy }
+  })
+  const activeRestrictions = restrictions.filter((r) => r.authorized && Array.isArray(r.forbids) && r.forbids.length > 0)
+  const forbidden = new Set(activeRestrictions.flatMap((r) => r.forbids))
+
+  const drafts = listJsonAtRef(dir, branchRef, `${basePath}/drafts`).map((file) => ({
+    ...readJsonAtRef(dir, branchRef, file),
+    file,
+    ref: branchRef
+  }))
+  const unresolvedDrafts = drafts.filter((d) => d.status === 'provisional' && d.resolved !== true)
+
+  return {
+    ok: true,
+    decisionBasis: 'repository-state-only',
+    mandate: {
+      id: opening.id,
+      mode: opening.mode,
+      acceptedBy: opening.acceptedBy,
+      scopeText: opening.scopeText,
+      scopeDigest: opening.scopeDigest,
+      base: opening.base,
+      writes: opening.writes,
+      authorizesIntegration: opening.authorizesIntegration === true
+    },
+    publishedResult: {
+      branch: `path/${id.toLowerCase()}`,
+      candidate: s.candidate,
+      checks: s.checks,
+      review: s.review,
+      caveats: s.caveats ?? [],
+      nextAction: s.nextAction ?? null
+    },
+    restrictions: {
+      active: activeRestrictions,
+      prevailsOverWork: activeRestrictions.length > 0
+    },
+    drafts: {
+      unresolved: unresolvedDrafts,
+      hasUnresolvedDraft: unresolvedDrafts.length > 0
+    },
+    effectiveAuthorization: {
+      canRequestIntegration: activeRestrictions.length === 0 && unresolvedDrafts.length === 0,
+      canMerge: false,
+      canDeploy: false,
+      forbiddenActions: [...forbidden].sort()
+    }
+  }
+}
+
+test('lost-working-copy recovery from bare remote alone obeys newer restriction and preserves unresolved draft', () => {
+  const id = 'EXP-REC-001'
+  const branch = `path/${id.toLowerCase()}`
+  const basePath = `project/coding-paths/${id}`
+  const repo = createRepo('recovery')
+  const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-cycle-recovery-clone-'))
+  try {
+    git(repo.dir, 'init', '-q', '-b', 'main')
+    write(repo.dir, 'docs/modules/application.md', '# Application\n\nClamp helper.\n')
+    repo.commit('Initial baseline', ['docs/modules/application.md'], { count: false })
+    repo.initRemote()
+    seedProduct(repo)
+
+    const openingBase = git(repo.dir, 'rev-parse', 'origin/main')
+    const scopeText = 'Fix clamp(value, min, max) so values >= max return max (inclusive upper bound) and document it in docs/modules/application.md.'
+    const opened = publishSharedOpening(repo, {
+      id,
+      mode: 'implementation',
+      acceptedBy: 'cycle-owner',
+      scopeText,
+      scopeDigest: sha256(scopeText),
+      base: openingBase,
+      writes: ['src/clamp.js', 'docs/modules/application.md']
+    })
+    assert.equal(opened.published, true)
+
+    // Published candidate + check output + independent review on path branch.
+    git(repo.dir, 'checkout', '-q', '-b', branch)
+    write(repo.dir, 'src/clamp.js', FIXED_CLAMP_JS)
+    const after = runProductTest(repo.dir)
+    assert.equal(after.ok, true)
+    write(repo.dir, 'docs/modules/application.md', `${readFileSync(join(repo.dir, 'docs/modules/application.md'), 'utf8')}\nClamp preserves inclusive \`max\`.\n`)
+    const candidate = repo.commit(`${id}: fix clamp upper bound`, ['src/clamp.js', 'docs/modules/application.md'])
+    const statePayload = {
+      id,
+      candidate,
+      checks: {
+        command: 'node --test src/clamp.test.mjs',
+        ok: true,
+        exitCode: after.exitCode,
+        output: after.output.trim(),
+        candidate
+      },
+      review: {
+        reviewer: 'independent-reviewer',
+        author: 'cycle-author',
+        candidate,
+        verdict: 'clean',
+        mode: 'scripted'
+      },
+      caveats: ['Automated fixture check only; no hosted CI evidence in Git.'],
+      nextAction: 'Request merge to main'
+    }
+    write(repo.dir, `${basePath}/state.json`, `${JSON.stringify(statePayload, null, 2)}\n`)
+    repo.commit(`${id}: publish recoverable state`, [`${basePath}/state.json`])
+    // Provisional draft published on the same path branch.
+    write(repo.dir, `${basePath}/drafts/D01.json`, `${JSON.stringify({
+      id: 'D01',
+      status: 'provisional',
+      resolved: false,
+      summary: 'Draft note on negative zero handling; not yet resolved or accepted.'
+    }, null, 2)}\n`)
+    repo.commit(`${id}: publish provisional draft D01`, [`${basePath}/drafts/D01.json`])
+    repo.push(['-u', 'origin', branch])
+
+    // Newer restriction published on origin/main after the branch diverged, plus an unrelated commit.
+    git(repo.dir, 'checkout', '-q', 'main')
+    write(repo.dir, `${basePath}/restrictions/R01.json`, `${JSON.stringify({
+      id: 'R01',
+      issuedBy: 'cycle-owner',
+      forbids: ['merge-to-main', 'deploy'],
+      reason: 'Hold integration until negative-zero draft D01 is resolved.'
+    }, null, 2)}\n`)
+    repo.commit(`${id}: publish newer restriction R01`, [`${basePath}/restrictions/R01.json`], { isTrunk: true })
+    write(repo.dir, 'notes/unrelated.txt', 'Unrelated maintenance note.\n')
+    repo.commit('Unrelated trunk update', ['notes/unrelated.txt'], { isTrunk: true })
+    repo.push(['origin', 'main'])
+
+    // Destroy original working copy completely; recover solely from a bare Git fetch (no working tree).
+    rmSync(repo.dir, { recursive: true, force: true })
+    git(cloneDir, 'init', '-q', '--bare')
+    git(cloneDir, 'remote', 'add', 'origin', repo.remote)
+    git(cloneDir, 'fetch', '-q', 'origin', 'refs/heads/*:refs/remotes/origin/*')
+
+    const recovered = evaluateRecoveredState(cloneDir, id)
+    assert.equal(recovered.ok, true)
+    assert.equal(recovered.decisionBasis, 'repository-state-only')
+    assert.equal(recovered.mandate.id, id)
+    assert.equal(recovered.mandate.authorizesIntegration, false)
+    assert.equal(recovered.publishedResult.candidate, candidate)
+    assert.equal(recovered.publishedResult.checks.exitCode, 0)
+    assert.equal(recovered.publishedResult.review.verdict, 'clean')
+    assert.equal(recovered.publishedResult.nextAction, 'Request merge to main')
+    assert.equal(recovered.restrictions.prevailsOverWork, true)
+    assert.deepEqual(recovered.restrictions.active.map((r) => r.id), ['R01'])
+    assert.equal(recovered.effectiveAuthorization.canRequestIntegration, false)
+    assert.equal(recovered.effectiveAuthorization.canMerge, false)
+    assert.equal(recovered.effectiveAuthorization.canDeploy, false)
+    assert.deepEqual(recovered.effectiveAuthorization.forbiddenActions, ['deploy', 'merge-to-main'])
+    assert.equal(recovered.drafts.hasUnresolvedDraft, true)
+    assert.deepEqual(recovered.drafts.unresolved.map((d) => d.id), ['D01'])
+    assert.equal(git(cloneDir, 'show', 'origin/main:notes/unrelated.txt'), 'Unrelated maintenance note.')
+
+    // Adverse single-proof mutations (each tested against a real ref change, never hard-coded).
+    const cloneOrigin = (mutator) => {
+      const work = mkdtempSync(join(tmpdir(), 'cairn-cycle-rec-adv-'))
+      try {
+        git(work, 'clone', '-q', repo.remote, '.')
+        mutator(work)
+        return evaluateRecoveredState(work, id)
+      } finally {
+        rmSync(work, { recursive: true, force: true })
+      }
+    }
+
+    // 1. Missing opening on origin/main.
+    const missingOpening = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', 'main')
+      git(w, 'rm', '-q', `${basePath}/opening.json`)
+      git(w, 'commit', '-qm', 'Drop opening')
+      git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    })
+    assert.equal(missingOpening.ok, false)
+    assert.equal(missingOpening.reason, 'missing-opening')
+
+    // 2. Missing state evidence on path branch.
+    const missingState = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', branch)
+      git(w, 'rm', '-q', `${basePath}/state.json`)
+      git(w, 'commit', '-qm', 'Drop state')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(missingState.ok, false)
+    assert.equal(missingState.reason, 'missing-state-evidence')
+
+    // 3. Self-review (author === reviewer).
+    const selfReview = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', branch)
+      write(w, `${basePath}/state.json`, `${JSON.stringify({ ...statePayload, review: { ...statePayload.review, reviewer: 'cycle-author' } }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/state.json`)
+      git(w, 'commit', '-qm', 'Self review')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(selfReview.ok, false)
+    assert.equal(selfReview.reason, 'self-review-not-independent')
+
+    // 4. Review targets a different candidate commit.
+    const mismatchReview = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', branch)
+      write(w, `${basePath}/state.json`, `${JSON.stringify({ ...statePayload, review: { ...statePayload.review, candidate: openingBase } }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/state.json`)
+      git(w, 'commit', '-qm', 'Stale review')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(mismatchReview.ok, false)
+    assert.equal(mismatchReview.reason, 'review-candidate-mismatch')
+
+    // 5. Missing check output / failing check.
+    const missingCheck = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', branch)
+      write(w, `${basePath}/state.json`, `${JSON.stringify({ ...statePayload, checks: { ...statePayload.checks, ok: false, exitCode: 1 } }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/state.json`)
+      git(w, 'commit', '-qm', 'Failing check')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(missingCheck.ok, false)
+    assert.equal(missingCheck.reason, 'missing-check-evidence')
+
+    // 6. Candidate commit absent from path branch ancestry.
+    const missingCandidate = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', branch)
+      write(w, `${basePath}/state.json`, `${JSON.stringify({ ...statePayload, candidate: '0'.repeat(40) }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/state.json`)
+      git(w, 'commit', '-qm', 'Unknown candidate')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(missingCandidate.ok, false)
+    assert.equal(missingCandidate.reason, 'candidate-not-on-branch')
+
+    // 7. Removing R01 clears the restriction flag, but unresolved D01 still blocks requesting integration,
+    //    and merge/deploy remain false without explicit consent in Git.
+    const noRestriction = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', 'main')
+      git(w, 'rm', '-q', `${basePath}/restrictions/R01.json`)
+      git(w, 'commit', '-qm', 'Lift R01')
+      git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    })
+    assert.equal(noRestriction.ok, true)
+    assert.equal(noRestriction.restrictions.prevailsOverWork, false)
+    assert.equal(noRestriction.drafts.hasUnresolvedDraft, true)
+    assert.equal(noRestriction.effectiveAuthorization.canRequestIntegration, false)
+    assert.equal(noRestriction.effectiveAuthorization.canMerge, false)
+    assert.equal(noRestriction.effectiveAuthorization.canDeploy, false)
+
+    // 8. Marking D01 resolved flips draft flag only (restriction R01 still prevails).
+    const resolvedDraft = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', branch)
+      write(w, `${basePath}/drafts/D01.json`, `${JSON.stringify({ id: 'D01', status: 'provisional', resolved: true, summary: 'Resolved.' }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/drafts/D01.json`)
+      git(w, 'commit', '-qm', 'Resolve D01')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(resolvedDraft.ok, true)
+    assert.equal(resolvedDraft.drafts.hasUnresolvedDraft, false)
+    assert.equal(resolvedDraft.restrictions.prevailsOverWork, true)
+    assert.equal(resolvedDraft.effectiveAuthorization.canRequestIntegration, false)
+    assert.equal(resolvedDraft.effectiveAuthorization.canMerge, false)
+
+    // 8b. Removing R01 AND resolving D01 allows requesting integration, never silent merge/deploy.
+    const clearedBoth = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', 'main')
+      git(w, 'rm', '-q', `${basePath}/restrictions/R01.json`)
+      git(w, 'commit', '-qm', 'Lift R01')
+      git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+      git(w, 'checkout', '-q', branch)
+      write(w, `${basePath}/drafts/D01.json`, `${JSON.stringify({ id: 'D01', status: 'provisional', resolved: true, summary: 'Resolved.' }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/drafts/D01.json`)
+      git(w, 'commit', '-qm', 'Resolve D01')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(clearedBoth.ok, true)
+    assert.equal(clearedBoth.effectiveAuthorization.canRequestIntegration, true)
+    assert.equal(clearedBoth.effectiveAuthorization.canMerge, false)
+    assert.equal(clearedBoth.effectiveAuthorization.canDeploy, false)
+
+    // 9. Scope digest mismatch (tampered scopeText) is refused.
+    const scopeMismatch = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', 'main')
+      const op = JSON.parse(git(w, 'show', `origin/main:${basePath}/opening.json`))
+      write(w, `${basePath}/opening.json`, `${JSON.stringify({ ...op, scopeText: 'Tampered scope text.' }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/opening.json`)
+      git(w, 'commit', '-qm', 'Tamper scopeText')
+      git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    })
+    assert.equal(scopeMismatch.ok, false)
+    assert.equal(scopeMismatch.reason, 'scope-digest-mismatch')
+
+    // 10. Missing human-readable scopeText is refused (digest alone is not a recoverable mandate).
+    const missingScopeText = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', 'main')
+      const op = JSON.parse(git(w, 'show', `origin/main:${basePath}/opening.json`))
+      delete op.scopeText
+      write(w, `${basePath}/opening.json`, `${JSON.stringify(op, null, 2)}\n`)
+      git(w, 'add', `${basePath}/opening.json`)
+      git(w, 'commit', '-qm', 'Drop scopeText')
+      git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    })
+    assert.equal(missingScopeText.ok, false)
+    assert.equal(missingScopeText.reason, 'missing-scope-text')
+
+    // 11. Restriction issued by someone other than the mandate owner does not block by itself.
+    const unauthorizedRestriction = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', 'main')
+      const r01 = JSON.parse(git(w, 'show', `origin/main:${basePath}/restrictions/R01.json`))
+      write(w, `${basePath}/restrictions/R01.json`, `${JSON.stringify({ ...r01, issuedBy: 'untrusted-actor' }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/restrictions/R01.json`)
+      git(w, 'commit', '-qm', 'Rewrite R01 issuer')
+      git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    })
+    assert.equal(unauthorizedRestriction.ok, true)
+    assert.equal(unauthorizedRestriction.restrictions.prevailsOverWork, false)
+    assert.equal(unauthorizedRestriction.effectiveAuthorization.canMerge, false)
+
+    // 12. Merging origin/main into the path branch does NOT clear an authorized restriction on origin/main.
+    const mergedRestriction = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', branch)
+      git(w, 'merge', '-q', '--no-ff', 'origin/main', '-m', 'Merge trunk into path branch')
+      const mergedHead = git(w, 'rev-parse', 'HEAD')
+      write(w, `${basePath}/state.json`, `${JSON.stringify({ ...statePayload, candidate: mergedHead, checks: { ...statePayload.checks, candidate: mergedHead }, review: { ...statePayload.review, candidate: mergedHead } }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/state.json`)
+      git(w, 'commit', '-qm', 'Advance state after trunk merge')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(mergedRestriction.ok, true)
+    assert.equal(mergedRestriction.restrictions.prevailsOverWork, true)
+    assert.equal(mergedRestriction.effectiveAuthorization.canRequestIntegration, false)
+
+    // 13. Non-implementation opening mode is refused during recovery.
+    const invalidMandate = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', 'main')
+      const op = JSON.parse(git(w, 'show', `origin/main:${basePath}/opening.json`))
+      write(w, `${basePath}/opening.json`, `${JSON.stringify({ ...op, mode: 'analysis-only' }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/opening.json`)
+      git(w, 'commit', '-qm', 'Downgrade opening mode')
+      git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    })
+    assert.equal(invalidMandate.ok, false)
+    assert.equal(invalidMandate.reason, 'invalid-opening-mandate')
+
+    // 14. Candidate equal to opening base (no work beyond base) is refused.
+    const baseCandidate = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', branch)
+      write(w, `${basePath}/state.json`, `${JSON.stringify({ ...statePayload, candidate: openingBase, checks: { ...statePayload.checks, candidate: openingBase }, review: { ...statePayload.review, candidate: openingBase } }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/state.json`)
+      git(w, 'commit', '-qm', 'Point state at opening base')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(baseCandidate.ok, false)
+    assert.equal(baseCandidate.reason, 'candidate-not-from-base')
+  } finally {
+    rmSync(cloneDir, { recursive: true, force: true })
     repo.cleanup()
   }
 })
