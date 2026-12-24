@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-020
   route: full
   status: running
-  current_step: S04
+  current_step: S05
   base_commit: 940708e04bc891c158c09d128e4c8c1190fd3921
   branch: path/cp-cairn-020
   assigned_writer: cairn-unit
@@ -156,21 +156,22 @@ Reviewed and accepted by `sinlalune` in the chat on `2026-12-23T15:49:13Z` (incl
 - **[S02](./steps/S02.md)** — pull-request registration and done surface/field checks — COMPLETE
 - **[S03](./steps/S03.md)** — harden journal `subject_commit` and `integration_commit` checks — COMPLETE
 - **[S04](./steps/S04.md)** — harden closure evidence isolation and trunk verification — COMPLETE
+- **[S05](./steps/S05.md)** — narrowly admit faithful pull-request closure merges — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : d107dd80fddc8ce22e9f09f763646d1aad20d9c8
-unit   : 4
+commit : c0fecee5d7eb9055ef13b3fe487d31d1863934b8
+unit   : 5
 base   : 940708e04bc891c158c09d128e4c8c1190fd3921
 trunk  : d70c380dce22b1956d68a8ec8911f4d0c666cc2f
 ```
 
 ### Next action
 
-Start `S05` with `cairn-unit` to narrowly admit a faithful single-path closure merge on `pull-request` integration (DoD 5) while refusing merge-time edits, moved trunk base, and withdrawn `ready` decisions, and convert the corresponding pending `test.todo` in `tools/cairn-protected-closure.test.mjs`.
+Start `S06` with `cairn-unit` to convert the remaining fresh-clone concordance `test.todo` in `tools/cairn-protected-closure.test.mjs`, verify `manual-git` and full baseline-vs-candidate deltas, and align `ADR-048` and the remaining documentation/spec/concept/skill surfaces (DoD 6–8).
 
 ### Blockers
 

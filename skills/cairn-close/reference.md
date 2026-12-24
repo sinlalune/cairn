@@ -109,7 +109,10 @@ git merge-base --is-ancestor <C> HEAD
 
 Set `status: done` and `resolution: completed`, keep `subject_commit: <C>`,
 regenerate `ACTIVE.md`, write `project/log/YYYY-MM-DD-cp-example-001.md`, run
-the gate, and land that commit through the transport. Once `done` is committed,
+the gate, and land that commit through the transport. When closing through a
+pull request, the closure branch carries one isolated non-merge commit directly
+on the current `ready` trunk tip and merges with an identical tree; arbitrary
+merge objects carrying `done` remain refused. Once `done` is committed,
 `cairn-check` verifies the journal entry and closure delta from the commit's
 exact Git tree — an untracked or uncommitted working-tree journal will not
 satisfy a committed closure missing it, dirty product edits remain refused, and

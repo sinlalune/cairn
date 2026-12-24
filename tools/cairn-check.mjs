@@ -2051,16 +2051,19 @@ export function evaluate({
   if (pullRequest) {
     for (const path of arrivingDone) {
       const integration = integrationOf.get(path.file)
-      if (integration?.merge) {
+      if (integration?.merge && !integration?.faithfulClosureMerge) {
         add('blocking', 'acceptance',
-          `${path.file} reaches done in ${integration.commit}, which is a merge object carrying the edit — land the candidate with the merge, then record done in one commit of its own on the trunk`)
+          integration.faithfulClosureInconclusive
+            ? `${path.file} reaches done in ${integration.commit}, and its closure-merge evidence could not be verified — ${integration.faithfulClosureReason}; fetch full trunk history and rerun the gate`
+            : `${path.file} reaches done in ${integration.commit}, which is a merge object carrying the edit — land the candidate with the merge, then record done in one commit of its own on the trunk, or open a closure request with one non-merge commit directly on the current ready trunk tip and merge it with an identical tree`,
+          integration.faithfulClosureInconclusive ? 'inconclusive' : undefined)
       }
     }
   }
 
   for (const path of arrivingDone) {
     const integration = integrationOf.get(path.file)
-    if (pullRequest && integration?.merge) continue
+    if (pullRequest && integration?.merge && !integration?.faithfulClosureMerge) continue
     const id = String(path.front?.id ?? '')
     const legacy = migrationExempt.has(id)
     const record = pullRequest ? null : (closureFor?.(id, path.front.subject_commit) ?? null)
@@ -3014,10 +3017,42 @@ function pendingWorkingFiles() {
   return [...new Set([...porcelainPaths(raw), ...porcelainMutations(raw)])]
 }
 
-function closureDeltaFiles(commit, parents) {
+function faithfulClosureMergeState(commit, parents, shapes, statusAt) {
+  if (!commit || parents.length !== 2) return { state: 'unfaithful' }
+  const shallow = isShallowRepo()
+  const [trunkParent, closureParent] = parents
+  const rawP2Parents = gitOrNull(['log', '--format=%P', '-1', closureParent])
+  if (rawP2Parents == null) {
+    return { state: 'inconclusive', reason: `cannot read parents of closure commit ${closureParent}` }
+  }
+  const p2Parents = rawP2Parents.split(/\s+/).filter(Boolean)
+  if (p2Parents.length === 0 && shallow) {
+    return { state: 'inconclusive', reason: `repository history is shallow; cannot verify parent of closure commit ${closureParent}` }
+  }
+  if (p2Parents.length !== 1 || p2Parents[0] !== trunkParent) return { state: 'unfaithful' }
+  const mergeTree = gitOrNull(['rev-parse', '--verify', `${commit}^{tree}`])
+  const closureTree = gitOrNull(['rev-parse', '--verify', `${closureParent}^{tree}`])
+  if (!mergeTree || !closureTree) {
+    return { state: 'inconclusive', reason: `cannot read trees of ${commit} and ${closureParent}` }
+  }
+  if (mergeTree !== closureTree) return { state: 'unfaithful' }
+  if (statusAt(trunkParent) !== 'ready') return { state: 'unfaithful' }
+  const subject = recordFrontAt(trunkParent, shapes)?.subject_commit
+  if (!isObjectId(subject)) return { state: 'unfaithful' }
+  const containsC = ancestorState(subject, trunkParent)
+  if (containsC === null || (containsC === false && shallow)) {
+    return { state: 'inconclusive', reason: `cannot verify whether ${trunkParent} contains candidate ${subject}` }
+  }
+  return { state: containsC ? 'faithful' : 'unfaithful' }
+}
+
+function closureDeltaFiles(commit, parents, faithfulClosureMerge = false) {
   if (!commit) return pendingWorkingFiles()
-  if (parents.length === 1) {
-    const raw = gitRawOrNull(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', commit])
+  const single = parents.length === 1
+    ? commit
+    : (parents.length === 2 && faithfulClosureMerge ? parents[1] : null)
+  if (single) {
+    const raw = gitRawOrNull(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', single])
     return raw == null ? null : [...new Set(raw.split('\0').filter(Boolean))]
   }
   if (parents.length === 2 && INTEGRATION_TRANSPORT !== 'pull-request') {
@@ -3052,9 +3087,16 @@ function integrationState(file, ref, id) {
   const readyParent = commit ? parents.find((parent) => statusAt(parent) === 'ready') : 'HEAD'
   const beforeRev = readyParent ?? parents[0] ?? null
   const refCommit = gitOrNull(['rev-parse', `${ref}^{commit}`])
+  const closureMerge = INTEGRATION_TRANSPORT === 'pull-request' && parents.length === 2
+    ? faithfulClosureMergeState(commit, parents, shapes, statusAt)
+    : { state: 'unfaithful' }
+  const faithfulClosureMerge = closureMerge.state === 'faithful'
   return {
     commit,
     merge: parents.length > 1,
+    faithfulClosureMerge,
+    faithfulClosureInconclusive: closureMerge.state === 'inconclusive',
+    faithfulClosureReason: closureMerge.reason ?? null,
     isHead: commit ? commit === gitOrNull(['rev-parse', 'HEAD']) : true,
     parentIsBase: commit ? (parents.length === 1 && parents[0] === refCommit) : true,
     // What the record said in a commit IMMEDIATELY BEHIND this one — not "a
@@ -3083,7 +3125,7 @@ function integrationState(file, ref, id) {
     // it. Where nothing is committed yet, the trunk's current state is that
     // commit's parent-to-be.
     readyBehind: (commit ? parents : ['HEAD']).some((parent) => statusAt(parent) === 'ready'),
-    closureFiles: closureDeltaFiles(commit, parents),
+    closureFiles: closureDeltaFiles(commit, parents, faithfulClosureMerge),
     pendingFiles: commit ? pendingWorkingFiles() : [],
     journalEntries: commit ? loadJournalAt(commit) : undefined,
     closureBefore: beforeRev ? recordFrontAt(beforeRev, shapes) : null,

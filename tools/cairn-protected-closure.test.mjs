@@ -499,12 +499,12 @@ test('baseline closure: valid isolated closure is green on branch but refused at
   assert.equal(git(ctx.dir, 'rev-parse', `${closeMerge}^2`), closureCommit, 'merge second parent must be isolated closure commit D')
   assert.equal(git(ctx.dir, 'rev-parse', `${closeMerge}^{tree}`), git(ctx.dir, 'rev-parse', `${closureCommit}^{tree}`), 'faithful merge tree must match D identically')
 
-  // No closure merge relaxation yet in S02: both baseline and candidate refuse the merge object.
-  for (const [label, fn] of [['baseline', check], ['candidate', checkCandidate]]) {
-    const mergeVerdict = fn(ctx.dir, '--base', ctx.merged)
-    assert.equal(mergeVerdict.ok, false, `${label} checker must refuse merge object carrying done in S02`)
-    assert.ok(mergeVerdict.blocking.includes('acceptance'), `${label} expected acceptance refusal at faithful merge, got: ${mergeVerdict.messages.join('; ')}`)
-  }
+  // Baseline refuses even a faithful PR closure merge; S05 candidate admits it when all invariants hold.
+  const baselineMerge = check(ctx.dir, '--base', ctx.merged)
+  assert.equal(baselineMerge.ok, false, 'baseline checker must refuse merge object carrying done')
+  assert.ok(baselineMerge.blocking.includes('acceptance'), `baseline expected acceptance refusal at faithful merge, got: ${baselineMerge.messages.join('; ')}`)
+  const candMerge = checkCandidate(ctx.dir, '--base', ctx.merged)
+  assert.equal(candMerge.ok, true, `candidate checker must admit faithful PR closure merge in S05, got: ${candMerge.messages.join('; ')}`)
 })
 
 // ---------------------------------------------------------------------------
@@ -1119,5 +1119,180 @@ test('delta (S04): exact Git-tree closure evidence, non-trunk rejection, detache
   assert.ok(postDelCand.messages.some((m) => /altered or deleted after closure commit/.test(m)), `expected post-closure mutation message, got: ${postDelCand.messages.join('; ')}`)
 })
 
-test.todo('candidate delta: admit faithful single-path closure merge on unchanged base and refuse merge-time edits, moved trunk base, and withdrawn ready decision')
+test('delta (S05): admit faithful single-path PR closure merge on unchanged base and refuse withdrawn ready, moved base, merge edits, bundling, and tampering', () => {
+  const mergeClosure = (ctx, { message = `Merge ${CLOSE_BRANCH}` } = {}) => {
+    git(ctx.dir, 'checkout', '-q', 'main')
+    git(ctx.dir, 'merge', '-q', '--no-ff', '-m', message, CLOSE_BRANCH)
+    return git(ctx.dir, 'rev-parse', 'HEAD')
+  }
+
+  // 1. Faithful single-path PR closure merge on unchanged base M:
+  //    baseline refuses the merge object; candidate admits both pre-merge branch and actual merge against M.
+  const faithful = makeMergedCandidateRepo()
+  makeIsolatedClosure(faithful)
+  const faithfulBranchBase = check(faithful.dir, '--branch', CLOSE_BRANCH, '--base', faithful.merged)
+  const faithfulBranchCand = checkCandidate(faithful.dir, '--branch', CLOSE_BRANCH, '--base', faithful.merged)
+  assert.equal(faithfulBranchBase.ok, true, `expected baseline branch pass, got: ${faithfulBranchBase.messages.join('; ')}`)
+  assert.equal(faithfulBranchCand.ok, true, `pre-merge closure branch must pass, got: ${faithfulBranchCand.messages.join('; ')}`)
+  mergeClosure(faithful)
+  const faithfulMergeBase = check(faithful.dir, '--branch', 'main', '--base', faithful.merged)
+  assert.equal(faithfulMergeBase.ok, false, 'expected baseline refusal of PR closure merge object')
+  assert.ok(faithfulMergeBase.blocking.includes('acceptance'), `expected baseline acceptance, got: ${faithfulMergeBase.messages.join('; ')}`)
+  const faithfulMergeCand = checkCandidate(faithful.dir, '--branch', 'main', '--base', faithful.merged)
+  assert.equal(faithfulMergeCand.ok, true, `candidate must admit faithful PR closure merge, got: ${faithfulMergeCand.messages.join('; ')}`)
+
+  // 2. Legitimate delayed closure merge after later trunk commit K:
+  //    P1 is K (still contains C and declares ready), integration_commit stays original merge M.
+  const delayed = makeMergedCandidateRepo()
+  git(delayed.dir, 'checkout', '-q', '-b', 'later/unrelated', delayed.merged)
+  write(delayed.dir, 'docs/notes/unrelated.md', '# Unrelated trunk commit K\n')
+  commit(delayed.dir, 'Unrelated commit K', ['docs/notes/unrelated.md'])
+  git(delayed.dir, 'checkout', '-q', 'main')
+  git(delayed.dir, 'merge', '-q', '--no-ff', '-m', 'Merge unrelated K', 'later/unrelated')
+  const trunkK = git(delayed.dir, 'rev-parse', 'HEAD')
+  git(delayed.dir, 'push', '-q', 'origin', 'main')
+  git(delayed.dir, 'checkout', '-q', '-b', CLOSE_BRANCH, trunkK)
+  write(delayed.dir, RECORD, recordText({ base: delayed.base, digest: digestOf(delayed.dir), status: 'done', resolution: 'completed', subject: delayed.candidate, stepLinked: true }))
+  runNode(delayed.dir, 'tools/cairn-active.mjs')
+  write(delayed.dir, JOURNAL, journalText({ id: PATH_ID, subject: delayed.candidate, integration: delayed.merged }))
+  commit(delayed.dir, `Delayed close ${PATH_ID}`, [RECORD, JOURNAL, 'project/coding-paths/ACTIVE.md'])
+  assert.equal(checkCandidate(delayed.dir, '--branch', CLOSE_BRANCH, '--base', trunkK).ok, true, 'delayed closure branch must pass against K')
+  mergeClosure(delayed)
+  assert.equal(check(delayed.dir, '--branch', 'main', '--base', trunkK).ok, false, 'expected baseline refusal of delayed PR closure merge')
+  const delayedMergeCand = checkCandidate(delayed.dir, '--branch', 'main', '--base', trunkK)
+  assert.equal(delayedMergeCand.ok, true, `candidate must admit delayed faithful PR closure merge, got: ${delayedMergeCand.messages.join('; ')}`)
+
+  // 3. Adverse: withdrawn ready on trunk P1 (ready -> running before merge) is refused.
+  const withdrawn = makeMergedCandidateRepo()
+  makeIsolatedClosure(withdrawn)
+  git(withdrawn.dir, 'checkout', '-q', '-b', 'later/withdraw-ready', withdrawn.merged)
+  write(withdrawn.dir, RECORD, recordText({ base: withdrawn.base, digest: digestOf(withdrawn.dir), status: 'running', subject: withdrawn.candidate, stepLinked: true }))
+  runNode(withdrawn.dir, 'tools/cairn-active.mjs')
+  commit(withdrawn.dir, `Withdraw ready for ${PATH_ID}`, [RECORD, 'project/coding-paths/ACTIVE.md'])
+  git(withdrawn.dir, 'checkout', '-q', 'main')
+  git(withdrawn.dir, 'merge', '-q', '--no-ff', '-m', 'Merge ready withdrawal', 'later/withdraw-ready')
+  const withdrawnTrunk = git(withdrawn.dir, 'rev-parse', 'HEAD')
+  git(withdrawn.dir, 'push', '-q', 'origin', 'main')
+  git(withdrawn.dir, 'merge', '-q', '--no-ff', '--no-commit', '-X', 'theirs', CLOSE_BRANCH)
+  write(withdrawn.dir, RECORD, recordText({ base: withdrawn.base, digest: digestOf(withdrawn.dir), status: 'done', resolution: 'completed', subject: withdrawn.candidate, stepLinked: true }))
+  runNode(withdrawn.dir, 'tools/cairn-active.mjs')
+  write(withdrawn.dir, JOURNAL, journalText({ id: PATH_ID, subject: withdrawn.candidate, integration: withdrawn.merged }))
+  git(withdrawn.dir, 'add', RECORD, JOURNAL, 'project/coding-paths/ACTIVE.md')
+  git(withdrawn.dir, 'commit', '-qm', 'Merge withdrawn closure')
+  const withdrawnCand = checkCandidate(withdrawn.dir, '--branch', 'main', '--base', withdrawnTrunk)
+  assert.equal(withdrawnCand.ok, false, 'withdrawn ready decision on P1 must be refused')
+  assert.ok(withdrawnCand.blocking.includes('acceptance'), `expected acceptance on withdrawn ready, got: ${withdrawnCand.messages.join('; ')}`)
+
+  // 4. Adverse: moved trunk base (D based on M, trunk moved to K before merge) is refused.
+  const moved = makeMergedCandidateRepo()
+  makeIsolatedClosure(moved)
+  git(moved.dir, 'checkout', '-q', '-b', 'later/move', moved.merged)
+  write(moved.dir, 'docs/notes/moved.md', '# Moved trunk\n')
+  commit(moved.dir, 'Move trunk', ['docs/notes/moved.md'])
+  git(moved.dir, 'checkout', '-q', 'main')
+  git(moved.dir, 'merge', '-q', '--no-ff', '-m', 'Advance trunk before closure merge', 'later/move')
+  const movedTrunk = git(moved.dir, 'rev-parse', 'HEAD')
+  git(moved.dir, 'push', '-q', 'origin', 'main')
+  mergeClosure(moved)
+  const movedCand = checkCandidate(moved.dir, '--branch', 'main', '--base', movedTrunk)
+  assert.equal(movedCand.ok, false, 'closure merge against moved trunk base must be refused')
+  assert.ok(movedCand.blocking.includes('acceptance'), `expected acceptance on moved base, got: ${movedCand.messages.join('; ')}`)
+
+  // 5. Adverse: merge-time edit (tree(M) !== tree(P2)) is refused.
+  const edited = makeMergedCandidateRepo()
+  makeIsolatedClosure(edited)
+  git(edited.dir, 'checkout', '-q', 'main')
+  git(edited.dir, 'merge', '-q', '--no-ff', '--no-commit', CLOSE_BRANCH)
+  write(edited.dir, 'src/app.js', 'export const app = "tampered"\n')
+  git(edited.dir, 'add', 'src/app.js')
+  git(edited.dir, 'commit', '-qm', 'Merge with merge-time edit')
+  const editedCand = checkCandidate(edited.dir, '--branch', 'main', '--base', edited.merged)
+  assert.equal(editedCand.ok, false, 'merge-time edit must be refused')
+  assert.ok(editedCand.blocking.includes('acceptance'), `expected acceptance on merge-time edit, got: ${editedCand.messages.join('; ')}`)
+
+  // 6. Adverse: bundled second path in P2 reaching done together is refused.
+  const bundled = makeMergedCandidateRepo()
+  const SECOND_ID = 'CP-PROT-002'
+  const SECOND_BRANCH = 'path/cp-prot-002'
+  const SECOND_RECORD = `project/coding-paths/${SECOND_ID}/index.md`
+  const SECOND_STEP = `project/coding-paths/${SECOND_ID}/steps/S01.md`
+  const SECOND_JOURNAL = `project/log/${TODAY}-${SECOND_ID.toLowerCase()}.md`
+  const reg2 = registerViaPr(bundled.dir, { id: SECOND_ID, branch: SECOND_BRANCH, registerBranch: 'register/cp-prot-002' })
+  git(bundled.dir, 'checkout', '-q', '-b', SECOND_BRANCH, reg2.registrationMerge)
+  write(bundled.dir, 'src/second.js', 'export const second = true\n')
+  write(bundled.dir, SECOND_STEP, stepText(SECOND_ID))
+  write(bundled.dir, SECOND_RECORD, recordText({ id: SECOND_ID, branch: SECOND_BRANCH, base: reg2.base, digest: digestOf(bundled.dir, SECOND_RECORD), stepLinked: true }))
+  commit(bundled.dir, `${SECOND_ID} S01`, ['src/second.js', SECOND_RECORD, SECOND_STEP])
+  const cand2 = git(bundled.dir, 'rev-parse', 'HEAD')
+  write(bundled.dir, SECOND_RECORD, recordText({ id: SECOND_ID, branch: SECOND_BRANCH, base: reg2.base, digest: digestOf(bundled.dir, SECOND_RECORD), status: 'ready', subject: cand2, stepLinked: true }))
+  runNode(bundled.dir, 'tools/cairn-active.mjs')
+  commit(bundled.dir, `Close ${SECOND_ID} candidate ${cand2.slice(0, 7)}`, [SECOND_RECORD, 'project/coding-paths/ACTIVE.md'])
+  git(bundled.dir, 'checkout', '-q', 'main')
+  git(bundled.dir, 'merge', '-q', '--no-ff', '-m', `Merge ${SECOND_BRANCH}`, SECOND_BRANCH)
+  const bothMerged = git(bundled.dir, 'rev-parse', 'HEAD')
+  git(bundled.dir, 'push', '-q', 'origin', 'main')
+  git(bundled.dir, 'checkout', '-q', '-b', CLOSE_BRANCH, bothMerged)
+  write(bundled.dir, RECORD, recordText({ base: bundled.base, digest: digestOf(bundled.dir), status: 'done', resolution: 'completed', subject: bundled.candidate, stepLinked: true }))
+  write(bundled.dir, SECOND_RECORD, recordText({ id: SECOND_ID, branch: SECOND_BRANCH, base: reg2.base, digest: digestOf(bundled.dir, SECOND_RECORD), status: 'done', resolution: 'completed', subject: cand2, stepLinked: true }))
+  write(bundled.dir, JOURNAL, journalText({ id: PATH_ID, subject: bundled.candidate, integration: bundled.merged }))
+  write(bundled.dir, SECOND_JOURNAL, journalText({ id: SECOND_ID, subject: cand2, integration: bothMerged }))
+  runNode(bundled.dir, 'tools/cairn-active.mjs')
+  commit(bundled.dir, 'Bundled closure for two paths', [RECORD, SECOND_RECORD, JOURNAL, SECOND_JOURNAL, 'project/coding-paths/ACTIVE.md'])
+  mergeClosure(bundled)
+  const bundledCand = checkCandidate(bundled.dir, '--branch', 'main', '--base', bothMerged)
+  assert.equal(bundledCand.ok, false, 'bundled second path in closure merge must be refused')
+  assert.ok(bundledCand.blocking.includes('acceptance'), `expected acceptance on bundled paths, got: ${bundledCand.messages.join('; ')}`)
+
+  // 7. Adverse: product revert in P2 merged faithfully is refused.
+  const prodRevert = makeMergedCandidateRepo()
+  makeIsolatedClosure(prodRevert, ({ dir }) => {
+    write(dir, 'src/app.js', 'export const app = false\n')
+  })
+  mergeClosure(prodRevert)
+  const prodRevertCand = checkCandidate(prodRevert.dir, '--branch', 'main', '--base', prodRevert.merged)
+  assert.equal(prodRevertCand.ok, false, 'product revert inside faithful closure merge must be refused')
+  assert.ok(prodRevertCand.blocking.includes('acceptance'), `expected acceptance on product revert, got: ${prodRevertCand.messages.join('; ')}`)
+
+  // 8. Adverse: unauthorized assigned_writer mutation in P2 merged faithfully is refused.
+  const fieldTamper = makeMergedCandidateRepo()
+  makeIsolatedClosure(fieldTamper, ({ dir, base, candidate }) => {
+    write(dir, RECORD, recordText({ base, digest: digestOf(dir), status: 'done', resolution: 'completed', subject: candidate, writer: 'other-writer', stepLinked: true }))
+  })
+  mergeClosure(fieldTamper)
+  const fieldTamperCand = checkCandidate(fieldTamper.dir, '--branch', 'main', '--base', fieldTamper.merged)
+  assert.equal(fieldTamperCand.ok, false, 'assigned_writer mutation inside faithful closure merge must be refused')
+  assert.ok(fieldTamperCand.blocking.includes('acceptance'), `expected acceptance on field tampering, got: ${fieldTamperCand.messages.join('; ')}`)
+
+  // 9. Adverse: journal tampering (wrong subject_commit) in P2 merged faithfully is refused.
+  const journalTamper = makeMergedCandidateRepo()
+  makeIsolatedClosure(journalTamper, ({ dir, administrative, merged }) => {
+    write(dir, JOURNAL, journalText({ id: PATH_ID, subject: administrative, integration: merged }))
+  })
+  mergeClosure(journalTamper)
+  const journalTamperCand = checkCandidate(journalTamper.dir, '--branch', 'main', '--base', journalTamper.merged)
+  assert.equal(journalTamperCand.ok, false, 'journal tampering inside faithful closure merge must be refused')
+  assert.ok(journalTamperCand.blocking.includes('journal-entry'), `expected journal-entry on journal tampering, got: ${journalTamperCand.messages.join('; ')}`)
+
+  // 10. Adverse: non-isolated P2 (extra commit before D on close/*) merged onto M is refused.
+  const nonIsolated = makeMergedCandidateRepo()
+  git(nonIsolated.dir, 'checkout', '-q', '-b', CLOSE_BRANCH, nonIsolated.merged)
+  write(nonIsolated.dir, 'docs/notes/extra.md', '# Extra\n')
+  commit(nonIsolated.dir, 'Extra commit before done', ['docs/notes/extra.md'])
+  write(nonIsolated.dir, RECORD, recordText({ base: nonIsolated.base, digest: digestOf(nonIsolated.dir), status: 'done', resolution: 'completed', subject: nonIsolated.candidate, stepLinked: true }))
+  runNode(nonIsolated.dir, 'tools/cairn-active.mjs')
+  write(nonIsolated.dir, JOURNAL, journalText({ id: PATH_ID, subject: nonIsolated.candidate, integration: nonIsolated.merged }))
+  commit(nonIsolated.dir, `Close ${PATH_ID} after extra commit`, [RECORD, JOURNAL, 'project/coding-paths/ACTIVE.md'])
+  mergeClosure(nonIsolated)
+  const nonIsolatedCand = checkCandidate(nonIsolated.dir, '--branch', 'main', '--base', nonIsolated.merged)
+  assert.equal(nonIsolatedCand.ok, false, 'non-isolated closure branch merge must be refused')
+  assert.ok(nonIsolatedCand.blocking.includes('acceptance'), `expected acceptance on non-isolated P2, got: ${nonIsolatedCand.messages.join('; ')}`)
+
+  // 11. Shallow clone on a faithful closure merge reports inconclusive instead of a false proven failure.
+  const shallowMergeDir = trackDir(mkdtempSync(join(tmpdir(), 'cairn-shallow-merge-')))
+  execFileSync('git', ['clone', '--quiet', '--depth', '2', '--branch', 'main', `file://${faithful.dir}`, shallowMergeDir], { env: GIT_ENV })
+  const shallowMergeCand = checkCandidate(shallowMergeDir, '--branch', 'main', '--base', faithful.merged)
+  assert.equal(shallowMergeCand.ok, false, 'shallow faithful closure merge must not silently pass')
+  assert.ok(shallowMergeCand.inconclusive.includes('acceptance'), `expected inconclusive acceptance on shallow closure merge, got: ${shallowMergeCand.messages.join('; ')}`)
+})
+
 test.todo('candidate delta: verify fresh-clone concordance of path record, journal entry, and ACTIVE.md on disposable trunk')

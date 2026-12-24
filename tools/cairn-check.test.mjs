@@ -1674,6 +1674,25 @@ test('the integrating commit is one commit for one path', () => {
   assert.ok(messages(merged, 'acceptance', 'blocking').some((m) => /merge/.test(m)),
     `findings were ${JSON.stringify(messages(merged, 'acceptance', 'blocking'))}`)
 
+  // A faithful single-path PR closure merge is admitted and still judged on its closure surface.
+  const faithful = run([first.file], 'main', [first], {
+    ...integrating,
+    stateChanged: [first.file],
+    previousPaths: new Map([[first.file, { ...first.front, status: 'ready' }]]),
+    integrationStateFor: () => ({ commit: 'f'.repeat(40), merge: true, faithfulClosureMerge: true, closureFiles: [] })
+  })
+  assert.deepEqual(messages(faithful, 'acceptance', 'blocking'), [])
+
+  // A faithful closure merge that touches a file outside the closure surface is still refused.
+  const faithfulDirty = run([first.file], 'main', [first], {
+    ...integrating,
+    stateChanged: [first.file],
+    previousPaths: new Map([[first.file, { ...first.front, status: 'ready' }]]),
+    integrationStateFor: () => ({ commit: 'f'.repeat(40), merge: true, faithfulClosureMerge: true, closureFiles: ['src/extra.js'] })
+  })
+  assert.ok(messages(faithfulDirty, 'acceptance', 'blocking').some((m) => /outside the closure surface/.test(m)),
+    `findings were ${JSON.stringify(messages(faithfulDirty, 'acceptance', 'blocking'))}`)
+
   // A record that was already done is not arriving, and is nobody's
   // integrating commit.
   const settled = run([first.file], 'main', [first], {
