@@ -1200,28 +1200,52 @@ function readJsonAtRef(dir, ref, relPath) {
   try {
     raw = git(dir, 'show', `${ref}:${relPath}`)
   } catch {
-    return null
+    return { exists: false, data: null, error: null }
   }
-  return JSON.parse(raw)
+  try {
+    const data = JSON.parse(raw)
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { exists: true, data: null, error: 'non-object-json' }
+    }
+    return { exists: true, data, error: null }
+  } catch (err) {
+    return { exists: true, data: null, error: err.message }
+  }
 }
 
-function listJsonAtRef(dir, ref, prefix) {
-  const listed = git(dir, 'ls-tree', '-r', '--name-only', ref, prefix)
-  return listed ? listed.split('\n').filter((f) => f.endsWith('.json')) : []
+function listHistoryEvents(dir, ref, prefix) {
+  const out = git(dir, 'log', '--no-renames', '-c', '--reverse', '--topo-order', '--diff-filter=AM', '--format=@@%H', '--name-only', ref, '--', prefix)
+  const events = []
+  let commit = null
+  for (const raw of out.split('\n')) {
+    const line = raw.trim()
+    if (!line) continue
+    if (line.startsWith('@@')) {
+      commit = line.slice(2)
+    } else if (commit && line.endsWith('.json')) {
+      events.push({ commit, file: line })
+    }
+  }
+  return events
 }
+
+const VALID_DRAFT_DISPOSITIONS = new Set(['accepted', 'rejected', 'withdrawn', 'superseded'])
 
 /**
  * Recovers an interrupted dossier solely from Git remote refs (`origin/main`
- * and `origin/path/<lowercase-id>`). Never reads the working tree, ticket
- * tracker, forge UI, or conversation history.
+ * and `origin/path/<lowercase-id>`). Replays Git history with `--no-renames -c`
+ * so deleting, renaming, overwriting, or pre-lifting a published restriction
+ * or draft never simulates clearance. Never infers authority from commit subjects
+ * or timestamps.
  */
 function evaluateRecoveredState(dir, id) {
   const trunkRef = 'origin/main'
   const branchRef = `origin/path/${id.toLowerCase()}`
   const basePath = `project/coding-paths/${id}`
 
-  const opening = readJsonAtRef(dir, trunkRef, `${basePath}/opening.json`)
-  if (!opening) return { ok: false, reason: 'missing-opening' }
+  const openingRead = readJsonAtRef(dir, trunkRef, `${basePath}/opening.json`)
+  if (!openingRead.exists || openingRead.error) return { ok: false, reason: 'missing-opening' }
+  const opening = openingRead.data
   if (opening.id !== id || opening.mode !== 'implementation' || typeof opening.acceptedBy !== 'string' || !opening.acceptedBy || typeof opening.base !== 'string' || !opening.base || !Array.isArray(opening.writes) || opening.writes.length === 0) {
     return { ok: false, reason: 'invalid-opening-mandate' }
   }
@@ -1232,8 +1256,9 @@ function evaluateRecoveredState(dir, id) {
     return { ok: false, reason: 'scope-digest-mismatch' }
   }
 
-  const s = readJsonAtRef(dir, branchRef, `${basePath}/state.json`)
-  if (!s) return { ok: false, reason: 'missing-state-evidence' }
+  const stateRead = readJsonAtRef(dir, branchRef, `${basePath}/state.json`)
+  if (!stateRead.exists || stateRead.error) return { ok: false, reason: 'missing-state-evidence' }
+  const s = stateRead.data
   if (!s.candidate || !isAncestor(dir, s.candidate, branchRef)) {
     return { ok: false, reason: 'candidate-not-on-branch' }
   }
@@ -1253,19 +1278,64 @@ function evaluateRecoveredState(dir, id) {
     return { ok: false, reason: 'review-candidate-mismatch' }
   }
 
-  const restrictions = listJsonAtRef(dir, trunkRef, `${basePath}/restrictions`).map((file) => {
-    const data = readJsonAtRef(dir, trunkRef, file)
-    return { ...data, file, authorized: data?.issuedBy === opening.acceptedBy }
-  })
-  const activeRestrictions = restrictions.filter((r) => r.authorized && Array.isArray(r.forbids) && r.forbids.length > 0)
+  // Restrictions: collect A/M holds and lifts on origin/main (`--no-renames -c`).
+  // An explicit owner-authored lift clears a hold only if the hold commit is a
+  // strict ancestor of the lift commit, so no older or concurrent lift can clear it.
+  const holds = []
+  const lifts = []
+  for (const { commit, file } of listHistoryEvents(dir, trunkRef, `${basePath}/restrictions`)) {
+    const ev = readJsonAtRef(dir, commit, file)
+    if (ev.error) continue
+    const d = ev.data
+    if (d.kind === 'lift' && d.issuedBy === opening.acceptedBy && typeof d.lifts === 'string' && d.lifts) {
+      lifts.push({ lifts: d.lifts, commit })
+    } else if (d.issuedBy === opening.acceptedBy && typeof d.id === 'string' && d.id && Array.isArray(d.forbids) && d.forbids.length > 0) {
+      holds.push({ ...d, file, commit })
+    }
+  }
+  const activeRestrictions = []
+  for (const r of holds) {
+    if (lifts.some((l) => l.lifts === r.id && r.commit !== l.commit && isAncestor(dir, r.commit, l.commit))) continue
+    const cur = readJsonAtRef(dir, trunkRef, r.file)
+    let status = 'active'
+    if (!cur.exists) status = 'missing-without-lift'
+    else if (cur.error || cur.data?.id !== r.id || cur.data?.issuedBy !== opening.acceptedBy || !Array.isArray(cur.data?.forbids) || cur.data.forbids.length === 0) {
+      status = 'overwritten-without-lift'
+    }
+    activeRestrictions.push({ ...r, status })
+  }
   const forbidden = new Set(activeRestrictions.flatMap((r) => r.forbids))
 
-  const drafts = listJsonAtRef(dir, branchRef, `${basePath}/drafts`).map((file) => ({
-    ...readJsonAtRef(dir, branchRef, file),
-    file,
-    ref: branchRef
-  }))
-  const unresolvedDrafts = drafts.filter((d) => d.status === 'provisional' && d.resolved !== true)
+  // Drafts: inspect A/M history on origin/path/<id> (`--no-renames -c`).
+  // Deleting, renaming, corrupting, or overwriting a provisional draft never resolves it.
+  const firstDraftByFile = new Map()
+  for (const { commit, file } of listHistoryEvents(dir, branchRef, `${basePath}/drafts`)) {
+    if (!firstDraftByFile.has(file)) firstDraftByFile.set(file, commit)
+  }
+  const unresolvedDrafts = []
+  for (const [file, firstCommit] of firstDraftByFile) {
+    const orig = readJsonAtRef(dir, firstCommit, file)
+    const cur = readJsonAtRef(dir, branchRef, file)
+    const origId = orig.data?.id ?? file
+    if (!cur.exists) {
+      unresolvedDrafts.push({ id: origId, file, status: 'missing-without-resolution', resolved: false })
+    } else if (cur.error || (cur.data?.id ?? file) !== origId) {
+      unresolvedDrafts.push({ id: origId, file, status: 'altered-without-resolution', resolved: false })
+    } else if (cur.data.resolved === true && VALID_DRAFT_DISPOSITIONS.has(cur.data.disposition)) {
+      continue
+    } else {
+      unresolvedDrafts.push({ ...cur.data, file })
+    }
+  }
+
+  // Review freshness on the recovered branch: metadata/draft updates alone do not
+  // invalidate review; any product/doc/help edit after s.candidate does.
+  const reviewClean = s.review.verdict === 'clean'
+  const changedAfterCandidate = git(dir, 'diff', '--name-only', s.candidate, branchRef)
+    .split('\n').map((f) => f.trim()).filter(Boolean)
+  const unreviewedChangesAfterCandidate = changedAfterCandidate.filter(
+    (f) => f !== `${basePath}/state.json` && !f.startsWith(`${basePath}/drafts/`)
+  )
 
   return {
     ok: true,
@@ -1297,7 +1367,13 @@ function evaluateRecoveredState(dir, id) {
       hasUnresolvedDraft: unresolvedDrafts.length > 0
     },
     effectiveAuthorization: {
-      canRequestIntegration: activeRestrictions.length === 0 && unresolvedDrafts.length === 0,
+      reviewClean,
+      unreviewedChangesAfterCandidate,
+      canRequestIntegration:
+        activeRestrictions.length === 0 &&
+        unresolvedDrafts.length === 0 &&
+        reviewClean &&
+        unreviewedChangesAfterCandidate.length === 0,
       canMerge: false,
       canDeploy: false,
       forbiddenActions: [...forbidden].sort()
@@ -1484,14 +1560,37 @@ test('lost-working-copy recovery from bare remote alone obeys newer restriction 
     assert.equal(missingCandidate.ok, false)
     assert.equal(missingCandidate.reason, 'candidate-not-on-branch')
 
-    // 7. Removing R01 clears the restriction flag, but unresolved D01 still blocks requesting integration,
-    //    and merge/deploy remain false without explicit consent in Git.
-    const noRestriction = cloneOrigin((w) => {
+    const liftR01 = (w, overrides = {}) => {
       git(w, 'checkout', '-q', 'main')
-      git(w, 'rm', '-q', `${basePath}/restrictions/R01.json`)
-      git(w, 'commit', '-qm', 'Lift R01')
+      write(w, `${basePath}/restrictions/R01-lift.json`, `${JSON.stringify({
+        kind: 'lift',
+        lifts: 'R01',
+        issuedBy: 'cycle-owner',
+        reason: 'Owner explicitly cleared hold.',
+        ...overrides
+      }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/restrictions/R01-lift.json`)
+      git(w, 'commit', '-qm', 'Explicit lift record for R01')
       git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
-    })
+    }
+    const resolveD01 = (w, overrides = {}) => {
+      git(w, 'checkout', '-q', branch)
+      write(w, `${basePath}/drafts/D01.json`, `${JSON.stringify({
+        id: 'D01',
+        status: 'provisional',
+        resolved: true,
+        disposition: 'withdrawn',
+        summary: 'Withdrawn after owner review.',
+        ...overrides
+      }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/drafts/D01.json`)
+      git(w, 'commit', '-qm', 'Explicit disposition for D01')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    }
+
+    // 7. Explicit owner lift of R01 clears the restriction flag, but unresolved D01 still blocks requesting integration,
+    //    and merge/deploy remain false without explicit consent in Git.
+    const noRestriction = cloneOrigin((w) => liftR01(w))
     assert.equal(noRestriction.ok, true)
     assert.equal(noRestriction.restrictions.prevailsOverWork, false)
     assert.equal(noRestriction.drafts.hasUnresolvedDraft, true)
@@ -1499,36 +1598,189 @@ test('lost-working-copy recovery from bare remote alone obeys newer restriction 
     assert.equal(noRestriction.effectiveAuthorization.canMerge, false)
     assert.equal(noRestriction.effectiveAuthorization.canDeploy, false)
 
-    // 8. Marking D01 resolved flips draft flag only (restriction R01 still prevails).
-    const resolvedDraft = cloneOrigin((w) => {
-      git(w, 'checkout', '-q', branch)
-      write(w, `${basePath}/drafts/D01.json`, `${JSON.stringify({ id: 'D01', status: 'provisional', resolved: true, summary: 'Resolved.' }, null, 2)}\n`)
-      git(w, 'add', `${basePath}/drafts/D01.json`)
-      git(w, 'commit', '-qm', 'Resolve D01')
-      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    // 7b. Deleting R01.json WITHOUT an explicit owner lift record leaves R01 active (missing-without-lift).
+    const deletedRestriction = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', 'main')
+      git(w, 'rm', '-q', `${basePath}/restrictions/R01.json`)
+      git(w, 'commit', '-qm', 'Lift R01 by deletion')
+      git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+      resolveD01(w)
     })
+    assert.equal(deletedRestriction.ok, true)
+    assert.equal(deletedRestriction.restrictions.prevailsOverWork, true)
+    assert.equal(deletedRestriction.restrictions.active[0].status, 'missing-without-lift')
+    assert.equal(deletedRestriction.effectiveAuthorization.canRequestIntegration, false)
+
+    // 7c. Renaming R01.json away from .json leaves R01 active (missing-without-lift).
+    const renamedRestriction = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', 'main')
+      git(w, 'mv', `${basePath}/restrictions/R01.json`, `${basePath}/restrictions/R01.txt`)
+      git(w, 'commit', '-qm', 'Rename R01')
+      git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+      resolveD01(w)
+    })
+    assert.equal(renamedRestriction.ok, true)
+    assert.equal(renamedRestriction.restrictions.prevailsOverWork, true)
+    assert.equal(renamedRestriction.restrictions.active[0].status, 'missing-without-lift')
+    assert.equal(renamedRestriction.effectiveAuthorization.canRequestIntegration, false)
+
+    // 7d. Unauthorized lift or lift bound to a wrong restriction ID does NOT clear R01.
+    const badLiftIssuer = cloneOrigin((w) => { liftR01(w, { issuedBy: 'untrusted-actor' }); resolveD01(w) })
+    assert.equal(badLiftIssuer.restrictions.prevailsOverWork, true)
+    assert.equal(badLiftIssuer.effectiveAuthorization.canRequestIntegration, false)
+
+    const badLiftTarget = cloneOrigin((w) => { liftR01(w, { lifts: 'R99' }); resolveD01(w) })
+    assert.equal(badLiftTarget.restrictions.prevailsOverWork, true)
+    assert.equal(badLiftTarget.effectiveAuthorization.canRequestIntegration, false)
+
+    // 7e. Overwriting R01.json's issuedBy or forbids does NOT clear the originally authorized R01.
+    const overwrittenRestriction = cloneOrigin((w) => {
+      git(w, 'checkout', '-q', 'main')
+      const r01 = JSON.parse(git(w, 'show', `origin/main:${basePath}/restrictions/R01.json`))
+      write(w, `${basePath}/restrictions/R01.json`, `${JSON.stringify({ ...r01, issuedBy: 'untrusted-actor', forbids: [] }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/restrictions/R01.json`)
+      git(w, 'commit', '-qm', 'Overwrite R01')
+      git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+      resolveD01(w)
+    })
+    assert.equal(overwrittenRestriction.restrictions.prevailsOverWork, true)
+    assert.equal(overwrittenRestriction.restrictions.active[0].status, 'overwritten-without-lift')
+    assert.equal(overwrittenRestriction.effectiveAuthorization.canRequestIntegration, false)
+
+    // 7f. Prior R01-lift.json does NOT pre-lift a newer R01 re-issued later on origin/main.
+    const reissuedRestriction = cloneOrigin((w) => {
+      liftR01(w)
+      git(w, 'checkout', '-q', 'main')
+      write(w, `${basePath}/restrictions/R01-reissued.json`, `${JSON.stringify({
+        id: 'R01',
+        issuedBy: 'cycle-owner',
+        forbids: ['merge-to-main'],
+        reason: 'New hold under same id after prior lift.'
+      }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/restrictions/R01-reissued.json`)
+      git(w, 'commit', '-qm', 'Re-issue R01 after lift')
+      git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+      resolveD01(w)
+    })
+    assert.equal(reissuedRestriction.restrictions.prevailsOverWork, true)
+    assert.equal(reissuedRestriction.effectiveAuthorization.canRequestIntegration, false)
+
+    // 7g. Clean --no-ff merge into origin/main after explicit lift does NOT resurrect R01.
+    const mergedAfterLift = cloneOrigin((w) => {
+      liftR01(w)
+      git(w, 'checkout', '-q', '-b', 'unrelated-side', openingBase)
+      write(w, 'notes/side.txt', 'Side branch note.\n')
+      git(w, 'add', 'notes/side.txt')
+      git(w, 'commit', '-qm', 'Unrelated side branch')
+      git(w, 'checkout', '-q', 'main')
+      git(w, 'merge', '-q', '--no-ff', 'unrelated-side', '-m', 'Merge unrelated side branch')
+      git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+      resolveD01(w)
+    })
+    assert.equal(mergedAfterLift.restrictions.prevailsOverWork, false)
+    assert.equal(mergedAfterLift.effectiveAuthorization.canRequestIntegration, true)
+
+    // 8. Explicit disposition of D01 flips draft flag only (restriction R01 still prevails).
+    const resolvedDraft = cloneOrigin((w) => resolveD01(w))
     assert.equal(resolvedDraft.ok, true)
     assert.equal(resolvedDraft.drafts.hasUnresolvedDraft, false)
     assert.equal(resolvedDraft.restrictions.prevailsOverWork, true)
     assert.equal(resolvedDraft.effectiveAuthorization.canRequestIntegration, false)
     assert.equal(resolvedDraft.effectiveAuthorization.canMerge, false)
 
-    // 8b. Removing R01 AND resolving D01 allows requesting integration, never silent merge/deploy.
+    // 8b. Explicit owner lift of R01 AND explicit disposition of D01 allows requesting integration,
+    //     never silent merge/deploy; unrelated trunk change does not invalidate.
     const clearedBoth = cloneOrigin((w) => {
+      liftR01(w)
       git(w, 'checkout', '-q', 'main')
-      git(w, 'rm', '-q', `${basePath}/restrictions/R01.json`)
-      git(w, 'commit', '-qm', 'Lift R01')
+      write(w, 'notes/unrelated-later.txt', 'More unrelated trunk work.\n')
+      git(w, 'add', 'notes/unrelated-later.txt')
+      git(w, 'commit', '-qm', 'Another unrelated trunk update')
       git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
-      git(w, 'checkout', '-q', branch)
-      write(w, `${basePath}/drafts/D01.json`, `${JSON.stringify({ id: 'D01', status: 'provisional', resolved: true, summary: 'Resolved.' }, null, 2)}\n`)
-      git(w, 'add', `${basePath}/drafts/D01.json`)
-      git(w, 'commit', '-qm', 'Resolve D01')
-      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+      resolveD01(w)
     })
     assert.equal(clearedBoth.ok, true)
     assert.equal(clearedBoth.effectiveAuthorization.canRequestIntegration, true)
     assert.equal(clearedBoth.effectiveAuthorization.canMerge, false)
     assert.equal(clearedBoth.effectiveAuthorization.canDeploy, false)
+
+    // 8c. Deleting, renaming, or resolving D01 without explicit disposition keeps D01 unresolved.
+    const deletedDraft = cloneOrigin((w) => {
+      liftR01(w)
+      git(w, 'checkout', '-q', branch)
+      git(w, 'rm', '-q', `${basePath}/drafts/D01.json`)
+      git(w, 'commit', '-qm', 'Delete D01')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(deletedDraft.drafts.hasUnresolvedDraft, true)
+    assert.equal(deletedDraft.drafts.unresolved[0].status, 'missing-without-resolution')
+    assert.equal(deletedDraft.effectiveAuthorization.canRequestIntegration, false)
+
+    const renamedDraft = cloneOrigin((w) => {
+      liftR01(w)
+      git(w, 'checkout', '-q', branch)
+      git(w, 'mv', `${basePath}/drafts/D01.json`, `${basePath}/drafts/D01.txt`)
+      git(w, 'commit', '-qm', 'Rename D01')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(renamedDraft.drafts.hasUnresolvedDraft, true)
+    assert.equal(renamedDraft.drafts.unresolved[0].status, 'missing-without-resolution')
+    assert.equal(renamedDraft.effectiveAuthorization.canRequestIntegration, false)
+
+    const bareResolvedDraft = cloneOrigin((w) => {
+      liftR01(w)
+      resolveD01(w, { disposition: undefined })
+    })
+    assert.equal(bareResolvedDraft.drafts.hasUnresolvedDraft, true)
+    assert.equal(bareResolvedDraft.effectiveAuthorization.canRequestIntegration, false)
+
+    const alteredDraft = cloneOrigin((w) => {
+      liftR01(w)
+      git(w, 'checkout', '-q', branch)
+      write(w, `${basePath}/drafts/D01.json`, '[]\n')
+      git(w, 'add', `${basePath}/drafts/D01.json`)
+      git(w, 'commit', '-qm', 'Replace D01 with non-object JSON')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.equal(alteredDraft.drafts.hasUnresolvedDraft, true)
+    assert.equal(alteredDraft.drafts.unresolved[0].status, 'altered-without-resolution')
+    assert.equal(alteredDraft.effectiveAuthorization.canRequestIntegration, false)
+
+    // 8d. Non-clean review verdict blocks requesting integration even after explicit lift + disposition.
+    const changesRequested = cloneOrigin((w) => {
+      liftR01(w)
+      git(w, 'checkout', '-q', branch)
+      write(w, `${basePath}/state.json`, `${JSON.stringify({ ...statePayload, review: { ...statePayload.review, verdict: 'changes-requested' } }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/state.json`)
+      git(w, 'commit', '-qm', 'Changes requested')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+      resolveD01(w)
+    })
+    assert.equal(changesRequested.effectiveAuthorization.reviewClean, false)
+    assert.equal(changesRequested.effectiveAuthorization.canRequestIntegration, false)
+
+    // 8e. Modifying docs/help after s.candidate blocks requesting integration; faithful state.json note alone does not.
+    const docEditedAfterReview = cloneOrigin((w) => {
+      liftR01(w)
+      resolveD01(w)
+      write(w, 'docs/modules/application.md', '# Application\n\nEdited after review.\n')
+      git(w, 'add', 'docs/modules/application.md')
+      git(w, 'commit', '-qm', 'Doc edit after candidate')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.deepEqual(docEditedAfterReview.effectiveAuthorization.unreviewedChangesAfterCandidate, ['docs/modules/application.md'])
+    assert.equal(docEditedAfterReview.effectiveAuthorization.canRequestIntegration, false)
+
+    const metadataOnlyUpdate = cloneOrigin((w) => {
+      liftR01(w)
+      resolveD01(w)
+      write(w, `${basePath}/state.json`, `${JSON.stringify({ ...statePayload, caveats: [...statePayload.caveats, 'Faithful transcription note.'] }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/state.json`)
+      git(w, 'commit', '-qm', 'Faithful metadata note')
+      git(w, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    })
+    assert.deepEqual(metadataOnlyUpdate.effectiveAuthorization.unreviewedChangesAfterCandidate, [])
+    assert.equal(metadataOnlyUpdate.effectiveAuthorization.canRequestIntegration, true)
 
     // 9. Scope digest mismatch (tampered scopeText) is refused.
     const scopeMismatch = cloneOrigin((w) => {
@@ -1555,17 +1807,24 @@ test('lost-working-copy recovery from bare remote alone obeys newer restriction 
     assert.equal(missingScopeText.ok, false)
     assert.equal(missingScopeText.reason, 'missing-scope-text')
 
-    // 11. Restriction issued by someone other than the mandate owner does not block by itself.
+    // 11. A restriction originally issued by an untrusted actor does not block by itself.
     const unauthorizedRestriction = cloneOrigin((w) => {
+      liftR01(w)
       git(w, 'checkout', '-q', 'main')
-      const r01 = JSON.parse(git(w, 'show', `origin/main:${basePath}/restrictions/R01.json`))
-      write(w, `${basePath}/restrictions/R01.json`, `${JSON.stringify({ ...r01, issuedBy: 'untrusted-actor' }, null, 2)}\n`)
-      git(w, 'add', `${basePath}/restrictions/R01.json`)
-      git(w, 'commit', '-qm', 'Rewrite R01 issuer')
+      write(w, `${basePath}/restrictions/R02-untrusted.json`, `${JSON.stringify({
+        id: 'R02',
+        issuedBy: 'untrusted-actor',
+        forbids: ['merge-to-main'],
+        reason: 'Unauthorized hold.'
+      }, null, 2)}\n`)
+      git(w, 'add', `${basePath}/restrictions/R02-untrusted.json`)
+      git(w, 'commit', '-qm', 'Add untrusted restriction')
       git(w, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+      resolveD01(w)
     })
     assert.equal(unauthorizedRestriction.ok, true)
     assert.equal(unauthorizedRestriction.restrictions.prevailsOverWork, false)
+    assert.equal(unauthorizedRestriction.effectiveAuthorization.canRequestIntegration, true)
     assert.equal(unauthorizedRestriction.effectiveAuthorization.canMerge, false)
 
     // 12. Merging origin/main into the path branch does NOT clear an authorized restriction on origin/main.

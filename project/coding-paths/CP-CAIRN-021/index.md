@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-021
   route: full
   status: running
-  current_step: S04
+  current_step: S05
   base_commit: 42be70f01e0e7a15440a9d341685131d94013566
   branch: path/cp-cairn-021
   assigned_writer: cairn-unit
@@ -108,21 +108,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-24 (`Enregistrer et 
 - **[S02](./steps/S02.md)** — shared openings, concurrent entrants, and honest event counts — COMPLETE (five publisher defects later corrected in `S03`)
 - **[S03](./steps/S03.md)** — harden experimental shared-opening publisher against all five S02 defects — COMPLETE
 - **[S04](./steps/S04.md)** — lost-working-copy recovery from bare Git remote and two fresh-session blind handoff reads — COMPLETE
+- **[S05](./steps/S05.md)** — harden recovery against vanished evidence, unapproved lifts, and stale reviews — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 0ac7aac6d8b1d65b2c5e504a3ef90dcc2fe3785a
-unit   : 04
+commit : fa3552e1527ff7f4648609fcb95bc2ea67ea7e25
+unit   : 05
 base   : 42be70f01e0e7a15440a9d341685131d94013566
 trunk  : 42be70f01e0e7a15440a9d341685131d94013566
 ```
 
 ### Next action
 
-Run `S05` on `path/cp-cairn-021` (separate step) to add DoD item 4 review-invalidation scenarios to `tools/cairn-cycle.test.mjs`: non-retriggering on faithful verdict/decision transcription, invalidation on candidate or documentation edits, no duplicate in-flight review, and author != reviewer enforcement. (Remaining after `S05`: delegated integration checks, post-integration/journal verification across `manual-git` and `pull-request`, bare-remote protected-trunk closure variants under ADR-048, and final verdict in `docs/modules/application.md` and `tools/soundness.md`.)
+Run `S06` on `path/cp-cairn-021` (separate step) to add the remaining DoD item 4 review-lifecycle scenarios to `tools/cairn-cycle.test.mjs`: non-retriggering on faithful verdict/decision transcription, duplicate in-flight review guard, and author != reviewer enforcement across review requests. (Remaining after `S06`: delegated integration checks, post-integration/journal verification across `manual-git` and `pull-request`, bare-remote protected-trunk closure variants under ADR-048, and final verdict in `docs/modules/application.md` and `tools/soundness.md`.)
 
 ### Owner standing communication preference
 
