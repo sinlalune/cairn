@@ -560,6 +560,34 @@ function readRemoteOpenings(dir) {
   return { trunk, openings }
 }
 
+function matchingSplitAgreements(sharedSplit, idA, idB, a, b) {
+  return (sharedSplit?.agreements ?? []).filter((ag) => {
+    if (!Array.isArray(ag.between) || ag.between.length !== 2) return false
+    const pair = new Set(ag.between)
+    if (pair.size !== 2 || !pair.has(idA) || !pair.has(idB)) return false
+    if (ag.surface !== a && ag.surface !== b) return false
+    return typeof ag.owner === 'string' && ag.owner.length > 0
+  })
+}
+
+function checkSplitAgreement(callerSplit, runningSplit, mandateId, otherId, w, ow, isRunning) {
+  const callerMatches = matchingSplitAgreements(callerSplit, mandateId, otherId, w, ow)
+  if (callerMatches.length === 0) return { ok: false, reason: isRunning ? 'running-path-overlap-without-split' : 'peer-entrant-overlap-without-split' }
+  if (callerMatches.length > 1) return { ok: false, reason: 'ambiguous-shared-split' }
+  const ag = callerMatches[0]
+  if (!ag.between.includes(ag.owner)) return { ok: false, reason: 'invalid-shared-split-owner' }
+  if (isRunning) {
+    const pubMatches = matchingSplitAgreements(runningSplit, mandateId, otherId, w, ow)
+    if (pubMatches.length === 0) return { ok: false, reason: 'missing-published-shared-split' }
+    if (pubMatches.length > 1) return { ok: false, reason: 'ambiguous-published-shared-split' }
+    const pub = pubMatches[0]
+    if (pub.surface !== ag.surface || pub.owner !== ag.owner) {
+      return { ok: false, reason: 'conflicting-shared-split' }
+    }
+  }
+  return { ok: true }
+}
+
 /**
  * Minimal prototype evaluator and shared publisher for the experimental cycle.
  * Lives only inside this test suite; never modifies active kit tools.
@@ -568,6 +596,9 @@ function readRemoteOpenings(dir) {
 function evaluateExperimentalOpening(mandate, { trunk, running = [], peers = [], sharedSplit = null } = {}) {
   if (mandate.mode === 'analysis-only') {
     return { ok: false, reason: 'analysis-only-does-not-authorize-implementation' }
+  }
+  if (mandate.mode !== 'implementation') {
+    return { ok: false, reason: 'invalid-or-missing-mode' }
   }
   if (!mandate.id || !mandate.acceptedBy || !mandate.scopeDigest || !mandate.base || !Array.isArray(mandate.writes) || mandate.writes.length === 0) {
     return { ok: false, reason: 'missing-opening-evidence' }
@@ -581,21 +612,18 @@ function evaluateExperimentalOpening(mandate, { trunk, running = [], peers = [],
   if (running.some((r) => r.id === mandate.id)) {
     return { ok: false, reason: 'duplicate-running-path-id' }
   }
-  const hasSplitFor = (otherId, a, b) => Boolean(
-    sharedSplit?.agreements?.some((ag) => ag.between?.includes(mandate.id) && ag.between?.includes(otherId) && (ag.surface === a || ag.surface === b) && ag.owner)
-  )
   const groups = [
-    { reason: 'running-path-overlap-without-split', items: running },
-    { reason: 'peer-entrant-overlap-without-split', items: peers }
+    { isRunning: true, items: running },
+    { isRunning: false, items: peers }
   ]
-  for (const { reason, items } of groups) {
+  for (const { isRunning, items } of groups) {
     for (const other of items) {
       if (other.id === mandate.id) continue
       for (const w of mandate.writes) {
         for (const ow of (other.writes ?? [])) {
-          if (patternsMeet(w, ow) && !hasSplitFor(other.id, w, ow)) {
-            return { ok: false, reason, conflict: { with: other.id, surface: ow } }
-          }
+          if (!patternsMeet(w, ow)) continue
+          const split = checkSplitAgreement(sharedSplit, other.sharedSplit, mandate.id, other.id, w, ow, isRunning)
+          if (!split.ok) return { ok: false, reason: split.reason, conflict: { with: other.id, surface: ow } }
         }
       }
     }
@@ -608,24 +636,97 @@ function evaluateExperimentalOpening(mandate, { trunk, running = [], peers = [],
   }
 }
 
+function readCurrentBranch(dir) {
+  try {
+    return git(dir, 'symbolic-ref', '--short', 'HEAD')
+  } catch {
+    return null
+  }
+}
+
 function publishSharedOpening(repo, mandate, { peers = [], sharedSplit = null } = {}) {
   git(repo.dir, 'fetch', '-q', 'origin', 'main')
   const { trunk, openings } = readRemoteOpenings(repo.dir)
   const check = evaluateExperimentalOpening(mandate, { trunk, running: openings, peers, sharedSplit })
   if (!check.ok) return { ...check, published: false, commit: null }
+  if (readCurrentBranch(repo.dir) !== 'main') {
+    return { ok: false, reason: 'head-not-on-main', published: false, commit: null }
+  }
   if (git(repo.dir, 'rev-parse', 'HEAD') !== trunk) {
     return { ok: false, reason: 'local-head-behind-remote-trunk', published: false, commit: null }
   }
-  const openingPath = `project/coding-paths/${mandate.id}/opening.json`
-  const payload = {
-    ...mandate,
-    authorizesIntegration: false,
-    acknowledgedRunning: check.acknowledgedRunning,
-    sharedSplit: sharedSplit ?? null
+  const staged = git(repo.dir, 'diff', '--cached', '--name-only')
+  if (staged.length > 0) {
+    return { ok: false, reason: 'dirty-staged-index', published: false, commit: null }
   }
-  write(repo.dir, openingPath, `${JSON.stringify(payload, null, 2)}\n`)
-  const openingCommit = repo.commit(`${mandate.id}: publish shared opening`, [openingPath], { isTrunk: true })
-  repo.push(['origin', 'main'])
+  const openingPath = `project/coding-paths/${mandate.id}/opening.json`
+  if (existsSync(join(repo.dir, openingPath))) {
+    return { ok: false, reason: 'local-opening-path-exists', published: false, commit: null }
+  }
+
+  // Isolate the opening commit from local `main` and the caller's working tree
+  // until the exact non-force push is proven on origin/main.
+  const isoDir = mkdtempSync(join(tmpdir(), `cairn-opening-iso-${mandate.id.toLowerCase()}-`))
+  let openingCommit = null
+  let pushFailed = false
+  try {
+    git(repo.dir, 'worktree', 'add', '-q', '--detach', isoDir, trunk)
+    const payload = {
+      ...mandate,
+      authorizesIntegration: false,
+      acknowledgedRunning: check.acknowledgedRunning,
+      sharedSplit: sharedSplit ?? null
+    }
+    write(isoDir, openingPath, `${JSON.stringify(payload, null, 2)}\n`)
+    git(isoDir, 'add', '--', openingPath)
+    git(isoDir, 'commit', '-qm', `${mandate.id}: publish shared opening`)
+    openingCommit = git(isoDir, 'rev-parse', 'HEAD')
+    const delta = git(isoDir, 'diff-tree', '--no-commit-id', '--name-only', '-r', openingCommit)
+      .split('\n').filter(Boolean)
+    if (delta.length !== 1 || delta[0] !== openingPath) {
+      return { ok: false, reason: 'opening-delta-not-isolated', published: false, commit: null }
+    }
+    try {
+      git(isoDir, 'push', '-q', 'origin', `${openingCommit}:refs/heads/main`)
+    } catch {
+      pushFailed = true
+    }
+  } finally {
+    try { git(repo.dir, 'worktree', 'remove', '--force', isoDir) } catch { /* best-effort cleanup */ }
+    rmSync(isoDir, { recursive: true, force: true })
+  }
+
+  try {
+    git(repo.dir, 'fetch', '-q', 'origin', 'main')
+  } catch {
+    return { ok: false, reason: 'remote-push-outcome-unknown', published: null, commit: openingCommit, remoteTip: null }
+  }
+  const remoteAfter = git(repo.dir, 'rev-parse', 'origin/main')
+  let landed = false
+  try {
+    git(repo.dir, 'merge-base', '--is-ancestor', openingCommit, remoteAfter)
+    landed = true
+  } catch {
+    landed = false
+  }
+  if (!landed) {
+    return {
+      ok: false,
+      reason: pushFailed ? 'remote-push-rejected' : 'remote-verification-failed',
+      published: false,
+      commit: pushFailed ? null : openingCommit,
+      remoteTip: remoteAfter
+    }
+  }
+  repo.metrics.remoteContentPushes += 1
+  try {
+    git(repo.dir, 'merge', '-q', '--ff-only', openingCommit)
+  } catch {
+    return { ok: false, reason: 'local-ff-failed', published: true, commit: openingCommit, openingPath, remoteTip: remoteAfter }
+  }
+  repo.metrics.commits += 1
+  repo.metrics.trunkWrites += 1
+  repo.metrics.authoredArtifactSet.add(openingPath)
   repo.event('opening-shared')
   return { ...check, published: true, commit: openingCommit, openingPath }
 }
@@ -823,7 +924,7 @@ test('concurrent openings: shared before writes, peer comparison on empty trunk,
     repo.initRemote()
     const seedTrunk = git(repo.dir, 'rev-parse', 'origin/main')
 
-    // 1. Refusal before write: analysis-only and missing evidence leave trunk untouched.
+    // 1. Refusal before write: analysis-only, missing mode, and missing evidence leave trunk untouched.
     const analysisRefusal = publishSharedOpening(repo, {
       id: 'EXP-AN',
       mode: 'analysis-only',
@@ -834,6 +935,27 @@ test('concurrent openings: shared before writes, peer comparison on empty trunk,
     })
     assert.equal(analysisRefusal.reason, 'analysis-only-does-not-authorize-implementation')
     assert.equal(analysisRefusal.published, false)
+
+    const missingMode = publishSharedOpening(repo, {
+      id: 'EXP-NOMODE',
+      acceptedBy: 'owner',
+      scopeDigest: 'sha256:a',
+      base: seedTrunk,
+      writes: ['src/a.js']
+    })
+    assert.equal(missingMode.reason, 'invalid-or-missing-mode')
+    assert.equal(missingMode.published, false)
+
+    const unknownMode = publishSharedOpening(repo, {
+      id: 'EXP-BADMODE',
+      mode: 'review-only',
+      acceptedBy: 'owner',
+      scopeDigest: 'sha256:a',
+      base: seedTrunk,
+      writes: ['src/a.js']
+    })
+    assert.equal(unknownMode.reason, 'invalid-or-missing-mode')
+    assert.equal(unknownMode.published, false)
 
     const missingEvidence = publishSharedOpening(repo, {
       id: 'EXP-MISS',
@@ -846,6 +968,7 @@ test('concurrent openings: shared before writes, peer comparison on empty trunk,
     assert.equal(missingEvidence.reason, 'missing-opening-evidence')
     assert.equal(missingEvidence.published, false)
     assert.equal(git(repo.dir, 'rev-parse', 'origin/main'), seedTrunk)
+    assert.equal(git(repo.dir, 'rev-parse', 'main'), seedTrunk)
 
     // 2. Empty trunk: two new entrants compared against each other before either writes.
     const entrantA = {
@@ -872,6 +995,23 @@ test('concurrent openings: shared before writes, peer comparison on empty trunk,
     assert.equal(git(repo.dir, 'rev-parse', 'origin/main'), seedTrunk)
 
     // Agreed shared-surface split permits EXP-A to publish its opening first.
+    const badOwnerSplit = {
+      agreements: [{ between: ['EXP-A', 'EXP-B'], surface: 'docs/modules/application.md', owner: 'EXP-OUTSIDER' }]
+    }
+    const badOwner = publishSharedOpening(repo, entrantA, { peers: [entrantB], sharedSplit: badOwnerSplit })
+    assert.equal(badOwner.reason, 'invalid-shared-split-owner')
+    assert.equal(badOwner.published, false)
+
+    const ambiguousSplit = {
+      agreements: [
+        { between: ['EXP-A', 'EXP-B'], surface: 'docs/modules/application.md', owner: 'EXP-A' },
+        { between: ['EXP-A', 'EXP-B'], surface: 'docs/modules/application.md', owner: 'EXP-B' }
+      ]
+    }
+    const ambiguous = publishSharedOpening(repo, entrantA, { peers: [entrantB], sharedSplit: ambiguousSplit })
+    assert.equal(ambiguous.reason, 'ambiguous-shared-split')
+    assert.equal(ambiguous.published, false)
+
     const sharedSplit = {
       agreements: [{ between: ['EXP-A', 'EXP-B'], surface: 'docs/modules/application.md', owner: 'EXP-A' }]
     }
@@ -888,7 +1028,17 @@ test('concurrent openings: shared before writes, peer comparison on empty trunk,
     const trunkAfterA = git(repo.dir, 'rev-parse', 'origin/main')
     assert.notEqual(trunkAfterA, seedTrunk)
 
-    // Reconciled EXP-B accounts for running EXP-A and succeeds with the agreed split.
+    // Conflicting bilateral split owner (B claims EXP-B while A published EXP-A) is refused.
+    const conflictingSplit = {
+      agreements: [{ between: ['EXP-A', 'EXP-B'], surface: 'docs/modules/application.md', owner: 'EXP-B' }]
+    }
+    const conflictB = publishSharedOpening(repo, { ...entrantB, base: trunkAfterA }, { sharedSplit: conflictingSplit })
+    assert.equal(conflictB.reason, 'conflicting-shared-split')
+    assert.equal(conflictB.published, false)
+    assert.equal(git(repo.dir, 'rev-parse', 'origin/main'), trunkAfterA)
+    assert.equal(git(repo.dir, 'rev-parse', 'main'), trunkAfterA)
+
+    // Reconciled EXP-B with the exact matching split accounts for running EXP-A and succeeds.
     const openB = publishSharedOpening(repo, { ...entrantB, base: trunkAfterA }, { sharedSplit })
     assert.equal(openB.ok, true)
     assert.equal(openB.published, true)
@@ -913,9 +1063,23 @@ test('concurrent openings: shared before writes, peer comparison on empty trunk,
     assert.equal(dupA.reason, 'duplicate-running-path-id')
     assert.equal(dupA.published, false)
 
-    // Detached checkout lagging behind origin/main refuses local write before commit.
+    // Unilateral split claim against running EXP-A on a surface with no published split refuses.
+    const unilateralSplit = publishSharedOpening(repo, {
+      id: 'EXP-C',
+      mode: 'implementation',
+      acceptedBy: 'owner',
+      scopeDigest: sha256('C'),
+      base: trunkAfterB,
+      writes: ['src/a.js']
+    }, {
+      sharedSplit: { agreements: [{ between: ['EXP-A', 'EXP-C'], surface: 'src/a.js', owner: 'EXP-C' }] }
+    })
+    assert.equal(unilateralSplit.reason, 'missing-published-shared-split')
+    assert.equal(unilateralSplit.published, false)
+
+    // Detached HEAD (at seedTrunk OR at trunkAfterB) and topic branch at trunkAfterB all refuse.
     git(repo.dir, 'checkout', '-q', '--detach', seedTrunk)
-    const behindHead = publishSharedOpening(repo, {
+    const detachedBehind = publishSharedOpening(repo, {
       id: 'EXP-D',
       mode: 'implementation',
       acceptedBy: 'owner',
@@ -923,9 +1087,101 @@ test('concurrent openings: shared before writes, peer comparison on empty trunk,
       base: trunkAfterB,
       writes: ['src/d.js']
     })
-    assert.equal(behindHead.reason, 'local-head-behind-remote-trunk')
-    assert.equal(behindHead.published, false)
+    assert.equal(detachedBehind.reason, 'head-not-on-main')
+    assert.equal(detachedBehind.published, false)
+
+    git(repo.dir, 'checkout', '-q', '--detach', trunkAfterB)
+    const detachedAtTrunk = publishSharedOpening(repo, {
+      id: 'EXP-D',
+      mode: 'implementation',
+      acceptedBy: 'owner',
+      scopeDigest: sha256('D'),
+      base: trunkAfterB,
+      writes: ['src/d.js']
+    })
+    assert.equal(detachedAtTrunk.reason, 'head-not-on-main')
+    assert.equal(detachedAtTrunk.published, false)
+
+    git(repo.dir, 'checkout', '-q', '-b', 'topic/at-trunk', trunkAfterB)
+    const topicAtTrunk = publishSharedOpening(repo, {
+      id: 'EXP-D',
+      mode: 'implementation',
+      acceptedBy: 'owner',
+      scopeDigest: sha256('D'),
+      base: trunkAfterB,
+      writes: ['src/d.js']
+    })
+    assert.equal(topicAtTrunk.reason, 'head-not-on-main')
+    assert.equal(topicAtTrunk.published, false)
     git(repo.dir, 'checkout', '-q', 'main')
+    git(repo.dir, 'branch', '-q', '-D', 'topic/at-trunk')
+
+    // Pre-staged unrelated product edit is refused and left intact in index & working tree.
+    write(repo.dir, 'src/original.js', 'export const staged = true\n')
+    git(repo.dir, 'add', 'src/original.js')
+    const dirtyStaged = publishSharedOpening(repo, {
+      id: 'EXP-D',
+      mode: 'implementation',
+      acceptedBy: 'owner',
+      scopeDigest: sha256('D'),
+      base: trunkAfterB,
+      writes: ['src/d.js']
+    })
+    assert.equal(dirtyStaged.reason, 'dirty-staged-index')
+    assert.equal(dirtyStaged.published, false)
+    assert.equal(git(repo.dir, 'diff', '--cached', '--name-only'), 'src/original.js')
+    assert.equal(readFileSync(join(repo.dir, 'src/original.js'), 'utf8'), 'export const staged = true\n')
+    assert.equal(git(repo.dir, 'rev-parse', 'origin/main'), trunkAfterB)
+    assert.equal(git(repo.dir, 'rev-parse', 'main'), trunkAfterB)
+    // Clean up our staged fixture file before testing the rejecting hook.
+    git(repo.dir, 'rm', '-qf', '--cached', 'src/original.js')
+    rmSync(join(repo.dir, 'src/original.js'))
+
+    // Rejecting pre-receive hook: remote-push-rejected, both local and remote stay at trunkAfterB.
+    const hook = join(repo.remote, 'hooks', 'pre-receive')
+    writeFileSync(hook, '#!/bin/sh\necho "rejected" >&2\nexit 1\n', { mode: 0o755 })
+    const rejected = publishSharedOpening(repo, {
+      id: 'EXP-D',
+      mode: 'implementation',
+      acceptedBy: 'owner',
+      scopeDigest: sha256('D'),
+      base: trunkAfterB,
+      writes: ['src/d.js']
+    })
+    assert.equal(rejected.reason, 'remote-push-rejected')
+    assert.equal(rejected.published, false)
+    assert.equal(rejected.remoteTip, trunkAfterB)
+    assert.equal(git(repo.dir, 'rev-parse', 'origin/main'), trunkAfterB)
+    assert.equal(git(repo.dir, 'rev-parse', 'main'), trunkAfterB)
+    assert.equal(existsSync(join(repo.dir, 'project/coding-paths/EXP-D/opening.json')), false)
+    rmSync(hook)
+
+    // Real local `main` behind a newer remote commit preserves remote work and refuses write.
+    const peerDir = mkdtempSync(join(tmpdir(), 'cairn-peer-remote-'))
+    let peerRemoteCommit = null
+    try {
+      git(repo.dir, 'clone', '-q', '-b', 'main', repo.remote, peerDir)
+      write(peerDir, 'notes/concurrent.txt', 'remote work\n')
+      git(peerDir, 'add', 'notes/concurrent.txt')
+      git(peerDir, 'commit', '-qm', 'Concurrent remote commit')
+      peerRemoteCommit = git(peerDir, 'rev-parse', 'HEAD')
+      git(peerDir, 'push', '-q', 'origin', 'main')
+    } finally {
+      rmSync(peerDir, { recursive: true, force: true })
+    }
+    const behindMain = publishSharedOpening(repo, {
+      id: 'EXP-E',
+      mode: 'implementation',
+      acceptedBy: 'owner',
+      scopeDigest: sha256('E'),
+      base: peerRemoteCommit,
+      writes: ['src/e.js']
+    })
+    assert.equal(behindMain.reason, 'local-head-behind-remote-trunk')
+    assert.equal(behindMain.published, false)
+    assert.equal(git(repo.dir, 'rev-parse', 'origin/main'), peerRemoteCommit)
+    assert.equal(git(repo.dir, 'rev-parse', 'main'), trunkAfterB)
+    assert.equal(git(repo.dir, 'show', `${peerRemoteCommit}:notes/concurrent.txt`), 'remote work')
 
     // Real remote evidence holds only EXP-A and EXP-B openings; zero product writes occurred.
     const finalOpenings = readRemoteOpenings(repo.dir).openings.map((o) => o.id).sort()
