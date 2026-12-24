@@ -12,7 +12,7 @@ adr:
 
 # ADR-027 — the ready behind an integrating commit is on any parent
 
-Status: accepted · 2026-09-14 · written by CP-CAIRN-008, S08
+Status: accepted · 2026-09-14 · written by CP-CAIRN-008, S08 · decision 1 amended by [ADR-048](./ADR-048-protected-trunk-registration-and-closure.md) on 2026-12-24 for faithful single-path `pull-request` closure merges
 
 This record **extends** decision 7 of
 [ADR-001](./ADR-001-sole-owner-opens-and-closes-a-path.md), which refuses a

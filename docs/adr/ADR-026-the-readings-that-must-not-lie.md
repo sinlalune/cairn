@@ -12,7 +12,7 @@ adr:
 
 # ADR-026 — the readings that must not lie
 
-Status: accepted · 2026-09-14 · written by CP-CAIRN-008, S01 · decision 1 superseded by ADR-029 on 2026-09-14
+Status: accepted · 2026-09-14 · written by CP-CAIRN-008, S01 · decision 1 superseded by ADR-029 on 2026-09-14 · decision 4 amended by [ADR-048](./ADR-048-protected-trunk-registration-and-closure.md) on 2026-12-24 for faithful single-path `pull-request` closure merges
 
 **Promoted from**
 [CP-CAIRN-007 S03](../../project/coding-paths/CP-CAIRN-007/steps/S03.md)

@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-020
   route: full
   status: running
-  current_step: S05
+  current_step: S06
   base_commit: 940708e04bc891c158c09d128e4c8c1190fd3921
   branch: path/cp-cairn-020
   assigned_writer: cairn-unit
@@ -157,21 +157,22 @@ Reviewed and accepted by `sinlalune` in the chat on `2026-12-23T15:49:13Z` (incl
 - **[S03](./steps/S03.md)** — harden journal `subject_commit` and `integration_commit` checks — COMPLETE
 - **[S04](./steps/S04.md)** — harden closure evidence isolation and trunk verification — COMPLETE
 - **[S05](./steps/S05.md)** — narrowly admit faithful pull-request closure merges — COMPLETE
+- **[S06](./steps/S06.md)** — fresh-clone proof, ADR-048, and documentation alignment — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : c0fecee5d7eb9055ef13b3fe487d31d1863934b8
-unit   : 5
+commit : b9429d84ac7c8b5edb6f6cf3f589ff7310c93a66
+unit   : 6
 base   : 940708e04bc891c158c09d128e4c8c1190fd3921
 trunk  : d70c380dce22b1956d68a8ec8911f4d0c666cc2f
 ```
 
 ### Next action
 
-Start `S06` with `cairn-unit` to convert the remaining fresh-clone concordance `test.todo` in `tools/cairn-protected-closure.test.mjs`, verify `manual-git` and full baseline-vs-candidate deltas, and align `ADR-048` and the remaining documentation/spec/concept/skill surfaces (DoD 6–8).
+All implementation, test, ADR, and documentation DoD items (1–8) are complete on `path/cp-cairn-020`. Present the exact checked candidate `C` for owner review and run `cairn-close` once accepted (do not integrate or close before owner approval).
 
 ### Blockers
 

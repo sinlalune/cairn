@@ -32,7 +32,9 @@ It also names the reviewer, the roles they held on this path, and the
 disposition of every [advisory](./finding.md) raised at `C`. On `manual-git` the
 checker reads all of that from the record; on `pull-request` the forge keeps
 it, and the checker proves only what Git holds — the candidate, its closure
-surface, the opening digest, provisional commits, and drift.
+surface and protected declaration fields, committed journal references, the
+opening digest, provisional commits, drift, and (for a closure merge) faithful
+single-path transport with an identical tree.
 
 If implementation changes, the acceptance no longer applies and closure repeats.
 

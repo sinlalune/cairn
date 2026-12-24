@@ -1295,4 +1295,48 @@ test('delta (S05): admit faithful single-path PR closure merge on unchanged base
   assert.ok(shallowMergeCand.inconclusive.includes('acceptance'), `expected inconclusive acceptance on shallow closure merge, got: ${shallowMergeCand.messages.join('; ')}`)
 })
 
-test.todo('candidate delta: verify fresh-clone concordance of path record, journal entry, and ACTIVE.md on disposable trunk')
+test('delta (S06): fresh clone after faithful PR closure merge agrees on record, journal, candidate ancestry, and ACTIVE.md', () => {
+  const ctx = makeMergedCandidateRepo()
+  const closureCommit = makeIsolatedClosure(ctx)
+  git(ctx.dir, 'checkout', '-q', 'main')
+  git(ctx.dir, 'merge', '-q', '--no-ff', '--no-edit', CLOSE_BRANCH)
+  const closureMerge = git(ctx.dir, 'rev-parse', 'HEAD')
+  git(ctx.dir, 'push', '-q', 'origin', 'main')
+
+  // Clone from the bare remote alone so no writer branch or worktree exists.
+  const freshDir = trackDir(mkdtempSync(join(tmpdir(), 'cairn-fresh-clone-')))
+  execFileSync('git', ['clone', '--quiet', '--branch', 'main', `file://${ctx.remote}`, freshDir], { env: GIT_ENV })
+
+  assert.equal(git(freshDir, 'branch', '--list'), '* main', 'fresh clone must contain only ordinary trunk branch')
+  assert.equal(git(freshDir, 'worktree', 'list').split('\n').length, 1, 'fresh clone must rely on no secondary worktree')
+  assert.equal(git(freshDir, 'rev-parse', 'HEAD'), closureMerge)
+  assert.equal(git(freshDir, 'rev-parse', 'HEAD^1'), ctx.merged)
+  assert.equal(git(freshDir, 'rev-parse', 'HEAD^2'), closureCommit)
+  assert.equal(
+    git(freshDir, 'rev-parse', `${closureMerge}^{tree}`),
+    git(freshDir, 'rev-parse', `${closureCommit}^{tree}`),
+    'closure merge tree must equal isolated closure commit tree'
+  )
+  assert.equal(git(freshDir, 'merge-base', '--is-ancestor', ctx.candidate, ctx.merged), '', 'candidate C must be ancestor of integrating merge M')
+  assert.equal(git(freshDir, 'merge-base', '--is-ancestor', ctx.candidate, 'HEAD'), '', 'candidate C must be ancestor of trunk HEAD')
+
+  const rec = readFileSync(join(freshDir, RECORD), 'utf8')
+  assert.match(rec, /^  status: done$/m)
+  assert.match(rec, /^  resolution: completed$/m)
+  assert.match(rec, new RegExp(`^  subject_commit: ${ctx.candidate}$`, 'm'))
+  assert.match(rec, new RegExp(`^  base_commit: ${ctx.base}$`, 'm'))
+  assert.match(rec, new RegExp(`^  branch: ${BRANCH}$`, 'm'))
+  assert.match(rec, /^  assigned_writer: pilot$/m)
+
+  const journal = readFileSync(join(freshDir, JOURNAL), 'utf8')
+  assert.match(journal, new RegExp(`^  path: ${PATH_ID}$`, 'm'))
+  assert.match(journal, new RegExp(`^  subject_commit: ${ctx.candidate}$`, 'm'))
+  assert.match(journal, new RegExp(`^  integration_commit: ${ctx.merged}$`, 'm'))
+
+  const active = readFileSync(join(freshDir, 'project/coding-paths/ACTIVE.md'), 'utf8')
+  assert.equal(active.includes(PATH_ID), false, 'closed path must no longer appear in ACTIVE.md')
+  runNode(freshDir, 'tools/cairn-active.mjs', '--check')
+
+  const freshCand = checkCandidate(freshDir, '--branch', 'main', '--base', ctx.merged)
+  assert.equal(freshCand.ok, true, `fresh-clone concordance check failed: ${freshCand.messages.join('; ')}`)
+})

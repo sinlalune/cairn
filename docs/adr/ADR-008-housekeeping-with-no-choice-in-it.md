@@ -12,7 +12,7 @@ adr:
 
 # ADR-008 — housekeeping with no choice in it
 
-Status: accepted · 2026-09-06 · written by CP-CAIRN-002, S04
+Status: accepted · 2026-09-06 · written by CP-CAIRN-002, S04 · decision 2 amended by [ADR-048](./ADR-048-protected-trunk-registration-and-closure.md) on 2026-12-24 for faithful single-path `pull-request` closure merges
 
 **Promoted from** the owner's
 [decisions page](../../feedbacks/1.1/2026-09-06-cairn-1-1-decisions.md) at blob

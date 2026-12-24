@@ -342,6 +342,13 @@ an incompatible active-path hold between two explicit rule sets with no
 transition agreement: the hold is a procedural review decision made before
 writes, not an automated check enforced by the kit.
 
+`cairn-check` also narrowly admits a 2-parent `pull-request` closure merge via
+`faithfulClosureMergeState()` only when its first parent already contains
+candidate `C` and currently declares `status: ready`, its second parent is one
+isolated non-merge closure commit whose sole parent equals that first parent,
+and the merge tree equals the second parent's tree (`inconclusive` when Git
+evidence is shallow or unreadable).
+
 Relevant reader, compatibility, and fixture suites:
 [`cairn-check.test.mjs`](../../tools/cairn-check.test.mjs),
 [`cairn-active.test.mjs`](../../tools/cairn-active.test.mjs),
@@ -350,8 +357,11 @@ Relevant reader, compatibility, and fixture suites:
 [`cairn-fixture.test.mjs`](../../tools/cairn-fixture.test.mjs),
 [`cairn-pilot.test.mjs`](../../tools/cairn-pilot.test.mjs), and
 [`cairn-protected-closure.test.mjs`](../../tools/cairn-protected-closure.test.mjs)
-(currently the pinned `940708e04bc891c158c09d128e4c8c1190fd3921` baseline suite
-for `CP-CAIRN-020`, with candidate-checker deltas marked pending).
+(the pinned `940708e04bc891c158c09d128e4c8c1190fd3921` baseline-vs-candidate
+suite for `CP-CAIRN-020`, covering registration, closure surface/field
+protection, exact Git-tree journal references, faithful PR closure merges,
+preserved `manual-git`, and fresh-clone concordance using local `pre-receive`
+hooks — not a live GitHub ruleset/check proof).
 
 ## Testing
 
