@@ -7,13 +7,13 @@ timestamp: 2026-12-23T00:00:00Z
 cairn:
   id: CP-CAIRN-020
   route: full
-  status: running
-  current_step: S01
+  status: ready
+  current_step: S07
   base_commit: 940708e04bc891c158c09d128e4c8c1190fd3921
   branch: path/cp-cairn-020
   assigned_writer: cairn-unit
   depends_on: []
-  subject_commit: null
+  subject_commit: 6ecf25d9c49761ccb95109cfbc5486d7ad3d84d5
   resolution: null
   writes:
     - cairn.config.json
@@ -48,7 +48,7 @@ cairn:
     - docs/adr/ADR-006-what-closing-leaves-behind.md@ac05522bbf21fa9f154192c9418734cf69ae7e04
     - docs/adr/ADR-008-housekeeping-with-no-choice-in-it.md@e254b2eecef4f29ff232028ed54229c4b1e6b1af
     - docs/adr/ADR-026-the-readings-that-must-not-lie.md@6627cf443bdb7dc36dd93959914e7a0d59430bfa
-    - docs/adr/ADR-027-the-ready-behind-an-integrating-commit.md@371e15d1000630d0f618ad08d9358e9636350fc
+    - docs/adr/ADR-027-the-ready-behind-an-integrating-commit.md@371e15d1000630d0f618ad08d98358e9636350fc
     - docs/adr/ADR-029-the-checker-asks-the-host-nothing.md@c7ebd4a2970ff3499c34c3dcc738ed642b2eb783
     - docs/adr/ADR-032-registering-on-a-trunk-that-takes-no-direct-push.md@a31343a3d5c1a7c9f49001f1f4e75552bf62707d
     - docs/adr/ADR-040-the-administrative-commit-lands-before-the-reading.md@d7e646810351af8036b3f9979b65c683ed4eba31
@@ -152,31 +152,37 @@ Reviewed and accepted by `sinlalune` in the chat on `2026-12-23T15:49:13Z` (incl
 
 ## Steps
 
-- **S01** — not started; created by the first unit on `path/cp-cairn-020` after registration lands on `origin/main`
+- **[S01](./steps/S01.md)** — reproducible baseline before rule changes — COMPLETE
+- **[S02](./steps/S02.md)** — pull-request registration and done surface/field checks — COMPLETE
+- **[S03](./steps/S03.md)** — harden journal `subject_commit` and `integration_commit` checks — COMPLETE
+- **[S04](./steps/S04.md)** — harden closure evidence isolation and trunk verification — COMPLETE
+- **[S05](./steps/S05.md)** — narrowly admit faithful pull-request closure merges — COMPLETE
+- **[S06](./steps/S06.md)** — fresh-clone proof, ADR-048, and documentation alignment — COMPLETE
+- **[S07](./steps/S07.md)** — return ready to running and fix malformed ADR-027 blob pin — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : registration commit on register/cp-cairn-020 (pending registration-only merge into origin/main)
-unit   : 0
+commit : 6ecf25d9c49761ccb95109cfbc5486d7ad3d84d5
+unit   : 6
 base   : 940708e04bc891c158c09d128e4c8c1190fd3921
-trunk  : 940708e04bc891c158c09d128e4c8c1190fd3921
+trunk  : d70c380dce22b1956d68a8ec8911f4d0c666cc2f
 ```
 
 ### Next action
 
-Land the metadata-only bootstrap registration PR from `register/cp-cairn-020` into `origin/main` as a merge commit (never squash or rebase-merge) after green CI and independent purity verification, confirm `git merge-base --is-ancestor register/cp-cairn-020 origin/main`, then create and publish `path/cp-cairn-020` in its dedicated worktree and start `S01` with `cairn-unit`.
+Candidate `ec6f96b9cdddeaf48f3ccb36e95df4eaea6d94c9` (administrative `ready` commit `a16358211840fa9fa6a96586fb2c7dc2244a5ccc`) was returned from `ready` to `running` after the PR #44 review found a malformed 39-character ADR-027 blob pin in `governs:` and `Reading order`. With the pin corrected to `371e15d1000630d0f618ad08d98358e9636350fc` and all 19 `governs:` entries and 8 pinned reading-order pointers validated, stop for orchestration of a separately authorized fresh review on the new candidate (do not run `cairn-close`, merge, or integrate).
 
 ### Blockers
 
-None (awaiting independent purity and CI verification on the registration PR before merge).
+None.
 
 ### Reading order
 
 1. `cairn.config.json@5b9fb03c5db36a166b714021bfd0e185c5df29f2` and `project/coding-paths/binding.md@1d45da6b5936f14ff8fcc6374d29a7af780b4d66`
-2. `docs/adr/ADR-008-housekeeping-with-no-choice-in-it.md@e254b2eecef4f29ff232028ed54229c4b1e6b1af`, `docs/adr/ADR-026-the-readings-that-must-not-lie.md@6627cf443bdb7dc36dd93959914e7a0d59430bfa`, `docs/adr/ADR-027-the-ready-behind-an-integrating-commit.md@371e15d1000630d0f618ad08d9358e9636350fc`, and `docs/adr/ADR-032-registering-on-a-trunk-that-takes-no-direct-push.md@a31343a3d5c1a7c9f49001f1f4e75552bf62707d`
+2. `docs/adr/ADR-008-housekeeping-with-no-choice-in-it.md@e254b2eecef4f29ff232028ed54229c4b1e6b1af`, `docs/adr/ADR-026-the-readings-that-must-not-lie.md@6627cf443bdb7dc36dd93959914e7a0d59430bfa`, `docs/adr/ADR-027-the-ready-behind-an-integrating-commit.md@371e15d1000630d0f618ad08d98358e9636350fc`, and `docs/adr/ADR-032-registering-on-a-trunk-that-takes-no-direct-push.md@a31343a3d5c1a7c9f49001f1f4e75552bf62707d`
 3. `tools/cairn-check.mjs`, `tools/cairn-fixture.test.mjs`, and `tools/soundness.md@97f6ecb834225af86ac6cdd5c4fb11f85d0a8be3`
 4. `skills/cairn-close/SKILL.md`, `skills/cairn-close/reference.md`, and `spec/reference/conformance.md@831bfb07e4e533d22883a5ebca90ed369da8a997`
 

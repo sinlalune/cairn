@@ -313,3 +313,9 @@ explicit obligation sets when an active path has no transition agreement can
 stop an update before writes, as `tools/cairn-pilot.test.mjs` demonstrates,
 but the kit itself enforces no such hold; reporting a simulated decision as
 automated enforcement would overstate what the gate actually checked.
+
+Local bare-remote `pre-receive` hooks in `tools/cairn-protected-closure.test.mjs`
+likewise simulate a PR-only trunk and prove checker verdicts and fresh-clone
+Git concordance (ADR-048). They do not prove live GitHub ruleset enforcement,
+required-check gating, or merge-button semantics; those require confirmation on
+a real hosted pull request.

@@ -320,7 +320,17 @@ change.
 ### Recording done
 
 Only the integration unit sets `status: done` and `resolution: completed`. A
-path branch never claims done.
+path branch never claims done. Every `done` transition restricts its delta to
+the single closing path's closure surface (its path record, `ACTIVE.md`, its
+new journal entry under `project/log/`, and its closing record on
+`manual-git`), leaves protected declaration fields unchanged (`assigned_writer`,
+`writes:`, `governs:`, `base_commit`, `branch`, `route`, `id`, and
+`subject_commit`), and reads committed journal evidence (`cairn.subject_commit`
+matching `C`, and on `pull-request`, `cairn.integration_commit` resolving to
+the trunk commit that integrated `C`). On `pull-request`, a 2-parent closure
+merge is admitted only when it faithfully transports one isolated non-merge
+closure commit directly on the current `ready` trunk tip containing `C` with an
+identical tree.
 
 ### Archiving
 

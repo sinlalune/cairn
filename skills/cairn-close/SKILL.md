@@ -122,8 +122,11 @@ the exact commit that will land, as a merge commit — never a squash, so the
 commit that lands is the commit that was checked. Then the integrating unit, from a clean trunk checkout:
 `status: done`, `resolution: completed`, the live view, and one journal entry
 under `project/log/` — on `pull-request`, one commit, for one path, carrying
-only those, and never a merge object carrying the edit: land the candidate
-with the merge, then record `done` in a commit of its own. On `manual-git` the
+only those (either directly on the trunk, or transported via a faithful
+2-parent closure merge whose first parent already contains `C` with current
+`ready`, whose second parent is that single non-merge closure commit directly on
+the first parent, and whose tree equals the second parent's tree); arbitrary
+merge objects carrying the edit remain refused. On `manual-git` the
 integrating unit is the `--no-ff` merge itself, carrying those edits. A path
 branch never claims `done`.
 

@@ -281,13 +281,17 @@ Be somebody else's work.
 /** Their integration: `done` and a journal entry, in a commit of its own after
  *  the merge, which is what ADR-008 decision 2 asks of everyone. */
 function otherPathIntegrates(other) {
-  write(other, OTHER_RECORD, otherPathsRecord('done', git(other, 'rev-parse', 'path/cp-other-002').trim()))
+  const subject = git(other, 'rev-parse', 'path/cp-other-002').trim()
+  const integration = git(other, 'rev-parse', 'HEAD').trim()
+  write(other, OTHER_RECORD, otherPathsRecord('done', subject))
   write(other, `project/log/${LONG_AGO}-cp-other-002.md`, `---
 type: Cairn Journal Entry
 title: CP-OTHER-002 — integrated
 timestamp: ${LONG_AGO}T00:00:00Z
 cairn:
   path: CP-OTHER-002
+  subject_commit: ${subject}
+  integration_commit: ${integration}
   outcome: completed
 ---
 
@@ -1359,12 +1363,12 @@ test('adversarial: provisional — a candidate whose range still carries a Cairn
  * The integrating commit — ADR-008 decisions 2 and 4
  * ------------------------------------------------------------------ */
 
-const JOURNAL_ENTRY = (id) => `---
+const JOURNAL_ENTRY = (id, { subject, integration } = {}) => `---
 type: Cairn Journal Entry
 title: ${id} — integrated
 timestamp: ${TODAY}T00:00:00Z
 cairn:
-  path: ${id}
+  path: ${id}${subject ? `\n  subject_commit: ${subject}` : ''}${integration ? `\n  integration_commit: ${integration}` : ''}
   outcome: completed
 ---
 
@@ -1375,11 +1379,14 @@ Integrated by the fixture.
 
 /** The record edits an integrating commit carries: `done`, the resolution, the
  *  journal entry, and the regenerated view. */
-function recordDone(dir, { record = RECORD, id = 'CP-FIXTURE-001' } = {}) {
-  write(dir, record,
-    readFileSync(join(dir, record), 'utf8')
-      .replace('  status: ready\n', '  status: done\n  resolution: completed\n'))
-  write(dir, `project/log/${TODAY}-${id.toLowerCase()}.md`, JOURNAL_ENTRY(id))
+function recordDone(dir, { record = RECORD, id = 'CP-FIXTURE-001', integration } = {}) {
+  const before = readFileSync(join(dir, record), 'utf8')
+  const subject = before.match(/^\s*subject_commit:\s*([0-9a-f]{40,64})/m)?.[1]
+  write(dir, record, before.replace('  status: ready\n', '  status: done\n  resolution: completed\n'))
+  write(dir, `project/log/${TODAY}-${id.toLowerCase()}.md`, JOURNAL_ENTRY(id, {
+    subject,
+    integration: integration ?? git(dir, 'rev-parse', 'HEAD').trim()
+  }))
   regenerateView(dir)
 }
 
@@ -1511,15 +1518,17 @@ function twoIntegrations(dir, { inOneCommit }) {
   commit(dir, 'Close CP-FIXTURE-001')
   git(dir, 'push', '-q', 'origin', 'path/cp-fixture-001')
   git(dir, 'checkout', '-q', 'main')
-  writeSecondReadyPath(dir, git(dir, 'rev-parse', 'HEAD').trim())
+  const secondLanded = git(dir, 'rev-parse', 'HEAD').trim()
+  writeSecondReadyPath(dir, secondLanded)
   commit(dir, 'CP-SECOND-003 is ready')
   const trunkBefore = git(dir, 'rev-parse', 'HEAD').trim()
 
   git(dir,
     'merge', '-q', '--no-ff', '-m', 'Merge request #1', 'path/cp-fixture-001')
-  recordDone(dir)
+  const firstMerge = git(dir, 'rev-parse', 'HEAD').trim()
+  recordDone(dir, { integration: firstMerge })
   if (!inOneCommit) commit(dir, 'Integrate CP-FIXTURE-001')
-  recordDone(dir, { record: SECOND, id: 'CP-SECOND-003' })
+  recordDone(dir, { record: SECOND, id: 'CP-SECOND-003', integration: secondLanded })
   commit(dir, inOneCommit ? 'Integrate both' : 'Integrate CP-SECOND-003')
   return trunkBefore
 }
@@ -1935,9 +1944,10 @@ test('KNOWN GAP: a withdrawn ready is resurrected from a stale side parent (ADR-
     // Not `recordDone`: it rewrites `status: ready`, and the trunk's record is
     // at `running` after the withdrawal. The whole point is the jump the stale
     // parent launders, so the edit has to start from what the trunk says.
+    const withdrawnSubject = readFileSync(join(dir, RECORD), 'utf8').match(/^\s*subject_commit:\s*([0-9a-f]{40,64})/m)?.[1]
     write(dir, RECORD, readFileSync(join(dir, RECORD), 'utf8')
       .replace('  status: running\n', '  status: done\n  resolution: completed\n'))
-    write(dir, `project/log/${TODAY}-cp-fixture-001.md`, JOURNAL_ENTRY('CP-FIXTURE-001'))
+    write(dir, `project/log/${TODAY}-cp-fixture-001.md`, JOURNAL_ENTRY('CP-FIXTURE-001', { subject: withdrawnSubject }))
     regenerateView(dir)
     commit(dir, 'Integrate CP-FIXTURE-001, again')
     const found = check(dir, '--base', trunkBefore)

@@ -1759,6 +1759,7 @@ export function evaluate({
   relocations = [],
   supersessions = [],
   integrationStateFor = null,
+  journalIntegrationStateFor = null,
   branchSource = 'symbolic-ref',
   baseSource = 'unresolvable',
   baseRequested = null,
@@ -2050,9 +2051,63 @@ export function evaluate({
   if (pullRequest) {
     for (const path of arrivingDone) {
       const integration = integrationOf.get(path.file)
-      if (integration?.merge) {
+      if (integration?.merge && !integration?.faithfulClosureMerge) {
         add('blocking', 'acceptance',
-          `${path.file} reaches done in ${integration.commit}, which is a merge object carrying the edit — land the candidate with the merge, then record done in one commit of its own on the trunk`)
+          integration.faithfulClosureInconclusive
+            ? `${path.file} reaches done in ${integration.commit}, and its closure-merge evidence could not be verified — ${integration.faithfulClosureReason}; fetch full trunk history and rerun the gate`
+            : `${path.file} reaches done in ${integration.commit}, which is a merge object carrying the edit — land the candidate with the merge, then record done in one commit of its own on the trunk, or open a closure request with one non-merge commit directly on the current ready trunk tip and merge it with an identical tree`,
+          integration.faithfulClosureInconclusive ? 'inconclusive' : undefined)
+      }
+    }
+  }
+
+  for (const path of arrivingDone) {
+    const integration = integrationOf.get(path.file)
+    if (pullRequest && integration?.merge && !integration?.faithfulClosureMerge) continue
+    const id = String(path.front?.id ?? '')
+    const legacy = migrationExempt.has(id)
+    const record = pullRequest ? null : (closureFor?.(id, path.front.subject_commit) ?? null)
+    const allowed = closureAllowedFiles(path, record)
+    if (integration && !Array.isArray(integration.closureFiles)) {
+      add(legacy ? 'advisory' : 'blocking', 'acceptance',
+        `${path.file}: cannot isolate the closure delta for ${integration.commit ?? 'this change'} — record done as a plain commit or a 2-parent manual-git merge so the closure surface can be verified`,
+        legacy ? undefined : 'inconclusive')
+    } else {
+      const committedFiles = integration?.closureFiles ?? []
+      const pendingFiles = integration?.pendingFiles ?? []
+      const filesToCheck = !onPath && branch !== TRUNK_BRANCH && integration?.commit
+        ? [...new Set([...committedFiles, ...pendingFiles, ...stateChanged])]
+        : [...new Set([...committedFiles, ...pendingFiles])]
+      const forbidden = filesToCheck.filter((file) => !allowed(file))
+      if (forbidden.length > 0) {
+        add(legacy ? 'advisory' : 'blocking', 'acceptance',
+          `${path.file}: closure changes files outside the closure surface: ${forbidden.join(', ')} — restore those files and record done with only this path's record, ${ACTIVE_FILE}, its new journal entry${pullRequest ? '' : ', and its closing record'}`)
+      }
+    }
+    if (!onPath && branch !== TRUNK_BRANCH && integration?.commit &&
+        (integration.isHead === false || integration.parentIsBase === false)) {
+      add(legacy ? 'advisory' : 'blocking', 'acceptance',
+        `${path.file}: closure branch must carry only the single commit ${integration.commit} declaring done directly on the base — remove extra commits before or after the done commit`)
+    }
+    const before = integration?.closureBefore ?? previousOf(path.file)
+    const targets = [integration?.closureAfter, path.front].filter(Boolean)
+    const seenTargets = new Set()
+    for (const target of targets) {
+      const key = JSON.stringify(target)
+      if (seenTargets.has(key)) continue
+      seenTargets.add(key)
+      for (const error of closureFieldErrors(before, target)) {
+        add(legacy ? 'advisory' : 'blocking', 'acceptance', `${path.file}: ${error}`)
+      }
+      if (isObjectId(before?.subject_commit) && target?.subject_commit !== before.subject_commit) {
+        add(legacy ? 'advisory' : 'blocking', 'acceptance',
+          `${path.file}: closure changed \`subject_commit\`, which acceptance was measured against — restore it to the accepted candidate commit when declaring done`)
+      }
+    }
+    if (!legacy && integration?.openingBefore !== undefined && openingRecordFor) {
+      if (JSON.stringify(integration.openingBefore) !== JSON.stringify(openingRecordFor(id) ?? null)) {
+        add('blocking', 'acceptance',
+          `${path.file}: closure changed \`## Opening acceptance\`, which binds the accepted scope — restore the opening acceptance block before declaring done`)
       }
     }
   }
@@ -2082,11 +2137,15 @@ export function evaluate({
     if (path.front?.status === 'done' && stateChanged.includes(path.file)) {
       const arriving = arrivingDone.includes(path)
       const id = String(path.front?.id ?? '')
-      if (arriving && journalEntries == null) {
+      const integration = integrationOf.get(path.file)
+      const activeEntries = integration?.commit && integration.journalEntries !== undefined
+        ? integration.journalEntries
+        : journalEntries
+      if (arriving && activeEntries == null) {
         add('blocking', 'journal-entry',
           `${path.file} reaches done, and the journal could not be read to check for its entry — provide ${JOURNAL_DIR}/ and rerun the gate; missing evidence is not a pass`,
           'inconclusive')
-      } else if (arriving && !journalRecords(journalEntries, id)) {
+      } else if (arriving) {
         // NO MIGRATION EXEMPTION HERE, deliberately. The v0.2 exception excuses
         // records that predate the ACCEPTANCE SCHEMA — a path closed weeks ago
         // cannot supply `accepted_by` without fabricating a signature. A journal
@@ -2094,8 +2153,39 @@ export function evaluate({
         // present, by whoever is merging, and every listed path can produce one.
         // Exempting them would grandfather a requirement they can satisfy today,
         // which is a bypass rather than a migration.
-        add('blocking', 'journal-entry',
-          `${path.file} reaches done with no journal entry declaring \`${METADATA_NAMESPACE}.path: ${id}\` — write one file under ${JOURNAL_DIR}/ in this same change, with the id under the metadata block and nowhere else`)
+        const closureFiles = integration?.closureFiles
+        if (integration && !Array.isArray(closureFiles)) {
+          add('blocking', 'journal-entry',
+            `${path.file}: cannot isolate the closure delta to verify its new journal entry — record done as a plain commit or a 2-parent manual-git merge and rerun`,
+            'inconclusive')
+        } else {
+          const matches = matchingJournalEntries(activeEntries, id)
+          const relevant = Array.isArray(closureFiles)
+            ? matches.filter((entry) => entry.__file && closureFiles.includes(entry.__file))
+            : matches
+          if (relevant.length === 0) {
+            add('blocking', 'journal-entry',
+              `${path.file} reaches done with no journal entry declaring \`${METADATA_NAMESPACE}.path: ${id}\` — write one file under ${JOURNAL_DIR}/ in this same change, with the id under the metadata block and nowhere else`)
+          } else {
+            for (const entry of relevant) {
+              if (entry.__mutatedAfterClosure) {
+                add('blocking', 'journal-entry',
+                  `${path.file}: journal entry ${entry.__file} declaring \`${METADATA_NAMESPACE}.path: ${id}\` was altered or deleted after closure commit ${integration.commit} — restore the committed journal entry and rerun the gate`)
+                continue
+              }
+              const intState = pullRequest && isObjectId(path.front?.subject_commit) && isObjectId(entry?.integration_commit)
+                ? journalIntegrationStateFor?.(path.front.subject_commit, entry.integration_commit, integration?.commit ?? null) ?? null
+                : null
+              for (const err of journalReferenceErrors(entry, {
+                expectedSubject: path.front?.subject_commit,
+                pullRequest,
+                integrationState: intState
+              })) {
+                add('blocking', 'journal-entry', `${path.file}: ${err.message} — correct the journal reference and rerun the gate`, err.outcome)
+              }
+            }
+          }
+        }
       }
     }
 
@@ -2439,7 +2529,7 @@ export function evaluate({
       // A record carrying no acceptance yet — a draft, or a registration
       // landing in this same change — is bound to nothing YET. That is only a
       // fault once the path is closing, which is where the rule always asked.
-      if (closing) {
+      if (closing || arrivingDone.includes(path)) {
         add(exempt ? 'advisory' : 'blocking', 'scope-digest',
           `the opening acceptance for ${id} carries no scope_digest${exempt ? ' (grandfathered: this path predates the rule)' : ' — a scope accepted without a digest is bound to nothing; compute it with \`cairn-check --scope-digest <record>#definition-of-done\` and record it in a fresh acceptance naming the one it supersedes'}`)
       }
@@ -2794,17 +2884,7 @@ function pathClosureState(path, record) {
   if (!isObjectId(subject)) return null
   if (!gitOrNull(['rev-parse', '--verify', subject])) return null
 
-  const subjectIsAncestor = (() => {
-    try {
-      execFileSync('git', ['merge-base', '--is-ancestor', subject, 'HEAD'], {
-        cwd: REPO,
-        stdio: 'ignore'
-      })
-      return true
-    } catch {
-      return false
-    }
-  })()
+  const subjectIsAncestor = commitIsAncestor(subject, 'HEAD')
   if (!subjectIsAncestor) {
     return { subjectIsAncestor: false, commitsAfterSubject: 0, forbiddenFiles: [] }
   }
@@ -2876,19 +2956,30 @@ export function recordHistory(range, shapes, firstParent = false) {
  *  than a resolved id: a range is walked as `c` and `c^`, which are two names
  *  for one commit, and callers pass `HEAD` and `<sha>^` unresolved. Git objects
  *  do not change under a run, so the only cost of the weaker key is a miss. */
+const TEXT_AT = new Map()
 const FRONT_AT = new Map()
+function recordTextAt(commit, shapes) {
+  if (!commit) return null
+  const key = `${commit}\u0000${shapes.join('\u0000')}`
+  if (TEXT_AT.has(key)) return TEXT_AT.get(key)
+  let text = null
+  for (const shape of shapes) {
+    const found = gitOrNull(['show', `${commit}:${shape}`])
+    if (found != null) {
+      text = found
+      break
+    }
+  }
+  TEXT_AT.set(key, text)
+  return text
+}
+
 export function recordFrontAt(commit, shapes) {
   if (!commit) return null
   const key = `${commit}\u0000${shapes.join('\u0000')}`
   if (FRONT_AT.has(key)) return FRONT_AT.get(key)
-  let front = null
-  for (const shape of shapes) {
-    const text = gitOrNull(['show', `${commit}:${shape}`])
-    if (text != null) {
-      front = metadataOf(readFrontmatter(text)?.data)
-      break
-    }
-  }
+  const text = recordTextAt(commit, shapes)
+  const front = text != null ? metadataOf(readFrontmatter(text)?.data) : null
   FRONT_AT.set(key, front)
   return front
 }
@@ -2921,16 +3012,93 @@ export function recordFrontAt(commit, shapes) {
  * and the shape is read by the run that does see it: the integrating request's,
  * which compares the trunk with the commit that would land.
  */
+function pendingWorkingFiles() {
+  const raw = gitRaw(['status', '--porcelain', '-z', '--untracked-files=all'])
+  return [...new Set([...porcelainPaths(raw), ...porcelainMutations(raw)])]
+}
+
+function faithfulClosureMergeState(commit, parents, shapes, statusAt) {
+  if (!commit || parents.length !== 2) return { state: 'unfaithful' }
+  const shallow = isShallowRepo()
+  const [trunkParent, closureParent] = parents
+  const rawP2Parents = gitOrNull(['log', '--format=%P', '-1', closureParent])
+  if (rawP2Parents == null) {
+    return { state: 'inconclusive', reason: `cannot read parents of closure commit ${closureParent}` }
+  }
+  const p2Parents = rawP2Parents.split(/\s+/).filter(Boolean)
+  if (p2Parents.length === 0 && shallow) {
+    return { state: 'inconclusive', reason: `repository history is shallow; cannot verify parent of closure commit ${closureParent}` }
+  }
+  if (p2Parents.length !== 1 || p2Parents[0] !== trunkParent) return { state: 'unfaithful' }
+  const mergeTree = gitOrNull(['rev-parse', '--verify', `${commit}^{tree}`])
+  const closureTree = gitOrNull(['rev-parse', '--verify', `${closureParent}^{tree}`])
+  if (!mergeTree || !closureTree) {
+    return { state: 'inconclusive', reason: `cannot read trees of ${commit} and ${closureParent}` }
+  }
+  if (mergeTree !== closureTree) return { state: 'unfaithful' }
+  if (statusAt(trunkParent) !== 'ready') return { state: 'unfaithful' }
+  const subject = recordFrontAt(trunkParent, shapes)?.subject_commit
+  if (!isObjectId(subject)) return { state: 'unfaithful' }
+  const containsC = ancestorState(subject, trunkParent)
+  if (containsC === null || (containsC === false && shallow)) {
+    return { state: 'inconclusive', reason: `cannot verify whether ${trunkParent} contains candidate ${subject}` }
+  }
+  return { state: containsC ? 'faithful' : 'unfaithful' }
+}
+
+function closureDeltaFiles(commit, parents, faithfulClosureMerge = false) {
+  if (!commit) return pendingWorkingFiles()
+  const single = parents.length === 1
+    ? commit
+    : (parents.length === 2 && faithfulClosureMerge ? parents[1] : null)
+  if (single) {
+    const raw = gitRawOrNull(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', single])
+    return raw == null ? null : [...new Set(raw.split('\0').filter(Boolean))]
+  }
+  if (parents.length === 2 && INTEGRATION_TRANSPORT !== 'pull-request') {
+    let out = ''
+    try {
+      out = execFileSync('git', ['merge-tree', '--write-tree', '--no-messages', parents[0], parents[1]], {
+        cwd: REPO,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+    } catch (error) {
+      if (error.status === 1 && typeof error.stdout === 'string') out = error.stdout
+      else return null
+    }
+    const cleanTree = out.split(/\r?\n/, 1)[0]?.trim()
+    if (cleanTree && /^[0-9a-f]{40,64}$/.test(cleanTree)) {
+      const raw = gitRawOrNull(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', cleanTree, commit])
+      return raw == null ? null : [...new Set(raw.split('\0').filter(Boolean))]
+    }
+  }
+  return null
+}
+
 function integrationState(file, ref, id) {
   if (!ref) return null
-  const { commits, statusAt } = recordHistory(`${ref}..HEAD`, recordShapes(id, file), true)
+  const shapes = recordShapes(id, file)
+  const { commits, statusAt } = recordHistory(`${ref}..HEAD`, shapes, true)
   const commit = statusCommit(commits, statusAt, 'done')
   const parents = commit
     ? gitOrNull(['log', '--format=%P', '-1', commit])?.split(/\s+/).filter(Boolean) ?? []
     : []
+  const readyParent = commit ? parents.find((parent) => statusAt(parent) === 'ready') : 'HEAD'
+  const beforeRev = readyParent ?? parents[0] ?? null
+  const refCommit = gitOrNull(['rev-parse', `${ref}^{commit}`])
+  const closureMerge = INTEGRATION_TRANSPORT === 'pull-request' && parents.length === 2
+    ? faithfulClosureMergeState(commit, parents, shapes, statusAt)
+    : { state: 'unfaithful' }
+  const faithfulClosureMerge = closureMerge.state === 'faithful'
   return {
     commit,
     merge: parents.length > 1,
+    faithfulClosureMerge,
+    faithfulClosureInconclusive: closureMerge.state === 'inconclusive',
+    faithfulClosureReason: closureMerge.reason ?? null,
+    isHead: commit ? commit === gitOrNull(['rev-parse', 'HEAD']) : true,
+    parentIsBase: commit ? (parents.length === 1 && parents[0] === refCommit) : true,
     // What the record said in a commit IMMEDIATELY BEHIND this one — not "a
     // `ready` somewhere in the range", which would reopen the edge ADR-001
     // decision 7 closes.
@@ -2956,7 +3124,13 @@ function integrationState(file, ref, id) {
     // branch"). An octopus merge has more than two, and any of them may carry
     // it. Where nothing is committed yet, the trunk's current state is that
     // commit's parent-to-be.
-    readyBehind: (commit ? parents : ['HEAD']).some((parent) => statusAt(parent) === 'ready')
+    readyBehind: (commit ? parents : ['HEAD']).some((parent) => statusAt(parent) === 'ready'),
+    closureFiles: closureDeltaFiles(commit, parents, faithfulClosureMerge),
+    pendingFiles: commit ? pendingWorkingFiles() : [],
+    journalEntries: commit ? loadJournalAt(commit) : undefined,
+    closureBefore: beforeRev ? recordFrontAt(beforeRev, shapes) : null,
+    closureAfter: commit ? recordFrontAt(commit, shapes) : null,
+    openingBefore: beforeRev ? openingFromRecord(recordTextAt(beforeRev, shapes) ?? '') : undefined
   }
 }
 
@@ -3338,15 +3512,22 @@ function redactionIndex(readDoc, reportedUnreadable) {
   }
 }
 
-/** Is one commit reachable from the other? */
-function commitIsAncestor(a, b) {
+function isShallowRepo() {
+  return gitOrNull(['rev-parse', '--is-shallow-repository']) === 'true'
+}
+
+/** Is one commit reachable from the other? `null` when Git cannot decide. */
+function ancestorState(a, b) {
   try {
     execFileSync('git', ['merge-base', '--is-ancestor', a, b], { cwd: REPO, stdio: 'ignore' })
     return true
-  } catch {
-    return false
+  } catch (error) {
+    return error.status === 1 ? false : null
   }
 }
+
+/** Is one commit reachable from the other? */
+const commitIsAncestor = (a, b) => ancestorState(a, b) === true
 
 /**
  * ADR-004 decision 3. `base_commit..subject_commit` is a PINNED range, and on a
@@ -3524,25 +3705,162 @@ function pathRemoteCheckpoint(branch) {
  *
  * Pure: the caller supplies the loaded entries.
  */
+export function matchingJournalEntries(entries, pathId) {
+  return entries.filter((entry) => entry?.path === pathId)
+}
+
 export function journalRecords(entries, pathId) {
-  return entries.some((entry) => entry?.path === pathId)
+  return matchingJournalEntries(entries, pathId).length > 0
+}
+
+function journalIntegrationState(subject, integration, closureCommit, { branch = null, previousRef = null } = {}) {
+  const shallow = isShallowRepo()
+  const trunkRefs = [...new Set(TRUNK_BASE_CANDIDATES
+    .map((candidate) => gitOrNull(['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`]))
+    .filter(Boolean))]
+  const onDeclaredTrunk = branch === TRUNK_BRANCH
+  const trunkPoint = !onDeclaredTrunk
+    ? (previousRef ? gitOrNull(['rev-parse', '--verify', `${previousRef}^{commit}`]) : null)
+    : closureCommit
+      ? gitOrNull(['log', '--format=%P', '-1', closureCommit])?.split(/\s+/).filter(Boolean)[0] ?? null
+      : gitOrNull(['rev-parse', '--verify', 'HEAD^{commit}'])
+  if (!trunkPoint) {
+    return { state: 'unavailable', reason: 'cannot resolve the trunk commit preceding closure' }
+  }
+  if (trunkRefs.length === 0) {
+    return { state: 'unavailable', reason: `no trunk ref (${TRUNK_BASE_CANDIDATES.join(' or ')}) is available to verify ${integration}` }
+  }
+  let firstParents = null
+  let unreadable = false
+  for (const trunkRef of trunkRefs) {
+    const trunkLine = gitOrNull(['rev-list', '--first-parent', trunkRef])
+    if (trunkLine == null) { unreadable = true; continue }
+    const lines = trunkLine.split('\n')
+    const idx = lines.indexOf(trunkPoint)
+    if (idx !== -1) { firstParents = lines.slice(idx); break }
+  }
+  if (!firstParents) {
+    if (shallow || unreadable) {
+      return { state: 'unavailable', reason: `cannot verify whether ${trunkPoint} is on the ${TRUNK_BRANCH} first-parent line` }
+    }
+    return { state: 'not-on-trunk', reason: `${trunkPoint} is not on the ${TRUNK_BRANCH} first-parent line` }
+  }
+  const resolved = gitOrNull(['rev-parse', '--verify', `${integration}^{commit}`])
+  if (!resolved || resolved !== integration) {
+    return { state: 'unavailable', reason: `${integration} does not resolve to an available commit object` }
+  }
+  if (!firstParents.includes(integration)) {
+    if (shallow) {
+      return { state: 'unavailable', reason: `repository history is shallow; cannot verify whether ${integration} is on the trunk first-parent line preceding closure` }
+    }
+    return { state: 'not-on-trunk', reason: `${integration} is not on the trunk first-parent line preceding closure` }
+  }
+  const containsC = ancestorState(subject, integration)
+  if (containsC === null || (containsC === false && shallow)) {
+    return { state: 'unavailable', reason: `cannot verify whether ${integration} contains ${subject}` }
+  }
+  if (!containsC) {
+    return { state: 'missing-candidate', reason: `${integration} does not contain candidate ${subject}` }
+  }
+  const rawParents = gitOrNull(['log', '--format=%P', '-1', integration])
+  if (rawParents == null) {
+    return { state: 'unavailable', reason: `cannot read parents of ${integration}` }
+  }
+  const intParents = rawParents.split(/\s+/).filter(Boolean)
+  if (intParents.length > 0) {
+    const parentContainsC = ancestorState(subject, intParents[0])
+    if (parentContainsC === null || (parentContainsC === false && shallow)) {
+      return { state: 'unavailable', reason: `cannot verify whether first parent ${intParents[0]} of ${integration} already contained ${subject}` }
+    }
+    if (parentContainsC) {
+      return { state: 'not-arrival', reason: `${integration} is not the trunk arrival of ${subject} because its first parent ${intParents[0]} already contains ${subject}` }
+    }
+  }
+  return { state: 'ok' }
+}
+
+export function journalReferenceErrors(entry, { expectedSubject, pullRequest = true, integrationState = null } = {}) {
+  const errors = []
+  const label = entry?.__file ? `journal entry ${entry.__file}` : 'journal entry'
+  const subject = entry?.subject_commit
+  if (!isObjectId(subject)) {
+    errors.push({ message: `${label} is missing a valid full object id in \`${METADATA_NAMESPACE}.subject_commit\` — record the closing path's accepted candidate commit` })
+  } else if (!isObjectId(expectedSubject)) {
+    errors.push({ outcome: 'inconclusive', message: `cannot verify ${label} \`${METADATA_NAMESPACE}.subject_commit\` because the closing path declares no valid full object id — restore the closing path's \`subject_commit\` and rerun` })
+  } else if (subject !== expectedSubject) {
+    errors.push({ message: `${label} declares \`${METADATA_NAMESPACE}.subject_commit: ${subject}\`, expected the closing path's \`${expectedSubject}\` — point it at the accepted candidate commit` })
+  }
+  if (!pullRequest) return errors
+  const integration = entry?.integration_commit
+  if (!isObjectId(integration)) {
+    errors.push({ message: `${label} is missing a valid full object id in \`${METADATA_NAMESPACE}.integration_commit\` — record the trunk commit that integrated the candidate` })
+  } else if (!integrationState) {
+    errors.push({ outcome: 'inconclusive', message: `cannot verify ${label} \`${METADATA_NAMESPACE}.integration_commit: ${integration}\` because trunk integration evidence is unavailable — fetch full trunk history and rerun` })
+  } else if (integrationState.state !== 'ok') {
+    errors.push({
+      ...(integrationState.state === 'unavailable' ? { outcome: 'inconclusive' } : {}),
+      message: `${label} \`${METADATA_NAMESPACE}.integration_commit: ${integration}\` is invalid: ${integrationState.reason} — fetch full trunk history or point it at the trunk commit that integrated the candidate`
+    })
+  }
+  return errors
+}
+
+function treeBlobsAt(commit) {
+  const raw = gitRawOrNull(['ls-tree', '-z', commit, `${JOURNAL_DIR}/`])
+  if (raw == null) {
+    return gitOrNull(['rev-parse', '--verify', `${commit}^{commit}`]) ? new Map() : null
+  }
+  const blobs = new Map()
+  for (const row of raw.split('\0').filter(Boolean)) {
+    const tab = row.indexOf('\t')
+    if (tab === -1) continue
+    const [mode, type, oid] = row.slice(0, tab).trim().split(/\s+/)
+    const file = row.slice(tab + 1)
+    if (type !== 'blob' || !mode) continue
+    blobs.set(file, oid)
+  }
+  return blobs
+}
+
+function loadJournalAt(commit) {
+  const commitBlobs = treeBlobsAt(commit)
+  if (commitBlobs == null) return null
+  const headCommit = gitOrNull(['rev-parse', '--verify', 'HEAD^{commit}'])
+  if (!headCommit) return null
+  const sameAsHead = headCommit === commit
+  const headBlobs = sameAsHead ? commitBlobs : treeBlobsAt(headCommit)
+  if (headBlobs == null) return null
+  const entries = []
+  for (const [file, oid] of commitBlobs) {
+    const name = file.slice(JOURNAL_DIR.length + 1)
+    if (!name.endsWith('.md') || name === 'index.md' || name === 'log.md' || name.includes('/')) continue
+    const text = gitRawOrNull(['show', `${commit}:${file}`])
+    if (text == null) return null
+    const mutatedAfterClosure = !sameAsHead && headBlobs.get(file) !== oid
+    entries.push({
+      ...(metadataOf(readFrontmatter(text)?.data) ?? {}),
+      __file: file,
+      ...(mutatedAfterClosure ? { __mutatedAfterClosure: true } : {})
+    })
+  }
+  return entries
 }
 
 function loadJournal() {
   try {
-    return readdirSync(join(REPO, JOURNAL_DIR))
-      .filter((file) => file.endsWith('.md') && file !== 'index.md' && file !== 'log.md')
-      .map((file) => {
-        const state = readFileState(join(REPO, JOURNAL_DIR, file))
-        if (state.status !== 'ok') return null
-        return {
-          ...(metadataOf(readFrontmatter(state.text)?.data) ?? {}),
-          __file: `${JOURNAL_DIR}/${file}`
-        }
+    const entries = []
+    for (const file of readdirSync(join(REPO, JOURNAL_DIR))) {
+      if (!file.endsWith('.md') || file === 'index.md' || file === 'log.md') continue
+      const state = readFileState(join(REPO, JOURNAL_DIR, file))
+      if (state.status !== 'ok') return null
+      entries.push({
+        ...(metadataOf(readFrontmatter(state.text)?.data) ?? {}),
+        __file: `${JOURNAL_DIR}/${file}`
       })
-      .filter(Boolean)
-  } catch {
-    return []
+    }
+    return entries
+  } catch (error) {
+    return error?.code === 'ENOENT' ? [] : null
   }
 }
 
@@ -4022,6 +4340,8 @@ async function main() {
       relocations: verbatimRelocations(previousRef),
       supersessions: declaredSupersessions(workUnits),
       integrationStateFor: (file, id) => integrationState(file, previousRef, id),
+      journalIntegrationStateFor: (subject, integration, closureCommit) =>
+        journalIntegrationState(subject, integration, closureCommit, { branch, previousRef }),
       branchSource,
       baseSource,
       baseRequested,

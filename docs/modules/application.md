@@ -86,11 +86,19 @@ the live-view generator marks each live path unblocked or names what it waits
 on.
 
 **What it reads of an integration.** From the same range: the commit in which a
-record reached `done`; whether that commit is a merge object carrying the edit,
-refused on `pull-request` integration alone, the `--no-ff` merge being the
-integrating unit on `manual-git`; and whether the `ready` the branch declared
-is behind it, read from any parent of the arrival — a merge has two and an
-octopus more, and the declaration may sit on any (ADR-027).
+record reached `done`; its isolated closure delta (the single commit's diff,
+the working tree changes, a faithful `pull-request` closure merge's second
+parent, or on `manual-git` the delta above the clean merge tree), restricted to
+that path's closure surface; its declaration fields against the `ready` record
+via `closureFieldErrors` (plus unchanged `subject_commit` once declared at
+`ready`); whether that commit is a merge object carrying the edit, refused on
+`pull-request` integration except for a faithful single-path closure merge
+(first parent already containing `C` with current `ready`, second parent one
+isolated non-merge closure directly on the first parent, identical tree), while
+the `--no-ff` merge remains the integrating unit on `manual-git`; and whether
+the `ready` the branch declared is behind it, read from any parent of the
+arrival — a merge has two and an octopus more, and the declaration may sit on
+any (ADR-027).
 
 **The comparison every other rule inherits.** `comparison` judges the base the
 run was given before any changed-file rule reads it. A base that does not
@@ -316,7 +324,7 @@ and a non-circular journal entry (`trunk_before` instead of a self-SHA) land
 inside the merge commit itself, gated against the pre-merge trunk `--base` (and
 likewise in `cairn-pilot.mjs` for `manual-git` without changing `pull-request`
 semantics). An adverse check confirms a committed `manual-git` merge missing its
-journal entry is refused by `journal-entry`. Pre-update evaluation runs the
+journal entry is refused by `journal-entry`. On every arriving `done`, `journal-entry` reads committed closure evidence from the closure commit's exact Git tree (`loadJournalAt(commit)` and committed-only `closureDeltaFiles(commit, parents)`), requiring the new journal entry to persist byte-identical at `HEAD`, keeping dirty-tree refusals via `pendingWorkingFiles()` on `acceptance` and preserving legitimate pending pre-commit checks when no `done` commit exists yet. Non-array `closureFiles` (`null` or `undefined`) is reported as `inconclusive` with no fallback to historical journal matches. It validates the new matching journal entry's exact `cairn.subject_commit`, and on `pull-request` validates `cairn.integration_commit` as the first-parent trunk commit that actually brought candidate `C` onto the trunk — verifying `trunkPoint` unconditionally against actual trunk candidates (`TRUNK_BASE_CANDIDATES`), supporting delayed closures, preserving `manual-git` non-circular journals and existing historical entries, and reporting shallow/truncated history or unreadable git/journal evidence as `inconclusive`. Pre-update evaluation runs the
 candidate tools from a disposable copy of the repository because
 `tools/cairn-config.mjs` resolves `REPO` from `import.meta.url`.
 
@@ -334,13 +342,26 @@ an incompatible active-path hold between two explicit rule sets with no
 transition agreement: the hold is a procedural review decision made before
 writes, not an automated check enforced by the kit.
 
+`cairn-check` also narrowly admits a 2-parent `pull-request` closure merge via
+`faithfulClosureMergeState()` only when its first parent already contains
+candidate `C` and currently declares `status: ready`, its second parent is one
+isolated non-merge closure commit whose sole parent equals that first parent,
+and the merge tree equals the second parent's tree (`inconclusive` when Git
+evidence is shallow or unreadable).
+
 Relevant reader, compatibility, and fixture suites:
 [`cairn-check.test.mjs`](../../tools/cairn-check.test.mjs),
 [`cairn-active.test.mjs`](../../tools/cairn-active.test.mjs),
 [`cairn-audit.test.mjs`](../../tools/cairn-audit.test.mjs),
 [`cairn-postmortem.test.mjs`](../../tools/cairn-postmortem.test.mjs),
-[`cairn-fixture.test.mjs`](../../tools/cairn-fixture.test.mjs), and
-[`cairn-pilot.test.mjs`](../../tools/cairn-pilot.test.mjs).
+[`cairn-fixture.test.mjs`](../../tools/cairn-fixture.test.mjs),
+[`cairn-pilot.test.mjs`](../../tools/cairn-pilot.test.mjs), and
+[`cairn-protected-closure.test.mjs`](../../tools/cairn-protected-closure.test.mjs)
+(the pinned `940708e04bc891c158c09d128e4c8c1190fd3921` baseline-vs-candidate
+suite for `CP-CAIRN-020`, covering registration, closure surface/field
+protection, exact Git-tree journal references, faithful PR closure merges,
+preserved `manual-git`, and fresh-clone concordance using local `pre-receive`
+hooks — not a live GitHub ruleset/check proof).
 
 ## Testing
 

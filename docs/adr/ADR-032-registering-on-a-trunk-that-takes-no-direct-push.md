@@ -12,7 +12,7 @@ adr:
 
 # ADR-032 — registering on a trunk that takes no direct push
 
-Status: accepted · 2026-09-21 · written by CP-CAIRN-012, S01 · decision 2 amended by ADR-044 on 2026-09-24
+Status: accepted · 2026-09-21 · written by CP-CAIRN-012, S01 · decision 2 amended by ADR-044 on 2026-09-24 · applied to this repository by [ADR-048](./ADR-048-protected-trunk-registration-and-closure.md) on 2026-12-24
 
 This record **supersedes** two clauses of decision 1 of
 [ADR-001](./ADR-001-sole-owner-opens-and-closes-a-path.md), for the

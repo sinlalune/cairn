@@ -116,9 +116,15 @@ Read by a fresh context of the writer's agent, a subagent of this harness.
 
 The reference checker reads none of this: the forge holds it, shows who
 approved, and merges only with `cairn-check` green on the exact commit that
-lands. What the checker proves from Git is the candidate, its closure surface,
-the opening digest against the definition of done, the absence of provisional
-commits, and the trunk delta since `T`.
+lands. What the checker proves from Git is the candidate, its closure surface
+and protected declaration fields, the opening digest against the definition of
+done, committed journal references (`cairn.subject_commit` matching `C` and
+`cairn.integration_commit` resolving to the trunk commit that integrated `C`),
+the absence of provisional commits, the trunk delta since `T`, and — for a
+2-parent closure merge — that its first parent is the current `ready` trunk tip
+containing `C`, its second parent is one isolated non-merge closure commit
+directly on that first parent, and the merge tree equals the second parent's
+tree.
 
 ## The closing record on `manual-git`
 

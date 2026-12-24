@@ -32,6 +32,7 @@ import {
   INTEGRATION_TRANSPORT,
   areaOf,
   journalRecords,
+  journalReferenceErrors,
   filenameDate,
   recordDateFindings,
   duplicatePathIdentityFindings,
@@ -1639,7 +1640,7 @@ test('the integrating commit is one commit for one path', () => {
   const inOneCommit = 'f'.repeat(40)
   const two = run([first.file, second.file], 'main', [first, second], {
     ...integrating,
-    integrationStateFor: () => ({ commit: inOneCommit, merge: false, readyBehind: true })
+    integrationStateFor: () => ({ commit: inOneCommit, merge: false, readyBehind: true, closureFiles: [] })
   })
   assert.ok(messages(two, 'acceptance', 'blocking')
     .some((m) => new RegExp(`CP-EX-010, CP-EX-011 reach done in ${inOneCommit}`).test(m)),
@@ -1650,7 +1651,7 @@ test('the integrating commit is one commit for one path', () => {
   // to do what they did.
   const apart = run([first.file, second.file], 'main', [first, second], {
     ...integrating,
-    integrationStateFor: (file) => ({ commit: file === first.file ? 'a'.repeat(40) : 'b'.repeat(40), merge: false, readyBehind: true })
+    integrationStateFor: (file) => ({ commit: file === first.file ? 'a'.repeat(40) : 'b'.repeat(40), merge: false, readyBehind: true, closureFiles: [] })
   })
   assert.deepEqual(messages(apart, 'acceptance', 'blocking'), [])
 
@@ -1659,7 +1660,7 @@ test('the integrating commit is one commit for one path', () => {
     ...integrating,
     stateChanged: [first.file],
     previousPaths: new Map([[first.file, { ...first.front, status: 'ready' }]]),
-    integrationStateFor: () => ({ commit: 'f'.repeat(40), merge: false })
+    integrationStateFor: () => ({ commit: 'f'.repeat(40), merge: false, closureFiles: [] })
   })
   assert.deepEqual(messages(one, 'acceptance', 'blocking'), [])
 
@@ -1668,10 +1669,29 @@ test('the integrating commit is one commit for one path', () => {
     ...integrating,
     stateChanged: [first.file],
     previousPaths: new Map([[first.file, { ...first.front, status: 'ready' }]]),
-    integrationStateFor: () => ({ commit: 'f'.repeat(40), merge: true })
+    integrationStateFor: () => ({ commit: 'f'.repeat(40), merge: true, closureFiles: [] })
   })
   assert.ok(messages(merged, 'acceptance', 'blocking').some((m) => /merge/.test(m)),
     `findings were ${JSON.stringify(messages(merged, 'acceptance', 'blocking'))}`)
+
+  // A faithful single-path PR closure merge is admitted and still judged on its closure surface.
+  const faithful = run([first.file], 'main', [first], {
+    ...integrating,
+    stateChanged: [first.file],
+    previousPaths: new Map([[first.file, { ...first.front, status: 'ready' }]]),
+    integrationStateFor: () => ({ commit: 'f'.repeat(40), merge: true, faithfulClosureMerge: true, closureFiles: [] })
+  })
+  assert.deepEqual(messages(faithful, 'acceptance', 'blocking'), [])
+
+  // A faithful closure merge that touches a file outside the closure surface is still refused.
+  const faithfulDirty = run([first.file], 'main', [first], {
+    ...integrating,
+    stateChanged: [first.file],
+    previousPaths: new Map([[first.file, { ...first.front, status: 'ready' }]]),
+    integrationStateFor: () => ({ commit: 'f'.repeat(40), merge: true, faithfulClosureMerge: true, closureFiles: ['src/extra.js'] })
+  })
+  assert.ok(messages(faithfulDirty, 'acceptance', 'blocking').some((m) => /outside the closure surface/.test(m)),
+    `findings were ${JSON.stringify(messages(faithfulDirty, 'acceptance', 'blocking'))}`)
 
   // A record that was already done is not arriving, and is nobody's
   // integrating commit.
@@ -2025,10 +2045,12 @@ test('a path reaching done with no journal entry is blocked', () => {
 
 test('the entry satisfies it, and a path already done is not asked twice', () => {
   const done = donePath()
+  const INTEGRATION = '2'.repeat(40)
   const withEntry = run([done.file], TRUNK_BRANCH, [done], {
     stateChanged: [done.file],
     previousPaths: new Map([[done.file, { ...A_PATH.front, status: 'running' }]]),
-    journalEntries: [{ path: done.front.id }]
+    journalEntries: [{ path: done.front.id, subject_commit: CANDIDATE, integration_commit: INTEGRATION }],
+    journalIntegrationStateFor: () => ({ state: 'ok' })
   })
   assert.ok(!rules(withEntry, 'blocking').includes('journal-entry'))
 
@@ -2038,6 +2060,57 @@ test('the entry satisfies it, and a path already done is not asked twice', () =>
     journalEntries: []
   })
   assert.ok(!rules(alreadyDone, 'blocking').includes('journal-entry'))
+})
+
+test('journal reference validation refuses wrong/missing subject_commit and integration_commit and marks unavailable evidence inconclusive', () => {
+  const other = '3'.repeat(40)
+  const integration = '4'.repeat(40)
+  assert.deepEqual(
+    journalReferenceErrors({ path: 'CP-EX-010', subject_commit: CANDIDATE, integration_commit: integration }, {
+      expectedSubject: CANDIDATE,
+      pullRequest: true,
+      integrationState: { state: 'ok' }
+    }),
+    []
+  )
+  assert.equal(journalReferenceErrors({ path: 'CP-EX-010', subject_commit: 'abc1234', integration_commit: integration }, {
+    expectedSubject: CANDIDATE,
+    pullRequest: true,
+    integrationState: { state: 'ok' }
+  }).length, 1)
+  assert.equal(journalReferenceErrors({ path: 'CP-EX-010', subject_commit: other, integration_commit: integration }, {
+    expectedSubject: CANDIDATE,
+    pullRequest: true,
+    integrationState: { state: 'ok' }
+  }).length, 1)
+  assert.equal(journalReferenceErrors({ path: 'CP-EX-010', subject_commit: CANDIDATE }, {
+    expectedSubject: CANDIDATE,
+    pullRequest: true
+  }).length, 1)
+  assert.equal(journalReferenceErrors({ path: 'CP-EX-010', subject_commit: CANDIDATE }, {
+    expectedSubject: CANDIDATE,
+    pullRequest: false
+  }).length, 0)
+  const unavailable = journalReferenceErrors({ path: 'CP-EX-010', subject_commit: CANDIDATE, integration_commit: integration }, {
+    expectedSubject: CANDIDATE,
+    pullRequest: true,
+    integrationState: { state: 'unavailable', reason: 'missing commit' }
+  })
+  assert.equal(unavailable.length, 1)
+  assert.equal(unavailable[0].outcome, 'inconclusive')
+  const notArrival = journalReferenceErrors({ path: 'CP-EX-010', subject_commit: CANDIDATE, integration_commit: integration }, {
+    expectedSubject: CANDIDATE,
+    pullRequest: true,
+    integrationState: { state: 'not-arrival', reason: 'parent already contains candidate' }
+  })
+  assert.equal(notArrival.length, 1)
+  assert.equal(notArrival[0].outcome, undefined)
+  const missingState = journalReferenceErrors({ path: 'CP-EX-010', subject_commit: CANDIDATE, integration_commit: integration }, {
+    expectedSubject: CANDIDATE,
+    pullRequest: true
+  })
+  assert.equal(missingState.length, 1)
+  assert.equal(missingState[0].outcome, 'inconclusive')
 })
 
 test('a grandfathered migration path is NOT excused from its journal entry', () => {
@@ -2061,6 +2134,22 @@ test('an unreadable journal is inconclusive, not a pass', () => {
   const entry = found.filter((f) => f.rule === 'journal-entry')
   assert.equal(entry.length, 1)
   assert.equal(entry[0].outcome, 'inconclusive')
+})
+
+test('undefined or null closureFiles is inconclusive on journal-entry and acceptance with no historical fallback', () => {
+  const done = donePath()
+  for (const closureFiles of [null, undefined]) {
+    const found = run([done.file], TRUNK_BRANCH, [done], {
+      stateChanged: [done.file],
+      previousPaths: new Map([[done.file, { ...A_PATH.front, status: 'ready' }]]),
+      integrationStateFor: () => ({ commit: 'f'.repeat(40), merge: false, readyBehind: true, closureFiles }),
+      journalEntries: [{ path: done.front.id, subject_commit: CANDIDATE, integration_commit: '2'.repeat(40), __file: 'project/log/old.md' }]
+    })
+    const journalFinding = found.find((f) => f.rule === 'journal-entry')
+    const acceptFinding = found.find((f) => f.rule === 'acceptance')
+    assert.equal(journalFinding?.outcome, 'inconclusive', `expected inconclusive journal-entry for closureFiles=${String(closureFiles)}`)
+    assert.equal(acceptFinding?.outcome, 'inconclusive', `expected inconclusive acceptance for closureFiles=${String(closureFiles)}`)
+  }
 })
 
 /* ------------------------------------------------------------------ *

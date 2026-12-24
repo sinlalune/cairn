@@ -44,9 +44,13 @@ mean integrated.
 
 **`done`** — the exact accepted candidate is reachable from the
 [remote](./remote.md) trunk and the integrating trunk unit records
-`resolution: completed`. A branch cannot claim done in advance; the
+`resolution: completed` without altering protected declaration fields or
+anything outside the single path's closure surface, with committed journal
+references matching `C` and (on `pull-request`) the trunk commit that
+integrated `C`. A branch cannot claim done in advance; the
 [integration transport](./integration-transport.md) writes it while landing the
-result, and reachability is verified separately.
+result (plain commit or faithful single-path closure merge on `pull-request`;
+`--no-ff` merge on `manual-git`), and reachability is verified separately.
 
 **`archived`** — terminal and retained. Exactly one resolution: `completed`
 after done, `abandoned` for stopped unintegrated work, `superseded` when another

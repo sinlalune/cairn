@@ -592,14 +592,18 @@ checked, administratively closed and proposed; `done`, it is reachable from
 the remote trunk. A path branch MUST NOT set itself to `done`.
 
 The pull request merges with `cairn-check` as its one required status check on
-the exact commit that lands. The integrating unit — the trunk commit that
-follows the merge, or the `--no-ff` merge itself on `manual-git` — starts from
-the current trunk, contains `C` and its closure unchanged, records
-`status: done` and `resolution: completed`, regenerates the live view, and
-writes one journal entry — one file per integrated outcome. The merged commit is fetched back and
-proved reachable from the remote trunk. Then, from another checkout, the exact
-secondary worktree is removed only if it is Git-clean, never with force, never
-the primary checkout; the path branch stays.
+the exact commit that lands. The integrating unit — a plain trunk commit that follows the merge, a faithful
+2-parent single-path closure merge on `pull-request` (first parent `ready` and
+holding `C`, second parent one non-merge closure commit directly on it,
+identical tree), or the `--no-ff` merge itself on `manual-git` — starts from the current trunk,
+contains `C` and its closure unchanged, records `status: done` and
+`resolution: completed` without altering protected declaration fields or
+anything outside the single path's closure surface, regenerates the live view,
+and writes one journal entry referencing `C` and (on `pull-request`) the trunk
+commit that integrated `C` — one file per integrated outcome. The merged commit is fetched
+back and proved reachable from the remote trunk. Then, from another checkout,
+the exact secondary worktree is removed only if it is Git-clean, never with
+force, never the primary checkout; the path branch stays.
 
 ### The lifecycle is a statement of fact
 
