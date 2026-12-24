@@ -370,12 +370,14 @@ strict-ancestor vs grouped-publication receipt-ref order proofs, duplicate
 in-flight orders, altered/fabricated transcripts, stale/late verdicts,
 self-reviews, unknown statuses, and post-candidate
 product/help/docs/unclassified-metadata edits), delegated integration guards
-(reusing recovery restrictions and review-lifecycle proofs; verifying exact
-candidate, scope digest, `writes:`, unrelated vs overlapping intervening trunk
-changes, missing/inaccessible/unknown-validity proofs, later restrictions,
-`manual-git` revocation replay when a parent preserves an earlier approval, and
-separation of merge from deploy or bundled unauthorized effects before any
-remote side effect), and no active kit changes), and
+(reusing recovery restrictions with shared `merge-to-main`/`merge` vocabulary,
+unresolved-draft history replay with no blanket metadata exemption, fresh
+`fetch --prune` removing stale tracking refs distinct from revocation, and
+review-lifecycle proofs; verifying exact candidate, scope digest, `writes:`,
+unrelated vs overlapping intervening trunk changes, missing/inaccessible/unknown-validity
+proofs, later restrictions, `manual-git` revocation replay when a parent preserves
+an earlier approval, and separation of merge from deploy or bundled unauthorized
+effects before any remote side effect), and no active kit changes), and
 [`cairn-protected-closure.test.mjs`](../../tools/cairn-protected-closure.test.mjs)
 (the pinned `940708e04bc891c158c09d128e4c8c1190fd3921` baseline-vs-candidate
 suite for `CP-CAIRN-020`, covering registration, closure surface/field

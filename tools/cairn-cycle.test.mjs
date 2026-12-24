@@ -1289,6 +1289,33 @@ function readOpeningAndState(dir, id) {
   return { ok: true, trunkRef, branchRef, basePath, opening, state: s }
 }
 
+function readUnresolvedDrafts(dir, branchRef, basePath) {
+  const firstDraftByFile = new Map()
+  for (const { commit, file } of listHistoryEvents(dir, branchRef, `${basePath}/drafts`)) {
+    if (!firstDraftByFile.has(file)) firstDraftByFile.set(file, commit)
+  }
+  const unresolvedDrafts = []
+  for (const [file, firstCommit] of firstDraftByFile) {
+    const orig = readJsonAtRef(dir, firstCommit, file)
+    const cur = readJsonAtRef(dir, branchRef, file)
+    const origId = orig.data?.id ?? file
+    if (!cur.exists) {
+      unresolvedDrafts.push({ id: origId, file, status: 'missing-without-resolution', resolved: false })
+    } else if (orig.error || !isNonBlank(orig.data?.id) || cur.error || cur.data?.id !== orig.data.id) {
+      unresolvedDrafts.push({ id: origId, file, status: 'altered-without-resolution', resolved: false })
+    } else if (cur.data.resolved === true && VALID_DRAFT_DISPOSITIONS.has(cur.data.disposition)) {
+      continue
+    } else {
+      unresolvedDrafts.push({ ...cur.data, file })
+    }
+  }
+  return unresolvedDrafts
+}
+
+function isActionForbidden(forbidden, effect) {
+  return forbidden.has(effect) || (effect === 'merge' && forbidden.has('merge-to-main'))
+}
+
 /**
  * Recovers an interrupted dossier solely from Git remote refs (`origin/main`
  * and `origin/path/<lowercase-id>`). Replays Git history with `--no-renames -c`
@@ -1318,25 +1345,7 @@ function evaluateRecoveredState(dir, id) {
 
   // Drafts: inspect A/M history on origin/path/<id> (`--no-renames -c`).
   // Deleting, renaming, corrupting, or overwriting a provisional draft never resolves it.
-  const firstDraftByFile = new Map()
-  for (const { commit, file } of listHistoryEvents(dir, branchRef, `${basePath}/drafts`)) {
-    if (!firstDraftByFile.has(file)) firstDraftByFile.set(file, commit)
-  }
-  const unresolvedDrafts = []
-  for (const [file, firstCommit] of firstDraftByFile) {
-    const orig = readJsonAtRef(dir, firstCommit, file)
-    const cur = readJsonAtRef(dir, branchRef, file)
-    const origId = orig.data?.id ?? file
-    if (!cur.exists) {
-      unresolvedDrafts.push({ id: origId, file, status: 'missing-without-resolution', resolved: false })
-    } else if (cur.error || (cur.data?.id ?? file) !== origId) {
-      unresolvedDrafts.push({ id: origId, file, status: 'altered-without-resolution', resolved: false })
-    } else if (cur.data.resolved === true && VALID_DRAFT_DISPOSITIONS.has(cur.data.disposition)) {
-      continue
-    } else {
-      unresolvedDrafts.push({ ...cur.data, file })
-    }
-  }
+  const unresolvedDrafts = readUnresolvedDrafts(dir, branchRef, basePath)
 
   // Review freshness on the recovered branch: metadata/draft updates alone do not
   // invalidate review; any product/doc/help edit after s.candidate does.
@@ -2840,8 +2849,8 @@ test('review order-proof variants: strict ancestor vs grouped publication with s
 
 const VALID_DELEGATION_EFFECTS = new Set(['merge', 'deploy', 'release', 'publish-site'])
 
-function remoteTrunkSha(dir) {
-  const out = git(dir, 'ls-remote', 'origin', 'refs/heads/main')
+function remoteRefSha(dir, ref = 'refs/heads/main') {
+  const out = git(dir, 'ls-remote', 'origin', ref)
   return out.split(/\s+/)[0] || null
 }
 
@@ -2874,11 +2883,16 @@ function evaluateDelegatedIntegration(dir, id, { requestedEffects = ['merge'], d
 
   const loaded = readOpeningAndState(dir, id)
   if (!loaded.ok) return baseResult(loaded.reason)
-  const { trunkRef: targetTrunk, basePath, opening, state: s } = loaded
+  const { trunkRef: targetTrunk, branchRef, basePath, opening, state: s } = loaded
 
   const review = evaluateReviewLifecycle(dir, id)
   if (!review.ok || !review.reviewCurrent) {
     return baseResult('review-not-current', { reviewStatus: review.ok ? review.status : review.reason })
+  }
+
+  const unresolvedDrafts = readUnresolvedDrafts(dir, branchRef, basePath)
+  if (unresolvedDrafts.length > 0) {
+    return baseResult('unresolved-draft', { reviewCurrent: true, unresolvedDrafts })
   }
 
   const openingUnchanged = blobShaAt(dir, s.candidate, `${basePath}/opening.json`) === blobShaAt(dir, targetTrunk, `${basePath}/opening.json`)
@@ -2896,7 +2910,7 @@ function evaluateDelegatedIntegration(dir, id, { requestedEffects = ['merge'], d
     return baseResult('inaccessible-evidence', { reviewCurrent: true, unreadable: restrictions.unreadable })
   }
   const forbidden = new Set(restrictions.active.flatMap((r) => r.forbids))
-  if (forbidden.has('*') || forbidden.has('integrate') || requestedEffects.some((e) => forbidden.has(e))) {
+  if (requestedEffects.some((e) => isActionForbidden(forbidden, e))) {
     return baseResult('active-restriction', { reviewCurrent: true, forbiddenActions: [...forbidden].sort() })
   }
 
@@ -2999,8 +3013,8 @@ function evaluateDelegatedIntegration(dir, id, { requestedEffects = ['merge'], d
  */
 function executeDelegatedIntegration(repo, id, opts = {}) {
   const branchRef = `origin/path/${id.toLowerCase()}`
-  git(repo.dir, 'fetch', '-q', 'origin', 'refs/heads/*:refs/remotes/origin/*')
-  const remoteTrunkBefore = remoteTrunkSha(repo.dir)
+  git(repo.dir, 'fetch', '--prune', '-q', 'origin', 'refs/heads/*:refs/remotes/origin/*')
+  const remoteTrunkBefore = remoteRefSha(repo.dir)
   const decision = evaluateDelegatedIntegration(repo.dir, id, opts)
   if (!decision.ok) {
     return {
@@ -3009,7 +3023,7 @@ function executeDelegatedIntegration(repo, id, opts = {}) {
       reason: decision.reason,
       decision,
       remoteTrunkBefore,
-      remoteTrunkAfter: remoteTrunkSha(repo.dir)
+      remoteTrunkAfter: remoteRefSha(repo.dir)
     }
   }
   const effects = decision.requestedEffects
@@ -3031,7 +3045,7 @@ function executeDelegatedIntegration(repo, id, opts = {}) {
     reason: 'authorized',
     decision,
     remoteTrunkBefore,
-    remoteTrunkAfter: remoteTrunkSha(repo.dir)
+    remoteTrunkAfter: remoteRefSha(repo.dir)
   }
 }
 
@@ -3040,7 +3054,7 @@ test('delegated integration: bounded approval, unrelated trunk change, single-va
   const branch = `path/${id.toLowerCase()}`
   const basePath = `project/coding-paths/${id}`
 
-  const setup = (label, { extraCandidateFile = null, omitReview = false } = {}) => {
+  const setup = (label, { extraCandidateFile = null, omitReview = false, writes = ['src/clamp.js', 'docs/modules/application.md'], prepareBranch = null } = {}) => {
     const repo = createRepo(label)
     git(repo.dir, 'init', '-q', '-b', 'main')
     write(repo.dir, 'docs/modules/application.md', '# Application\n\nClamp helper.\n')
@@ -3058,11 +3072,12 @@ test('delegated integration: bounded approval, unrelated trunk change, single-va
       scopeText,
       scopeDigest,
       base: openingBase,
-      writes: ['src/clamp.js', 'docs/modules/application.md']
+      writes
     })
     assert.equal(opened.published, true)
 
     git(repo.dir, 'checkout', '-q', '-b', branch)
+    if (prepareBranch) prepareBranch(repo)
     write(repo.dir, 'src/clamp.js', FIXED_CLAMP_JS)
     const after = runProductTest(repo.dir)
     assert.equal(after.ok, true)
@@ -3162,7 +3177,7 @@ test('delegated integration: bounded approval, unrelated trunk change, single-va
     const ctx = setup(label, setupOpts)
     try {
       mutate(ctx)
-      const trunkBefore = remoteTrunkSha(ctx.repo.dir)
+      const trunkBefore = remoteRefSha(ctx.repo.dir)
       const res = executeDelegatedIntegration(ctx.repo, id, opts)
       assert.equal(res.integrated, false, `${label}: must not integrate`)
       assert.equal(res.deployed, false, `${label}: must not deploy`)
@@ -3265,10 +3280,83 @@ test('delegated integration: bounded approval, unrelated trunk change, single-va
     publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest, authorizedEffects: ['merge'] })
   }, 'unauthorized-effect', { requestedEffects: ['merge', 'deploy'] })
 
+  // Negative 15 (S09): exact S04 R01 vocabulary ['merge-to-main', 'deploy'] blocks requested ['merge'].
+  assertRefusedNoSideEffect('del-neg-r01-vocab', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest, authorizedEffects: ['merge'] })
+    commitTrunk(c.repo, `${basePath}/restrictions/R01.json`, `${JSON.stringify({
+      id: 'R01', issuedBy: 'cycle-owner', forbids: ['merge-to-main', 'deploy']
+    }, null, 2)}\n`, `${id}: R01 hold`)
+  }, 'active-restriction', { requestedEffects: ['merge'] })
+
+  // Negative 16 (S09): remote path branch deleted after approval despite stale tracking ref (absent evidence, distinct from approval-revoked).
+  assertRefusedNoSideEffect('del-neg-deleted-remote-branch', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest, authorizedEffects: ['merge'] })
+    git(c.repo.remote, 'update-ref', '-d', `refs/heads/${branch}`)
+    assert.equal(remoteRefSha(c.repo.dir, `refs/heads/${branch}`), null)
+    assert.ok(git(c.repo.dir, 'rev-parse', `origin/${branch}`))
+  }, 'missing-state-evidence', { requestedEffects: ['merge'] })
+
+  // Negative 17 (S09): unresolved provisional draft explicitly in opening.writes at candidate still blocks integration.
+  assertRefusedNoSideEffect('del-neg-draft-in-scope', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest, authorizedEffects: ['merge'] })
+  }, 'unresolved-draft', { requestedEffects: ['merge'] }, {
+    writes: ['src/clamp.js', 'docs/modules/application.md', `${basePath}/drafts/**`],
+    prepareBranch: (repo) => {
+      write(repo.dir, `${basePath}/drafts/D01.json`, `${JSON.stringify({ id: 'D01', resolved: false }, null, 2)}\n`)
+      repo.commit(`${id}: provisional draft D01`, [`${basePath}/drafts/D01.json`])
+    }
+  })
+
+  // Negative 18 (S09): provisional draft committed/pushed then deleted before candidate under normal scope stays unresolved.
+  assertRefusedNoSideEffect('del-neg-draft-deleted-before-cand', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest, authorizedEffects: ['merge'] })
+  }, 'unresolved-draft', { requestedEffects: ['merge'] }, {
+    prepareBranch: (repo) => {
+      write(repo.dir, `${basePath}/drafts/D01.json`, `${JSON.stringify({ id: 'D01', resolved: false }, null, 2)}\n`)
+      repo.commit(`${id}: provisional draft D01`, [`${basePath}/drafts/D01.json`])
+      repo.push(['-u', 'origin', branch])
+      git(repo.dir, 'rm', '-q', `${basePath}/drafts/D01.json`)
+      git(repo.dir, 'commit', '-qm', `${id}: delete D01 before candidate`)
+      repo.push(['origin', branch])
+    }
+  })
+
+  // Positive control 3 (S09): explicitly resolved draft in scope allows authorized merge.
+  {
+    const { repo, scopeDigest, candidate } = setup('del-pos-draft-resolved', {
+      writes: ['src/clamp.js', 'docs/modules/application.md', `${basePath}/drafts/**`],
+      prepareBranch: (r) => {
+        write(r.dir, `${basePath}/drafts/D01.json`, `${JSON.stringify({ id: 'D01', resolved: false }, null, 2)}\n`)
+        r.commit(`${id}: provisional draft D01`, [`${basePath}/drafts/D01.json`])
+        write(r.dir, `${basePath}/drafts/D01.json`, `${JSON.stringify({ id: 'D01', resolved: true, disposition: 'accepted' }, null, 2)}\n`)
+        r.commit(`${id}: resolve draft D01`, [`${basePath}/drafts/D01.json`])
+      }
+    })
+    try {
+      const delCommit = publishDelegation(repo, { candidate, scopeDigest })
+      const res = executeDelegatedIntegration(repo, id, { requestedEffects: ['merge'] })
+      assert.equal(res.integrated, true)
+      assert.equal(res.deployed, false)
+      assert.equal(res.reason, 'authorized')
+      assert.notEqual(res.remoteTrunkAfter, delCommit)
+    } finally { repo.cleanup() }
+  }
+
+  // Negative 19 (S09): unreadable restriction JSON fails closed as inaccessible-evidence.
+  assertRefusedNoSideEffect('del-neg-unreadable-restriction', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest, authorizedEffects: ['merge'] })
+    commitTrunk(c.repo, `${basePath}/restrictions/R01.json`, '{broken json', `${id}: corrupt restriction`)
+  }, 'inaccessible-evidence', { requestedEffects: ['merge'] })
+
+  // Negative 20 (S09): empty requestedEffects is refused before any side effect.
+  assertRefusedNoSideEffect('del-neg-empty-effects', (c) => {
+    publishDelegation(c.repo, { candidate: c.candidate, scopeDigest: c.scopeDigest, authorizedEffects: ['merge'] })
+  }, 'invalid-requested-effects', { requestedEffects: [] })
+
   t.diagnostic(JSON.stringify({
     delegatedIntegration: {
-      positiveControls: 2,
-      negativeControls: 14,
+      positiveControls: 3,
+      negativeControls: 20,
       actors: 'scripted',
       realHumanPrompts: 'unavailable',
       liveGitHubRulesets: 'unavailable',
