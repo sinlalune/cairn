@@ -345,21 +345,32 @@ const EDIT_INTENTS = {
   'product-edit': ['allowsProductEdits', 'refuse-product-edit', 'authorizesProductEdits']
 }
 
-function parseReviewJson(raw) {
+function parseReviewJson(raw, isReceipt = false) {
   try {
     const parsed = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object') return null
-    if (parsed.status !== 'requested' && parsed.status !== 'cleared') return null
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    if (isReceipt ? parsed.received !== true : (parsed.status !== 'requested' && parsed.status !== 'cleared')) {
+      return null
+    }
     if (typeof parsed.resultDigest !== 'string' || !parsed.resultDigest.trim()) return null
+    if (parsed.requestId !== undefined && (typeof parsed.requestId !== 'string' || !parsed.requestId.trim())) {
+      return null
+    }
     return parsed
   } catch {
     return null
   }
 }
 
+function reviewKey(blob) {
+  return `${blob.requestId ?? ''}\0${blob.resultDigest}`
+}
+
 /**
  * Inspect actual Git blobs (never commit subjects) plus current working-tree
- * review files. Lost request != clearance; truncated/unknown history != absence.
+ * review files using order-independent set difference keyed by `(requestId, resultDigest)`.
+ * Legacy ID-less records key on `('', resultDigest)` and cannot distinguish two
+ * distinct requests on the same digest.
  */
 function readReviewGate(repoDir) {
   const currentDigest = candidateResultDigest(repoDir)
@@ -369,8 +380,9 @@ function readReviewGate(repoDir) {
   const hasReceipt = existsSync(receiptPath)
   const isShallow = git(repoDir, 'rev-parse', '--is-shallow-repository') === 'true'
 
-  const pendingDigests = new Set()
-  const commits = git(repoDir, 'log', '--full-history', '--reverse', '--format=%H', '--', 'project/review-request.json')
+  const requestedKeys = new Set()
+  const clearedKeys = new Set()
+  const commits = git(repoDir, 'log', '--full-history', '--format=%H', '--', 'project/review-request.json')
     .split('\n')
     .filter(Boolean)
 
@@ -379,8 +391,8 @@ function readReviewGate(repoDir) {
     if (!oid) continue
     const blob = parseReviewJson(git(repoDir, 'cat-file', '-p', oid))
     if (!blob) return { action: 'hold-unknown-review-status', resultDigest: currentDigest }
-    if (blob.status === 'requested') pendingDigests.add(blob.resultDigest)
-    else pendingDigests.delete(blob.resultDigest)
+    if (blob.status === 'requested') requestedKeys.add(reviewKey(blob))
+    else clearedKeys.add(reviewKey(blob))
   }
 
   if (hasRequest) {
@@ -394,12 +406,26 @@ function readReviewGate(repoDir) {
     if (review.resultDigest !== currentDigest) {
       return { action: 'candidate-changed-after-review', resultDigest: currentDigest }
     }
-    pendingDigests.delete(review.resultDigest)
+    const key = reviewKey(review)
+    if (review.requestId && !requestedKeys.has(key)) {
+      return { action: 'hold-mismatched-review-clearance', resultDigest: currentDigest }
+    }
+    clearedKeys.add(key)
   } else if (hasReceipt) {
     return { action: 'hold-orphan-review-receipt', resultDigest: currentDigest }
   }
 
-  if (pendingDigests.size > 0) return { action: 'hold-unresolved-review-request', resultDigest: currentDigest }
+  if (hasReceipt) {
+    const receipt = parseReviewJson(readFileSync(receiptPath, 'utf8'), true)
+    if (!receipt) return { action: 'hold-unknown-review-status', resultDigest: currentDigest }
+    if (receipt.requestId && !clearedKeys.has(reviewKey(receipt))) {
+      return { action: 'hold-unresolved-review-request', resultDigest: currentDigest }
+    }
+  }
+
+  if ([...requestedKeys].some((k) => !clearedKeys.has(k))) {
+    return { action: 'hold-unresolved-review-request', resultDigest: currentDigest }
+  }
   if (isShallow) return { action: 'hold-incomplete-review-history', resultDigest: currentDigest }
   return null
 }
@@ -1120,5 +1146,73 @@ test('lost review request, orphan receipt, and truncated history hold edits with
     commitAll(dir, 'chore: malformed blob without digest')
     rmSync(join(dir, 'project', 'review-request.json'))
     assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unknown-review-status')
+  })
+})
+
+test('requestId binds clearance to specific pending request on same resultDigest', () => {
+  withDisposableRepo(({ dir }) => {
+    const standingMandate = { scope: DEFAULT_PROJECT_SCOPE, allowsDocEdits: true, allowsProductEdits: true }
+    writeFile(dir, 'src/calc.js', 'export const add = (a, b) => a + b\n')
+    writeFile(dir, 'project/mandate.json', JSON.stringify(standingMandate))
+    commitAll(dir, 'seed product and standing mandate')
+    const digest = candidateResultDigest(dir)
+
+    // R1 requested -> R1 cleared -> R2 requested (same resultDigest throughout).
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', requestId: 'R1', resultDigest: digest }))
+    commitAll(dir, 'chore: req R1')
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', requestId: 'R1', resultDigest: digest }))
+    const r1ClearedCommit = commitAll(dir, 'chore: clear R1')
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', requestId: 'R2', resultDigest: digest }))
+    writeFile(dir, 'project/review-receipt.json', JSON.stringify({ received: true, requestId: 'R2', resultDigest: digest }))
+    commitAll(dir, 'chore: req R2 with receipt')
+
+    // Restore old R1 clearance via git restore --source=<prior>.
+    rmSync(join(dir, 'project', 'review-request.json'))
+    git(dir, 'restore', `--source=${r1ClearedCommit}`, '--', 'project/review-request.json')
+
+    // Uncommitted restoration must hold both product and guide edits.
+    for (const intent of ['product-edit', 'guide-correction']) {
+      const held = authorizeAction(dir, { request: 'Edit.', interpretation: { intent } })
+      assert.equal(held.standingMandateAllowsEdits, true)
+      assert.equal(held.action, 'hold-unresolved-review-request')
+      assert.equal(held.authorizesEdits, false)
+    }
+
+    // Committed restoration still holds (including fresh clone).
+    commitAll(dir, 'chore: restore prior clearance')
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unresolved-review-request')
+    const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-coord-r1r2-clone-'))
+    try {
+      git(dir, 'clone', dir, cloneDir)
+      assert.equal(authorizeAction(cloneDir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unresolved-review-request')
+    } finally {
+      rmSync(cloneDir, { recursive: true, force: true })
+    }
+
+    // Missing receipt does NOT allow old R1 clearance to clear R2.
+    rmSync(join(dir, 'project', 'review-receipt.json'))
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unresolved-review-request')
+
+    // Mismatched / never-requested clearance ID fails closed.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', requestId: 'R999', resultDigest: digest }))
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-mismatched-review-clearance')
+
+    // Legacy ID-less clearance cannot clear ID-bearing R2.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', resultDigest: digest }))
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unresolved-review-request')
+
+    // Positive control: actual matching R2 clearance resolves R2 and admits edits.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', requestId: 'R2', resultDigest: digest }))
+    const r2Cleared = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(r2Cleared.action, 'product-edit')
+    assert.equal(r2Cleared.authorizesProductEdits, true)
+
+    // Even with R2 cleared, malformed receipts or a receipt naming an uncleared requestId hold.
+    for (const badReceipt of ['{bad json', JSON.stringify({}), JSON.stringify({ received: true, requestId: 'R3' })]) {
+      writeFile(dir, 'project/review-receipt.json', badReceipt)
+      assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unknown-review-status')
+    }
+    writeFile(dir, 'project/review-receipt.json', JSON.stringify({ received: true, requestId: 'R3', resultDigest: digest }))
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unresolved-review-request')
   })
 })
