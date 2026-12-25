@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-022
   route: full
   status: running
-  current_step: S09
+  current_step: S10
   base_commit: d059ec2df87389ee6521a162685bbe9ee27de998
   branch: path/cp-cairn-022
   assigned_writer: cairn-unit
@@ -109,32 +109,33 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-25 (*« Enregistrer 
 - **S06** — complete (`steps/S06.md`): reproduced `S05` deletion false grant on `b467b72`, then added Git-blob-based `readReviewGate` (`--full-history`, `ls-tree`/`cat-file`, `Set`, `parseReviewJson`) holding edits on orphan receipt, unresolved published request (even both deleted), shallow history (even with `cleared` on disk), unknown/malformed blobs, changed candidate, and stale clearance; separated `standingMandateAllowsEdits` from immediate `authorizesEdits` (9/9 pass, `npm test` 414/414 pass); recorded 1 additional owner sequencing choice separately.
 - **S07** — complete (`steps/S07.md`, immutable): reproduced `R1`/`R2` stale-clearance restoration false grant on `d8f466a`, then keyed `readReviewGate` by `(requestId, resultDigest)` with order-independent set difference (`requestedKeys` / `clearedKeys`, no `--reverse`), reused `parseReviewJson(raw, isReceipt)` for receipts, documented legacy ID-less fixture limit, and added Test 10 covering uncommitted/committed restoration, fresh clone, missing receipt, mismatched/ID-less clearances, actual `R2` clearance, malformed receipts, and uncleared `R3` receipt (10/10 pass, `npm test` 415/415 pass); recorded 1 additional owner decision separately.
 - **S08** — complete (`steps/S08.md`, immutable): added single-variable local-method controls `D05`–`D09` in `tools/cairn-coord.test.mjs` (`isDeepStrictEqual` check dedup retaining `keyboard`, `entryResolution` common-guarantee floor for `independent-review`, isolated unavailable local method, real pristine-file update preserving customized and unmanaged skills byte-for-byte with covered vs missing guarantee split, non-installing proposals; 13/13 pass, `npm test` 418/418 pass); documented the contrast with unchanged `tools/cairn.mjs` and the two reproduced `S07` causal-order limits (no `S07` repair); recorded 1 additional owner choice separately.
-- **S09** — complete (`steps/S09.md`): fixed all three `D08` defects in `applyExperimentalUpdate` (proven pristine regular files under `skills/` only with `!isAbsolute(relPath)`, `lstatSync().isFile()`, and `Object.hasOwn(baselineKitHashes, relPath)` checked before reading; project-owned and `skills/../` traversal paths protected; guarantees credited only from currently `resolved` providers via `buildSkillIndex`; 13/13 pass, `npm test` 418/418 pass after last code change); preserved `S07` causal-order blockers; recorded 1 additional owner sequencing choice separately.
+- **S09** — complete (`steps/S09.md`, immutable): fixed all three `D08` defects in `applyExperimentalUpdate` (proven pristine regular files under `skills/` only with `!isAbsolute(relPath)`, `lstatSync().isFile()`, and `Object.hasOwn(baselineKitHashes, relPath)` checked before reading; project-owned and `skills/../` traversal paths protected; guarantees credited only from currently `resolved` providers via `buildSkillIndex`; 13/13 pass, `npm test` 418/418 pass after last code change); preserved `S07` causal-order blockers; recorded 1 additional owner sequencing choice separately.
+- **S10** — complete (`steps/S10.md`): reproduced both `S07` causal-order false grants on `5d2a984`, then replaced unordered set difference in `readReviewGate` with strict Git ancestry (`isStrictAncestor` via `git merge-base --is-ancestor`, originated-blob check over `--format=%H %P`, `requestDirty`-gated `working-only` vs `published` `clearanceSource`, cross-digest `requestId` reuse check across all blobs + working files; 14/14 pass, `npm test` 419/419 pass after last code change); cleared both `S07` causal-order blockers; recorded 1 additional owner sequencing choice separately.
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : e56b0349b6b4e8ed643721a25d96517267b2f9a2
-unit   : 9
+commit : 5d2a984c2376e17925b32707cdfe222d71544be3
+unit   : 10
 base   : d059ec2df87389ee6521a162685bbe9ee27de998
 trunk  : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
 ```
 
 ### Next action
 
-Await owner direction for `S10` (resolve the two reproduced `S07` causal-order limits before relying on `readReviewGate` in delegation, then proceed to bounded delegation/suspension `D10`–`D15`/`C03`–`C06`/`C09` and the multi-step continuation trial). Do not start `S10` or integration without explicit owner direction.
+Await owner direction for `S11` (bounded delegation, single-writer safety, budget stops, and suspension cascades `D10`–`D15`/`C03`–`C06`/`C09`, or the multi-step continuation trial and `tools/soundness.md` synthesis). Do not start `S11` or integration without explicit owner direction.
 
 ### Blockers
 
-- **Deferred `S07` causal-order limits (must be fixed before relying on `readReviewGate` in delegation):** (1) same-`requestId`/same-`resultDigest` clearance committed and deleted **before** the request, and (2) the same clearance committed and deleted on an unrelated sibling branch — when histories are combined, the unordered set difference allows product/doc edits with no causal clearance.
+None (both `S07` causal-order blockers resolved in `S10`).
 
 ### Observed runtime counters
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645`).
 - Runtime-required owner launch after registration: `1` (`S01`).
-- Owner choice of sequencing / design: `8` (`S02` index hardening; `S03` unified resolver and `D01`–`D04`; `S04` separating interpretation and authorization; `S05` blind trials before repair; `S06` review-deletion hold fix; `S07` per-`requestId` clearance binding; `S08` local methods `D05`–`D09`; `S09` `D08` update/provider-credit fixes; tracked separately from launch-only prompts and trial prompts).
+- Owner choice of sequencing / design: `9` (`S02` index hardening; `S03` unified resolver and `D01`–`D04`; `S04` separating interpretation and authorization; `S05` blind trials before repair; `S06` review-deletion hold fix; `S07` per-`requestId` clearance binding; `S08` local methods `D05`–`D09`; `S09` `D08` update/provider-credit fixes; `S10` causal Git ancestry fix; tracked separately from launch-only prompts and trial prompts).
 - Owner prompts during `S05` reader dispatch: `0`.
 - Blind-discovery trial sessions: `6` fresh `gemini-helium` readers (`36` batched responses) + `3` Antigravity startup-only self-inventories (`0/0/9`, self-reports not telemetry).
 - Multi-step continuation trial prompts: `pending`.

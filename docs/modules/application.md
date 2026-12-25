@@ -531,22 +531,21 @@ separates explicitly scripted reader interpretation (`scripted-reader`) from
 deterministic authorization — no keyword classifier, no default-to-edit, literal
 `=== true` + matching `mandate.scope` + resolved required method for edits,
 and `D01` pending review bound to `candidateResultDigest` rather than `HEAD`
-via Git-blob evidence (`readReviewGate`, never commit subjects) using
-order-independent set difference keyed by `(requestId, resultDigest)` —
-holding edits on orphan `project/review-receipt.json`, unresolved published
-`review-request.json` deletions (even with both files removed), stale/mismatched
-or restored prior `requestId` clearances (with or without receipt), shallow
-history, unknown/malformed status, and changed candidate, while preserving
-legitimate never-requested and explicit matching clearance controls and
-distinguishing `standingMandateAllowsEdits` from immediate `authorizesEdits`.
-Legacy ID-less fixtures key on `('', resultDigest)` and cannot distinguish
-two distinct requests on the same digest. Two additional reproduced causal-order
-limits remain unfixed (must be resolved before relying on `readReviewGate` in
-delegation): (1) a same-`requestId`/same-`resultDigest` clearance committed and
-deleted **before** the request, and (2) the same clearance committed and deleted
-on an unrelated sibling branch — when histories are combined, the unordered set
-difference (`requestedKeys \ clearedKeys`) allows product/doc edits with no
-causal clearance. Experimental local-method controls (`D05`–`D09`) cover
+via Git-blob evidence and strict Git ancestry (`readReviewGate`,
+`git merge-base --is-ancestor`, never commit subjects, timestamps, or log
+order) keyed by `(requestId, resultDigest)` — every published `requested`
+commit must have a strictly descendant published `cleared` commit for the same
+key (or a working-tree clearance descending from `HEAD`, reported distinctly
+as `clearanceSource: 'working-only'` vs `'published'`). Reusing a `requestId`
+across different digests returns `hold-ambiguous-review-request`; prior or
+sibling-branch clearances (even merged in), reused `requestId`s after prior
+clearance, orphan `project/review-receipt.json`, unresolved published
+`review-request.json` deletions (even with both files removed), shallow
+history, unknown/malformed status, and changed candidates all hold edits,
+while legitimate never-requested and matching causal-descendant clearance
+controls pass. Legacy ID-less fixtures key on `('', resultDigest)` and cannot
+distinguish two distinct requests on the same digest. Experimental
+local-method controls (`D05`–`D09`) cover
 complementary-check deduplication (same result/conditions only, retaining
 `keyboard`), scoped override refusal when weakening `independent-review`,
 blocking only the affected unavailable local method, byte-for-byte preservation

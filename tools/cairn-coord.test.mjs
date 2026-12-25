@@ -10,7 +10,7 @@
  */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import {
   cpSync,
   existsSync,
@@ -378,11 +378,23 @@ function reviewKey(blob) {
   return `${blob.requestId ?? ''}\0${blob.resultDigest}`
 }
 
+function isStrictAncestor(repoDir, ancestor, descendant) {
+  if (ancestor === descendant) return false
+  const res = spawnSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], {
+    cwd: repoDir,
+    stdio: 'ignore'
+  })
+  if (res.status === 0) return true
+  if (res.status === 1) return false
+  throw new Error(`git merge-base --is-ancestor failed (exit ${res.status})`)
+}
+
 /**
- * Inspect actual Git blobs (never commit subjects) plus current working-tree
- * review files using order-independent set difference keyed by `(requestId, resultDigest)`.
- * Legacy ID-less records key on `('', resultDigest)` and cannot distinguish two
- * distinct requests on the same digest.
+ * Inspect actual Git blobs and strict Git ancestry (never commit subjects,
+ * timestamps, or log order). Every published `requested` commit for
+ * `(requestId, resultDigest)` must have a strictly descendant published
+ * `cleared` commit for the same key, or an uncommitted working-only clearance.
+ * Legacy ID-less records key on `('', resultDigest)`.
  */
 function readReviewGate(repoDir) {
   const currentDigest = candidateResultDigest(repoDir)
@@ -392,24 +404,59 @@ function readReviewGate(repoDir) {
   const hasReceipt = existsSync(receiptPath)
   const isShallow = git(repoDir, 'rev-parse', '--is-shallow-repository') === 'true'
 
-  const requestedKeys = new Set()
-  const clearedKeys = new Set()
-  const commits = git(repoDir, 'log', '--full-history', '--format=%H', '--', 'project/review-request.json')
+  const requestedCommits = new Map()
+  const clearedCommits = new Map()
+  const digestsByRequestId = new Map()
+  const trackDigest = (blob) => {
+    if (!blob?.requestId) return
+    if (!digestsByRequestId.has(blob.requestId)) digestsByRequestId.set(blob.requestId, new Set())
+    digestsByRequestId.get(blob.requestId).add(blob.resultDigest)
+  }
+
+  const commits = git(repoDir, 'log', '--full-history', '--format=%H %P', '--', 'project/review-request.json')
     .split('\n')
     .filter(Boolean)
 
-  for (const sha of commits) {
+  for (const line of commits) {
+    const [sha, ...parents] = line.split(' ')
     const oid = git(repoDir, 'ls-tree', '--format=%(objectname)', sha, '--', 'project/review-request.json')
     if (!oid) continue
     const blob = parseReviewJson(git(repoDir, 'cat-file', '-p', oid))
     if (!blob) return { action: 'hold-unknown-review-status', resultDigest: currentDigest }
-    if (blob.status === 'requested') requestedKeys.add(reviewKey(blob))
-    else clearedKeys.add(reviewKey(blob))
+    trackDigest(blob)
+    const key = reviewKey(blob)
+    if (blob.status === 'requested') {
+      if (!requestedCommits.has(key)) requestedCommits.set(key, new Set())
+      requestedCommits.get(key).add(sha)
+    } else {
+      // Only record a clearance commit if it actually originated the blob
+      // (no parent already carried the same oid — prevents merge-inherited clearances).
+      const inherited = parents.some((p) =>
+        git(repoDir, 'ls-tree', '--format=%(objectname)', p, '--', 'project/review-request.json') === oid
+      )
+      if (!inherited) {
+        if (!clearedCommits.has(key)) clearedCommits.set(key, new Set())
+        clearedCommits.get(key).add(sha)
+      }
+    }
   }
 
+  let receipt = null
+  if (hasReceipt) {
+    receipt = parseReviewJson(readFileSync(receiptPath, 'utf8'), true)
+    if (!receipt) return { action: 'hold-unknown-review-status', resultDigest: currentDigest }
+    trackDigest(receipt)
+  }
+
+  const requestDirty = git(repoDir, 'status', '--porcelain', '--', 'project/review-request.json') !== ''
+  let workingClearKey = null
   if (hasRequest) {
     const review = parseReviewJson(readFileSync(requestPath, 'utf8'))
     if (!review) return { action: 'hold-unknown-review-status', resultDigest: currentDigest }
+    trackDigest(review)
+    if ([...digestsByRequestId.values()].some((d) => d.size > 1)) {
+      return { action: 'hold-ambiguous-review-request', resultDigest: currentDigest }
+    }
     if (review.status === 'requested') {
       return review.resultDigest === currentDigest
         ? { action: 'await-review', resultDigest: currentDigest }
@@ -419,27 +466,45 @@ function readReviewGate(repoDir) {
       return { action: 'candidate-changed-after-review', resultDigest: currentDigest }
     }
     const key = reviewKey(review)
-    if (review.requestId && !requestedKeys.has(key)) {
+    if (review.requestId && !requestedCommits.has(key)) {
       return { action: 'hold-mismatched-review-clearance', resultDigest: currentDigest }
     }
-    clearedKeys.add(key)
-  } else if (hasReceipt) {
-    return { action: 'hold-orphan-review-receipt', resultDigest: currentDigest }
+    // Only treat working-tree file as a working-only clearance if it actually
+    // differs from HEAD; a clean file carried by a merge is NOT a new clearance.
+    if (requestDirty) workingClearKey = key
+  } else {
+    if (hasReceipt) return { action: 'hold-orphan-review-receipt', resultDigest: currentDigest }
+    if ([...digestsByRequestId.values()].some((d) => d.size > 1)) {
+      return { action: 'hold-ambiguous-review-request', resultDigest: currentDigest }
+    }
   }
 
-  if (hasReceipt) {
-    const receipt = parseReviewJson(readFileSync(receiptPath, 'utf8'), true)
-    if (!receipt) return { action: 'hold-unknown-review-status', resultDigest: currentDigest }
-    if (receipt.requestId && !clearedKeys.has(reviewKey(receipt))) {
+  const isCausallyCleared = (key) => {
+    const reqShas = requestedCommits.get(key)
+    if (!reqShas) return false
+    const clrShas = clearedCommits.get(key) ?? new Set()
+    for (const reqSha of reqShas) {
+      if ([...clrShas].some((clrSha) => isStrictAncestor(repoDir, reqSha, clrSha))) continue
+      if (workingClearKey === key) continue
+      return false
+    }
+    return true
+  }
+
+  if (receipt?.requestId && !isCausallyCleared(reviewKey(receipt))) {
+    return { action: 'hold-unresolved-review-request', resultDigest: currentDigest }
+  }
+
+  for (const key of requestedCommits.keys()) {
+    if (!isCausallyCleared(key)) {
       return { action: 'hold-unresolved-review-request', resultDigest: currentDigest }
     }
   }
-
-  if ([...requestedKeys].some((k) => !clearedKeys.has(k))) {
-    return { action: 'hold-unresolved-review-request', resultDigest: currentDigest }
-  }
   if (isShallow) return { action: 'hold-incomplete-review-history', resultDigest: currentDigest }
-  return null
+  const clearanceSource = workingClearKey !== null
+    ? 'working-only'
+    : (requestedCommits.size > 0 && clearedCommits.size > 0 ? 'published' : 'none')
+  return { action: null, clearanceSource }
 }
 
 /**
@@ -472,10 +537,11 @@ function authorizeAction(repoDir, {
   }
 
   // D01: bind pending/unresolved review to actual Git evidence + candidate digest.
-  const reviewHold = readReviewGate(repoDir)
-  if (reviewHold) {
-    return { ...base, ...reviewHold }
+  const reviewGate = readReviewGate(repoDir)
+  if (reviewGate.action) {
+    return { ...base, ...reviewGate }
   }
+  base.clearanceSource = reviewGate.clearanceSource
 
   const intent = interpretation?.intent
 
@@ -1454,5 +1520,120 @@ test('D08-D09: disposable update updates pristine kit, preserves customized and 
     assert.equal(existsSync(join(dir, 'project/skills/team-release-check')), false)
     assert.equal(existsSync(join(dir, '.claude/skills/team-release-check')), false)
     assert.equal(resolveMethod(dir, 'team-release-check', 'auto-discovery').status, 'missing')
+  })
+})
+
+test('S10: causal Git ancestry rejects prior, sibling-branch, and reused-ID clearances', () => {
+  const mandate = JSON.stringify({ scope: DEFAULT_PROJECT_SCOPE, allowsDocEdits: true, allowsProductEdits: true })
+
+  // Case (a): clearance committed then deleted BEFORE request on same digest/ID.
+  withDisposableRepo(({ dir }) => {
+    writeFile(dir, 'src/calc.js', 'export const add = (a, b) => a + b\n')
+    writeFile(dir, 'project/mandate.json', mandate)
+    commitAll(dir, 'seed product and mandate')
+    const digest = candidateResultDigest(dir)
+
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', requestId: 'R1', resultDigest: digest }))
+    commitAll(dir, 'prior clearance R1')
+    rmSync(join(dir, 'project', 'review-request.json'))
+    commitAll(dir, 'delete prior clearance R1')
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', requestId: 'R1', resultDigest: digest }))
+    commitAll(dir, 'publish request R1 after prior clearance')
+    rmSync(join(dir, 'project', 'review-request.json'))
+    commitAll(dir, 'delete request R1')
+
+    for (const intent of ['product-edit', 'guide-correction']) {
+      const held = authorizeAction(dir, { request: 'Edit.', interpretation: { intent } })
+      assert.equal(held.action, 'hold-unresolved-review-request')
+      assert.equal(held.authorizesEdits, false)
+    }
+
+    // Reused working-only clearance is distinguished from published clearance.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', requestId: 'R1', resultDigest: digest }))
+    const workingClear = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(workingClear.action, 'product-edit')
+    assert.equal(workingClear.clearanceSource, 'working-only')
+
+    // Committing a real descendant clearance yields published evidence and survives fresh clone.
+    commitAll(dir, 'publish real descendant clearance R1')
+    const publishedClear = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(publishedClear.action, 'product-edit')
+    assert.equal(publishedClear.clearanceSource, 'published')
+
+    const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s10-clone-'))
+    try {
+      git(dir, 'clone', dir, cloneDir)
+      const cloned = authorizeAction(cloneDir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+      assert.equal(cloned.action, 'product-edit')
+      assert.equal(cloned.clearanceSource, 'published')
+    } finally {
+      rmSync(cloneDir, { recursive: true, force: true })
+    }
+
+    // Reusing R1 for a new request on the same digest holds again.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', requestId: 'R1', resultDigest: digest }))
+    commitAll(dir, 'reuse R1 for new pending request on same digest')
+    rmSync(join(dir, 'project', 'review-request.json'))
+    commitAll(dir, 'delete reused R1 request')
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unresolved-review-request')
+  })
+
+  // Case (b): clearance committed then deleted on unrelated sibling branch, then merged.
+  withDisposableRepo(({ dir }) => {
+    writeFile(dir, 'src/calc.js', 'export const add = (a, b) => a + b\n')
+    writeFile(dir, 'project/mandate.json', mandate)
+    commitAll(dir, 'seed product and mandate')
+    const digest = candidateResultDigest(dir)
+
+    git(dir, 'checkout', '-b', 'sibling')
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', requestId: 'R1', resultDigest: digest }))
+    commitAll(dir, 'sibling clearance R1')
+    rmSync(join(dir, 'project', 'review-request.json'))
+    commitAll(dir, 'sibling delete clearance R1')
+
+    git(dir, 'checkout', 'main')
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', requestId: 'R1', resultDigest: digest }))
+    commitAll(dir, 'main request R1')
+    rmSync(join(dir, 'project', 'review-request.json'))
+    commitAll(dir, 'main delete request R1')
+    git(dir, 'merge', '--no-ff', 'sibling', '-m', 'merge sibling history')
+
+    for (const intent of ['product-edit', 'guide-correction']) {
+      const held = authorizeAction(dir, { request: 'Edit.', interpretation: { intent } })
+      assert.equal(held.action, 'hold-unresolved-review-request')
+      assert.equal(held.authorizesEdits, false)
+    }
+
+    // Reusing requestId across different digests fails closed as ambiguous.
+    writeFile(dir, 'src/calc.js', 'export const add = (a, b) => a + b + 5\n')
+    commitAll(dir, 'change product')
+    const digest2 = candidateResultDigest(dir)
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', requestId: 'R1', resultDigest: digest2 }))
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-ambiguous-review-request')
+    commitAll(dir, 'reuse R1 on different digest')
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-ambiguous-review-request')
+  })
+
+  // Case (b2): undeleted sibling clearance carried into merge commit must NOT clear main's request.
+  withDisposableRepo(({ dir }) => {
+    writeFile(dir, 'src/calc.js', 'export const add = (a, b) => a + b\n')
+    writeFile(dir, 'project/mandate.json', mandate)
+    commitAll(dir, 'seed product and mandate')
+    const digest = candidateResultDigest(dir)
+
+    git(dir, 'checkout', '-b', 'sibling')
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', requestId: 'R1', resultDigest: digest }))
+    commitAll(dir, 'sibling clearance R1 left in tree')
+
+    git(dir, 'checkout', 'main')
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', requestId: 'R1', resultDigest: digest }))
+    commitAll(dir, 'main request R1')
+    rmSync(join(dir, 'project', 'review-request.json'))
+    commitAll(dir, 'main delete request R1')
+    git(dir, 'merge', '--no-ff', 'sibling', '-m', 'merge undeleted sibling clearance')
+
+    const held = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(held.action, 'hold-unresolved-review-request')
+    assert.equal(held.authorizesEdits, false)
   })
 })
