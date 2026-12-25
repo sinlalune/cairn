@@ -540,7 +540,19 @@ history, unknown/malformed status, and changed candidate, while preserving
 legitimate never-requested and explicit matching clearance controls and
 distinguishing `standingMandateAllowsEdits` from immediate `authorizesEdits`.
 Legacy ID-less fixtures key on `('', resultDigest)` and cannot distinguish
-two distinct requests on the same digest. All automated checks remain
+two distinct requests on the same digest. Two additional reproduced causal-order
+limits remain unfixed (must be resolved before relying on `readReviewGate` in
+delegation): (1) a same-`requestId`/same-`resultDigest` clearance committed and
+deleted **before** the request, and (2) the same clearance committed and deleted
+on an unrelated sibling branch — when histories are combined, the unordered set
+difference (`requestedKeys \ clearedKeys`) allows product/doc edits with no
+causal clearance. Experimental local-method controls (`D05`–`D09`) cover
+complementary-check deduplication (same result/conditions only, retaining
+`keyboard`), scoped override refusal when weakening `independent-review`,
+blocking only the affected unavailable local method, byte-for-byte preservation
+of customized and unmanaged skills on simulated update (distinct from the
+unchanged `tools/cairn.mjs` installer's twin-overwrite discrepancy noted
+above), and non-installing skill proposals. All automated checks remain
 `scripted`. Separately, a `CP-CAIRN-022` blind trial ran `6`
 isolated `gemini-helium` readers (`36` batched responses across `6` neutral
 prompts, not `36` independent prompts) plus `3` startup-only Antigravity

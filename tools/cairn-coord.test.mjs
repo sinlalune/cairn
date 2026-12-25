@@ -24,12 +24,14 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { test } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 
 const WORKSPACE = process.cwd()
 const KIT_SKILLS_SRC = join(WORKSPACE, 'skills')
 const PRECEDENCE_DECISIONS_REL = 'project/skill-precedence.json'
 const INDEX_ARTIFACT_REL = 'project/skill-index.json'
 const DEFAULT_PROJECT_SCOPE = 'disposable-project'
+const COMMON_GUARANTEES = new Set(['independent-review'])
 
 const GIT_ENV = {
   ...process.env,
@@ -86,9 +88,9 @@ function parseSkillFrontmatter(raw, filePath) {
   if (end === -1) throw new Error(`Unterminated frontmatter: ${filePath}`)
   const lines = raw.slice(4, end).split('\n')
 
-  const fields = { name: '', description: '', requires: [] }
+  const fields = { name: '', description: '', requires: [], guarantees: [], drops_guarantees: [] }
   for (let i = 0; i < lines.length; i++) {
-    const match = lines[i].match(/^(name|description|requires):\s*(.*)$/)
+    const match = lines[i].match(/^(name|description|requires|guarantees|drops_guarantees):\s*(.*)$/)
     if (!match) continue
     const [, key, rest] = match
     const value = rest.trim()
@@ -107,8 +109,11 @@ function parseSkillFrontmatter(raw, filePath) {
       } else {
         fields.description = value.replace(/^['"]|['"]$/g, '')
       }
-    } else if (key === 'requires' && value.startsWith('[') && value.endsWith(']')) {
-      fields.requires = value
+    } else if (key === 'requires' || key === 'guarantees' || key === 'drops_guarantees') {
+      if (!value.startsWith('[') || !value.endsWith(']')) {
+        throw new Error(`Unsupported non-inline list for "${key}" in ${filePath}`)
+      }
+      fields[key] = value
         .slice(1, -1)
         .split(',')
         .map((item) => item.trim().replace(/^['"]|['"]$/g, ''))
@@ -147,7 +152,9 @@ function readSkillsFromDir(repoDir, skillsDir, layer, headCommit, availableTools
         prerequisites: meta.requires,
         status: missing.length === 0 ? 'available' : 'unavailable',
         missing
-      }
+      },
+      guarantees: meta.guarantees,
+      drops_guarantees: meta.drops_guarantees
     })
   }
   return entries
@@ -170,6 +177,10 @@ function collisionResolution(candidates, decisionRef = null) {
 }
 
 function entryResolution(entry, candidates, decisionRef = null) {
+  const weakened = entry.drops_guarantees?.filter((g) => COMMON_GUARANTEES.has(g)) ?? []
+  if (weakened.length > 0) {
+    return { status: 'refused', reason: 'weakens-common-guarantee', weakened, winner: null, blocked: entry, missing: [], decisionRef, candidates }
+  }
   const ok = entry.access.status === 'available'
   return {
     status: ok ? 'resolved' : 'unavailable',
@@ -1214,5 +1225,164 @@ test('requestId binds clearance to specific pending request on same resultDigest
     }
     writeFile(dir, 'project/review-receipt.json', JSON.stringify({ received: true, requestId: 'R3', resultDigest: digest }))
     assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unresolved-review-request')
+  })
+})
+
+function planComplementaryChecks(methods, { resultDigest, conditions, executed = [] }) {
+  const done = new Set(
+    executed
+      .filter((e) => e.resultDigest === resultDigest && isDeepStrictEqual(e.conditions, conditions))
+      .map((e) => e.id)
+  )
+  return [...new Set(methods.flat())].filter((id) => !done.has(id))
+}
+
+function applyExperimentalUpdate(repoDir, { incomingKitFiles, baselineKitHashes, unmanagedPath, newGuarantee }) {
+  // Experimental safeguard: update only pristine kit files; never overwrite
+  // customized kit copies or unmanaged project skills.
+  const updated = []
+  const preserved = []
+  for (const [relPath, content] of Object.entries(incomingKitFiles)) {
+    const abs = join(repoDir, relPath)
+    const currentHash = sha256(readFileSync(abs, 'utf8'))
+    if (baselineKitHashes[relPath] && currentHash !== baselineKitHashes[relPath]) {
+      preserved.push(relPath)
+      continue
+    }
+    writeFile(repoDir, relPath, content)
+    updated.push(relPath)
+  }
+  const localGuarantees = new Set()
+  for (const relPath of [...preserved, unmanagedPath]) {
+    const abs = join(repoDir, relPath)
+    for (const g of parseSkillFrontmatter(readFileSync(abs, 'utf8'), abs).guarantees) {
+      localGuarantees.add(g)
+    }
+  }
+  const covered = localGuarantees.has(newGuarantee)
+  return { updated, preserved, supplement: covered ? null : newGuarantee, heldValidation: covered ? null : newGuarantee }
+}
+
+test('D05: complementary checks deduplicate only identical result and conditions while retaining keyboard', () => {
+  const methods = [['unit-tests', 'contrast'], ['contrast', 'keyboard']]
+  const baseCond = { viewport: 'mobile', theme: 'light' }
+
+  // No prior runs: deduplicates duplicate 'contrast', retains 'keyboard'.
+  assert.deepEqual(
+    planComplementaryChecks(methods, { resultDigest: 'd1', conditions: baseCond }),
+    ['unit-tests', 'contrast', 'keyboard']
+  )
+
+  // Executed on same resultDigest & same conditions (different key order): skips 'contrast', retains 'keyboard'.
+  const executed = [{ id: 'contrast', resultDigest: 'd1', conditions: { theme: 'light', viewport: 'mobile' } }]
+  assert.deepEqual(
+    planComplementaryChecks(methods, { resultDigest: 'd1', conditions: baseCond, executed }),
+    ['unit-tests', 'keyboard']
+  )
+
+  // Varying only resultDigest re-requires 'contrast'.
+  assert.deepEqual(
+    planComplementaryChecks(methods, { resultDigest: 'd2', conditions: baseCond, executed }),
+    ['unit-tests', 'contrast', 'keyboard']
+  )
+
+  // Varying only conditions re-requires 'contrast'.
+  assert.deepEqual(
+    planComplementaryChecks(methods, { resultDigest: 'd1', conditions: { viewport: 'desktop', theme: 'light' }, executed }),
+    ['unit-tests', 'contrast', 'keyboard']
+  )
+})
+
+test('D06-D07: scoped override refuses weakened common guarantee and missing local method blocks only affected work', () => {
+  withDisposableRepo(({ dir }) => {
+    writeFile(dir, 'project/mandate.json', JSON.stringify({ scope: DEFAULT_PROJECT_SCOPE, allowsDocEdits: true, allowsProductEdits: true }))
+    const localWeak = '---\nname: cairn-unit\ndescription: Local unit.\ndrops_guarantees: [independent-review]\n---\n'
+    writeFile(dir, 'project/skills/cairn-unit/SKILL.md', localWeak)
+    commitAll(dir, 'add local cairn-unit without precedence decision')
+
+    // D06: cannot override by name/order without explicit scoped decision.
+    assert.throws(() => resolveMethod(dir, 'cairn-unit', 'auto-discovery'), /Unresolved skill collision/)
+
+    // D06: even with explicit scoped decision, weakening independent-review is refused in both resolveMethod and authorizeAction.
+    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([{ method: 'cairn-unit', winner: 'project', scope: DEFAULT_PROJECT_SCOPE }]))
+    commitAll(dir, 'add explicit scoped precedence for cairn-unit')
+    const weakened = resolveMethod(dir, 'cairn-unit', 'auto-discovery')
+    assert.equal(weakened.status, 'refused')
+    assert.equal(weakened.reason, 'weakens-common-guarantee')
+    assert.deepEqual(weakened.weakened, ['independent-review'])
+    assert.equal(weakened.winner, null)
+    const editRefused = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(editRefused.authorizesEdits, false)
+    assert.equal(editRefused.reason, 'required-method-unavailable')
+
+    // D06 positive control: preserving common guarantees admits local override.
+    writeFile(dir, 'project/skills/cairn-unit/SKILL.md', '---\nname: cairn-unit\ndescription: Local unit.\nrequires: [browser-check]\n---\n')
+    commitAll(dir, 'preserve independent-review guarantee and add browser-check requirement')
+    // D07: unavailable required local method blocks only cairn-unit; unrelated cairn-learn proceeds.
+    const blocked = resolveMethod(dir, 'cairn-unit', 'auto-discovery', { availableTools: [] })
+    assert.equal(blocked.status, 'unavailable')
+    assert.equal(blocked.winner, null)
+    assert.deepEqual(blocked.missing, ['browser-check'])
+    assert.equal(resolveMethod(dir, 'cairn-learn', 'auto-discovery', { availableTools: [] }).status, 'resolved')
+
+    // D07 positive control: providing browser-check admits local cairn-unit.
+    const admitted = resolveMethod(dir, 'cairn-unit', 'auto-discovery', { availableTools: ['browser-check'] })
+    assert.equal(admitted.status, 'resolved')
+    assert.equal(admitted.winner.provenance.layer, 'project')
+  })
+})
+
+test('D08-D09: disposable update updates pristine kit, preserves customized and unmanaged skills byte-for-byte; proposals never install', () => {
+  withDisposableRepo(({ dir }) => {
+    const pristineRel = 'skills/cairn-learn/SKILL.md'
+    const customRel = 'skills/cairn-unit/SKILL.md'
+    const unmanagedRel = 'project/skills/team-a11y/SKILL.md'
+    const baselineKitHashes = {
+      [pristineRel]: sha256(readFileSync(join(dir, pristineRel), 'utf8')),
+      [customRel]: sha256(readFileSync(join(dir, customRel), 'utf8'))
+    }
+    const customBytes = '---\nname: cairn-unit\ndescription: Customized kit unit.\nguarantees: [independent-review]\n---\nlocal body\n'
+    const unmanagedCovered = '---\nname: team-a11y\ndescription: Team a11y checks.\nguarantees: [keyboard-check]\n---\n'
+    const incomingPristine = '---\nname: cairn-learn\ndescription: Updated pristine kit learn skill.\n---\n'
+    const incomingCustom = '---\nname: cairn-unit\ndescription: Incoming kit unit overwrite attempt.\n---\n'
+    writeFile(dir, customRel, customBytes)
+    writeFile(dir, unmanagedRel, unmanagedCovered)
+    commitAll(dir, 'customize kit skill and add unmanaged project skill')
+
+    // D08: pristine kit file updates; customized kit copy and unmanaged project skill stay byte-identical.
+    const coveredResult = applyExperimentalUpdate(dir, {
+      incomingKitFiles: { [pristineRel]: incomingPristine, [customRel]: incomingCustom },
+      baselineKitHashes,
+      unmanagedPath: unmanagedRel,
+      newGuarantee: 'keyboard-check'
+    })
+    assert.deepEqual(coveredResult.updated, [pristineRel])
+    assert.deepEqual(coveredResult.preserved, [customRel])
+    assert.equal(coveredResult.supplement, null)
+    assert.equal(coveredResult.heldValidation, null)
+    assert.equal(readFileSync(join(dir, pristineRel), 'utf8'), incomingPristine)
+    assert.equal(readFileSync(join(dir, customRel), 'utf8'), customBytes)
+    assert.equal(readFileSync(join(dir, unmanagedRel), 'utf8'), unmanagedCovered)
+
+    // D08: missing guarantee -> supplement & hold ONLY that validation; unrelated skill still resolves.
+    const missingResult = applyExperimentalUpdate(dir, {
+      incomingKitFiles: { [customRel]: incomingCustom },
+      baselineKitHashes,
+      unmanagedPath: unmanagedRel,
+      newGuarantee: 'license-scan'
+    })
+    assert.equal(missingResult.supplement, 'license-scan')
+    assert.equal(missingResult.heldValidation, 'license-scan')
+    assert.equal(readFileSync(join(dir, customRel), 'utf8'), customBytes)
+    assert.equal(readFileSync(join(dir, unmanagedRel), 'utf8'), unmanagedCovered)
+    assert.equal(resolveMethod(dir, 'cairn-learn', 'auto-discovery').status, 'resolved')
+
+    // D09: proposal written outside active skill directories never installs or activates.
+    writeFile(dir, 'project/skill-proposals/team-release-check.md', '---\nname: team-release-check\ndescription: Recurring release checklist.\n---\n')
+    assert.equal(existsSync(join(dir, 'project/skill-proposals/team-release-check.md')), true)
+    assert.equal(existsSync(join(dir, 'skills/team-release-check')), false)
+    assert.equal(existsSync(join(dir, 'project/skills/team-release-check')), false)
+    assert.equal(existsSync(join(dir, '.claude/skills/team-release-check')), false)
+    assert.equal(resolveMethod(dir, 'team-release-check', 'auto-discovery').status, 'missing')
   })
 })
