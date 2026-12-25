@@ -7,14 +7,14 @@ timestamp: 2026-12-24T00:00:00Z
 cairn:
   id: CP-CAIRN-021
   route: full
-  status: ready
+  status: done
   current_step: S14
   base_commit: 42be70f01e0e7a15440a9d341685131d94013566
   branch: path/cp-cairn-021
   assigned_writer: cairn-unit
   depends_on: []
   subject_commit: 23cc2a106da9488ef4908909cd069905e61804f9
-  resolution: null
+  resolution: completed
   writes:
     - tools/cairn-pilot.mjs
     - tools/cairn-pilot.test.mjs
