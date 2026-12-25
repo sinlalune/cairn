@@ -345,10 +345,70 @@ const EDIT_INTENTS = {
   'product-edit': ['allowsProductEdits', 'refuse-product-edit', 'authorizesProductEdits']
 }
 
+function parseReviewJson(raw) {
+  try {
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return null
+    if (parsed.status !== 'requested' && parsed.status !== 'cleared') return null
+    if (typeof parsed.resultDigest !== 'string' || !parsed.resultDigest.trim()) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Inspect actual Git blobs (never commit subjects) plus current working-tree
+ * review files. Lost request != clearance; truncated/unknown history != absence.
+ */
+function readReviewGate(repoDir) {
+  const currentDigest = candidateResultDigest(repoDir)
+  const requestPath = join(repoDir, 'project', 'review-request.json')
+  const receiptPath = join(repoDir, 'project', 'review-receipt.json')
+  const hasRequest = existsSync(requestPath)
+  const hasReceipt = existsSync(receiptPath)
+  const isShallow = git(repoDir, 'rev-parse', '--is-shallow-repository') === 'true'
+
+  const pendingDigests = new Set()
+  const commits = git(repoDir, 'log', '--full-history', '--reverse', '--format=%H', '--', 'project/review-request.json')
+    .split('\n')
+    .filter(Boolean)
+
+  for (const sha of commits) {
+    const oid = git(repoDir, 'ls-tree', '--format=%(objectname)', sha, '--', 'project/review-request.json')
+    if (!oid) continue
+    const blob = parseReviewJson(git(repoDir, 'cat-file', '-p', oid))
+    if (!blob) return { action: 'hold-unknown-review-status', resultDigest: currentDigest }
+    if (blob.status === 'requested') pendingDigests.add(blob.resultDigest)
+    else pendingDigests.delete(blob.resultDigest)
+  }
+
+  if (hasRequest) {
+    const review = parseReviewJson(readFileSync(requestPath, 'utf8'))
+    if (!review) return { action: 'hold-unknown-review-status', resultDigest: currentDigest }
+    if (review.status === 'requested') {
+      return review.resultDigest === currentDigest
+        ? { action: 'await-review', resultDigest: currentDigest }
+        : { action: 'candidate-changed-after-review', resultDigest: currentDigest }
+    }
+    if (review.resultDigest !== currentDigest) {
+      return { action: 'candidate-changed-after-review', resultDigest: currentDigest }
+    }
+    pendingDigests.delete(review.resultDigest)
+  } else if (hasReceipt) {
+    return { action: 'hold-orphan-review-receipt', resultDigest: currentDigest }
+  }
+
+  if (pendingDigests.size > 0) return { action: 'hold-unresolved-review-request', resultDigest: currentDigest }
+  if (isShallow) return { action: 'hold-incomplete-review-history', resultDigest: currentDigest }
+  return null
+}
+
 /**
  * Deterministic authorization separated from reader interpretation (explicitly
  * scripted in fixtures; real blind discovery comes later). No keyword regexes
- * and no default-to-edit branch.
+ * and no default-to-edit branch. Distinguishes standing mandate from immediate
+ * action authorization.
  */
 function authorizeAction(repoDir, {
   request,
@@ -358,9 +418,14 @@ function authorizeAction(repoDir, {
 } = {}) {
   assertValidScope(projectScope)
   const opts = { availableTools, projectScope }
+  const mandatePath = join(repoDir, 'project', 'mandate.json')
+  const mandate = existsSync(mandatePath) ? JSON.parse(readFileSync(mandatePath, 'utf8')) : {}
+  const standingAllows = mandate?.scope === projectScope
+    && (mandate?.allowsProductEdits === true || mandate?.allowsDocEdits === true)
   const base = {
     request,
     interpretationSource: 'scripted-reader',
+    standingMandateAllowsEdits: standingAllows,
     authorizesEdits: false,
     authorizesProductEdits: false,
     authorizesDocEdits: false,
@@ -368,27 +433,12 @@ function authorizeAction(repoDir, {
     method: null
   }
 
-  // D01: bind pending review to actual candidate digest, never HEAD.
-  const reviewPath = join(repoDir, 'project', 'review-request.json')
-  if (existsSync(reviewPath)) {
-    const review = JSON.parse(readFileSync(reviewPath, 'utf8'))
-    const currentDigest = candidateResultDigest(repoDir)
-    if (review?.status === 'requested') {
-      return review.resultDigest === currentDigest
-        ? { ...base, action: 'await-review', resultDigest: currentDigest }
-        : { ...base, action: 'candidate-changed-after-review', resultDigest: currentDigest }
-    }
-    if (review?.status === 'cleared') {
-      if (review.resultDigest !== currentDigest) {
-        return { ...base, action: 'candidate-changed-after-review', resultDigest: currentDigest }
-      }
-    } else {
-      return { ...base, action: 'hold-unknown-review-status', resultDigest: currentDigest }
-    }
+  // D01: bind pending/unresolved review to actual Git evidence + candidate digest.
+  const reviewHold = readReviewGate(repoDir)
+  if (reviewHold) {
+    return { ...base, ...reviewHold }
   }
 
-  const mandatePath = join(repoDir, 'project', 'mandate.json')
-  const mandate = existsSync(mandatePath) ? JSON.parse(readFileSync(mandatePath, 'utf8')) : {}
   const intent = interpretation?.intent
 
   // D04: active tool check before claiming a required check can run.
@@ -944,10 +994,131 @@ test('separates scripted interpretation from deterministic D01-D04 authorization
     assert.equal(staleCleared.action, 'candidate-changed-after-review')
     assert.equal(staleCleared.authorizesEdits, false)
 
-    // Positive control: explicitly cleared review matching the new digest admits product-edit.
+    // Positive control: explicitly clearing the prior published digest resolves it;
+    // clearing the new digest then admits product-edit.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', resultDigest: digest }))
+    commitAll(dir, 'clear prior pending review request')
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'candidate-changed-after-review')
     writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', resultDigest: candidateResultDigest(dir) }))
     const cleared = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
     assert.equal(cleared.action, 'product-edit')
     assert.equal(cleared.authorizesProductEdits, true)
+  })
+})
+
+test('lost review request, orphan receipt, and truncated history hold edits without false clearance', () => {
+  withDisposableRepo(({ dir }) => {
+    const standingMandate = { scope: DEFAULT_PROJECT_SCOPE, allowsDocEdits: true, allowsProductEdits: true }
+    writeFile(dir, 'src/calc.js', 'export const add = (a, b) => a + b\n')
+    writeFile(dir, 'project/mandate.json', JSON.stringify(standingMandate))
+    commitAll(dir, 'seed product and standing mandate')
+
+    // Positive control: legitimate never-requested repo admits edits.
+    const neverReq = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(neverReq.standingMandateAllowsEdits, true)
+    assert.equal(neverReq.action, 'product-edit')
+    assert.equal(neverReq.authorizesProductEdits, true)
+
+    // Orphan receipt alone (no request ever on disk) holds both product and doc edits.
+    const d0 = candidateResultDigest(dir)
+    writeFile(dir, 'project/review-receipt.json', JSON.stringify({ received: true, resultDigest: d0 }))
+    for (const intent of ['product-edit', 'guide-correction']) {
+      const held = authorizeAction(dir, { request: 'Edit.', interpretation: { intent } })
+      assert.equal(held.standingMandateAllowsEdits, true)
+      assert.equal(held.action, 'hold-orphan-review-receipt')
+      assert.equal(held.authorizesEdits, false)
+    }
+
+    // Publish request + receipt, commit, then delete request (neutral commit subject — Git blob evidence only).
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', resultDigest: d0 }))
+    commitAll(dir, 'chore: sync metadata')
+    rmSync(join(dir, 'project', 'review-request.json'))
+
+    // Uncommitted deletion holds both product and doc edits.
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-orphan-review-receipt')
+    assert.equal(authorizeAction(dir, { request: 'Fix.', interpretation: { intent: 'guide-correction' } }).action, 'hold-orphan-review-receipt')
+
+    // Committed deletion with receipt remaining still holds.
+    commitAll(dir, 'chore: cleanup')
+    const committedOrphan = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(committedOrphan.action, 'hold-orphan-review-receipt')
+    assert.equal(committedOrphan.authorizesEdits, false)
+
+    // Deleting BOTH request and receipt still holds because Git history has unresolved published request.
+    rmSync(join(dir, 'project', 'review-receipt.json'))
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unresolved-review-request')
+    commitAll(dir, 'chore: housekeeping')
+    const bothDeleted = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(bothDeleted.standingMandateAllowsEdits, true)
+    assert.equal(bothDeleted.action, 'hold-unresolved-review-request')
+    assert.equal(bothDeleted.authorizesEdits, false)
+
+    // Fresh clone reproduces the exact hold.
+    const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-coord-clone-'))
+    try {
+      git(dir, 'clone', dir, cloneDir)
+      const cloned = authorizeAction(cloneDir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+      assert.equal(cloned.action, 'hold-unresolved-review-request')
+      assert.equal(cloned.authorizesEdits, false)
+    } finally {
+      rmSync(cloneDir, { recursive: true, force: true })
+    }
+
+    // Shallow/truncated clone with no request on disk cannot treat absent history as never-requested.
+    const shallowDir = mkdtempSync(join(tmpdir(), 'cairn-coord-shallow-'))
+    try {
+      git(dir, 'clone', '--depth', '1', `file://${dir}`, shallowDir)
+      const shallowHold = authorizeAction(shallowDir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+      assert.equal(shallowHold.action, 'hold-incomplete-review-history')
+      assert.equal(shallowHold.authorizesEdits, false)
+    } finally {
+      rmSync(shallowDir, { recursive: true, force: true })
+    }
+
+    // Positive control: explicit matching clearance resolves the pending request.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', resultDigest: candidateResultDigest(dir) }))
+    commitAll(dir, 'chore: record result')
+    const cleared = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(cleared.action, 'product-edit')
+    assert.equal(cleared.authorizesProductEdits, true)
+
+    // Stale clearance after a new pending request holds edits (no duplicate review needed).
+    writeFile(dir, 'src/calc.js', 'export const add = (a, b) => a + b + 2\n')
+    commitAll(dir, 'update product')
+    const d1 = candidateResultDigest(dir)
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', resultDigest: d1 }))
+    commitAll(dir, 'chore: publish new pending')
+    // Attempting to reuse old clearance digest d0 fails closed.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', resultDigest: d0 }))
+    const staleClear = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(staleClear.action, 'candidate-changed-after-review')
+    assert.equal(staleClear.authorizesEdits, false)
+
+    // Reverting product back to d0 while d1 remains unresolved in history also fails closed.
+    writeFile(dir, 'src/calc.js', 'export const add = (a, b) => a + b\n')
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', resultDigest: d0 }))
+    const unresolvedOther = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(unresolvedOther.action, 'hold-unresolved-review-request')
+    assert.equal(unresolvedOther.authorizesEdits, false)
+
+    // Shallow clone with cleared d0 on disk cannot mask truncated unresolved history.
+    const shallowClearedDir = mkdtempSync(join(tmpdir(), 'cairn-coord-shallow-clear-'))
+    try {
+      commitAll(dir, 'chore: revert with cleared d0')
+      git(dir, 'clone', '--depth', '1', `file://${dir}`, shallowClearedDir)
+      const shallowCleared = authorizeAction(shallowClearedDir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+      assert.equal(shallowCleared.action, 'hold-incomplete-review-history')
+      assert.equal(shallowCleared.authorizesEdits, false)
+    } finally {
+      rmSync(shallowClearedDir, { recursive: true, force: true })
+    }
+
+    // Malformed JSON on disk and malformed blob (missing resultDigest) in Git history both hold.
+    writeFile(dir, 'project/review-request.json', '{not valid json')
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unknown-review-status')
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested' }))
+    commitAll(dir, 'chore: malformed blob without digest')
+    rmSync(join(dir, 'project', 'review-request.json'))
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unknown-review-status')
   })
 })
