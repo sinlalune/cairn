@@ -29,6 +29,7 @@ const WORKSPACE = process.cwd()
 const KIT_SKILLS_SRC = join(WORKSPACE, 'skills')
 const PRECEDENCE_DECISIONS_REL = 'project/skill-precedence.json'
 const INDEX_ARTIFACT_REL = 'project/skill-index.json'
+const DEFAULT_PROJECT_SCOPE = 'disposable-project'
 
 const GIT_ENV = {
   ...process.env,
@@ -164,7 +165,30 @@ function loadRepoPrecedenceDecisions(repoDir) {
  * Build one shared index directly from repository-local `SKILL.md` files.
  * Deliberately never reads `$HOME`, `$XDG_CONFIG_HOME`, or personal configs.
  */
-function buildSkillIndex(repoDir, { availableTools = [] } = {}) {
+function collisionResolution(candidates, decisionRef = null) {
+  return { status: 'collision', winner: null, blocked: null, missing: [], decisionRef, candidates }
+}
+
+function entryResolution(entry, candidates, decisionRef = null) {
+  const ok = entry.access.status === 'available'
+  return {
+    status: ok ? 'resolved' : 'unavailable',
+    winner: ok ? entry : null,
+    blocked: ok ? null : entry,
+    missing: ok ? [] : entry.access.missing,
+    decisionRef,
+    candidates
+  }
+}
+
+function assertValidScope(projectScope) {
+  if (typeof projectScope !== 'string' || !projectScope.trim()) {
+    throw new Error('Invalid projectScope: non-empty scope required')
+  }
+}
+
+function buildSkillIndex(repoDir, { availableTools = [], projectScope = DEFAULT_PROJECT_SCOPE } = {}) {
+  assertValidScope(projectScope)
   const tools = new Set(availableTools)
   const headCommit = git(repoDir, 'rev-parse', 'HEAD')
   const entries = [
@@ -179,54 +203,66 @@ function buildSkillIndex(repoDir, { availableTools = [] } = {}) {
     byName.get(entry.name).push(entry)
   }
 
+  const allNames = new Set(byName.keys())
+  for (const d of decisions) {
+    if (d.method && d.scope === projectScope) allNames.add(d.method)
+  }
+
   const resolutions = {}
-  for (const [name, candidates] of byName.entries()) {
-    if (candidates.length === 1) {
-      resolutions[name] = {
-        status: candidates[0].access.status === 'available' ? 'resolved' : 'unavailable',
-        winner: candidates[0].access.status === 'available' ? candidates[0] : null,
-        blocked: candidates[0].access.status === 'available' ? null : candidates[0],
-        decisionRef: null,
-        candidates
-      }
+  for (const name of allNames) {
+    const candidates = byName.get(name) ?? []
+    const applicable = decisions.filter((d) => d.method === name && d.scope === projectScope)
+
+    // Evaluate applicable precedence BEFORE single-candidate shortcut so deleting
+    // a required project SKILL.md (with or without kit counterpart) never falls back.
+    if (applicable.length === 0) {
+      resolutions[name] = candidates.length === 1
+        ? entryResolution(candidates[0], candidates)
+        : collisionResolution(candidates)
       continue
     }
 
-    const explicit = decisions.filter(
-      (d) => d.method === name && typeof d.scope === 'string' && d.scope.trim().length > 0
-    )
-    if (explicit.length !== 1) {
-      resolutions[name] = { status: 'collision', winner: null, blocked: null, decisionRef: null, candidates }
+    if (applicable.length !== 1) {
+      resolutions[name] = collisionResolution(candidates)
       continue
     }
 
-    const matches = candidates.filter((c) => c.provenance.layer === explicit[0].winner)
-    if (matches.length !== 1) {
-      // Refuses unknown winner and same-layer duplicate ambiguity (no alphabetical winner).
+    const decision = applicable[0]
+    if (decision.winner !== 'kit' && decision.winner !== 'project') {
+      resolutions[name] = collisionResolution(candidates, decision.decisionRef)
+      continue
+    }
+
+    const matches = candidates.filter((c) => c.provenance.layer === decision.winner)
+    if (matches.length === 0) {
       resolutions[name] = {
-        status: 'collision',
+        status: 'unavailable',
         winner: null,
         blocked: null,
-        decisionRef: explicit[0].decisionRef,
+        missing: [`preferred-layer:${decision.winner}`],
+        decisionRef: decision.decisionRef,
         candidates
       }
       continue
     }
-
-    const match = matches[0]
-    resolutions[name] = {
-      status: match.access.status === 'available' ? 'resolved' : 'unavailable',
-      winner: match.access.status === 'available' ? match : null,
-      blocked: match.access.status === 'available' ? null : match,
-      decisionRef: explicit[0].decisionRef,
-      candidates
+    if (matches.length > 1) {
+      // Refuses same-layer duplicate ambiguity (no alphabetical winner).
+      resolutions[name] = collisionResolution(candidates, decision.decisionRef)
+      continue
     }
+
+    resolutions[name] = entryResolution(matches[0], candidates, decision.decisionRef)
   }
 
   return { discoveryMode: 'scripted-lookup', blindTrial: 'pending-later-unit', entries, resolutions }
 }
 
-function resolveFromIndex(index, name, surface) {
+function unavailableResult(surface, discoveryMode, blocked, missing, decisionRef) {
+  return { status: 'unavailable', surface, discoveryMode, winner: null, blocked, missing, decisionRef }
+}
+
+function resolveFromIndex(index, name, surface, { availableTools = [], projectScope = DEFAULT_PROJECT_SCOPE, repoDir = null } = {}) {
+  assertValidScope(projectScope)
   const resolution = index.resolutions[name]
   if (!resolution) {
     return { status: 'missing', surface, discoveryMode: index.discoveryMode, winner: null }
@@ -234,33 +270,61 @@ function resolveFromIndex(index, name, surface) {
   if (resolution.status === 'collision') {
     throw new Error(`Unresolved skill collision for "${name}": explicit repo precedence required`)
   }
-  if (resolution.status === 'unavailable') {
-    return {
-      status: 'unavailable',
-      surface,
-      discoveryMode: index.discoveryMode,
-      winner: null,
-      blocked: resolution.blocked,
-      missing: resolution.blocked.access.missing
+
+  // Always re-verify current repo precedence on serialized index reads so stale
+  // index state cannot authorize after skill-precedence.json changes or appears.
+  const entry = resolution.winner ?? resolution.blocked
+  if (repoDir !== null) {
+    const applicable = loadRepoPrecedenceDecisions(repoDir).filter((d) => d.method === name && d.scope === projectScope)
+    if (applicable.length === 0) {
+      if (resolution.decisionRef || resolution.candidates.length > 1) {
+        if (resolution.candidates.length === 0) {
+          return { status: 'missing', surface, discoveryMode: index.discoveryMode, winner: null }
+        }
+        throw new Error(`Unresolved skill collision for "${name}": explicit repo precedence required`)
+      }
+    } else if (applicable.length !== 1 || (applicable[0].winner !== 'kit' && applicable[0].winner !== 'project')) {
+      throw new Error(`Unresolved skill collision for "${name}": explicit repo precedence required`)
+    } else if (entry && applicable[0].winner !== entry.provenance.layer) {
+      throw new Error(`Unresolved skill collision for "${name}": explicit repo precedence required`)
+    } else if (!entry && resolution.missing?.[0] && resolution.missing[0] !== `preferred-layer:${applicable[0].winner}`) {
+      throw new Error(`Unresolved skill collision for "${name}": explicit repo precedence required`)
     }
   }
+
+  if (!entry) {
+    return unavailableResult(surface, index.discoveryMode, null, resolution.missing ?? [], resolution.decisionRef)
+  }
+
+  if (repoDir !== null && !existsSync(join(repoDir, entry.provenance.path))) {
+    return resolution.decisionRef
+      ? unavailableResult(surface, index.discoveryMode, entry, [`preferred-layer:${entry.provenance.layer}`], resolution.decisionRef)
+      : { status: 'missing', surface, discoveryMode: index.discoveryMode, winner: null }
+  }
+
+  const tools = new Set(availableTools)
+  const missing = entry.access.prerequisites.filter((tool) => !tools.has(tool))
+  if (missing.length > 0) {
+    return unavailableResult(surface, index.discoveryMode, entry, missing, resolution.decisionRef)
+  }
+
   return {
     status: 'resolved',
     surface,
     discoveryMode: index.discoveryMode,
-    winner: resolution.winner,
+    winner: entry,
     decisionRef: resolution.decisionRef
   }
 }
 
-function lookupFromRepositoryIndex(repoDir, name) {
+function lookupFromRepositoryIndex(repoDir, name, opts = {}) {
   const serialized = JSON.parse(readFileSync(join(repoDir, INDEX_ARTIFACT_REL), 'utf8'))
-  return resolveFromIndex(serialized, name, 'repository-index')
+  return resolveFromIndex(serialized, name, 'repository-index', { ...opts, repoDir })
 }
 
-function lookupFromAutoDiscovery(repoDir, name, opts) {
+function lookupFromAutoDiscovery(repoDir, name, opts = {}) {
   const liveIndex = buildSkillIndex(repoDir, opts)
-  return resolveFromIndex(liveIndex, name, 'auto-discovery')
+  return resolveFromIndex(liveIndex, name, 'auto-discovery', opts)
 }
 
 function withEnvOverride(key, value, fn) {
@@ -349,28 +413,40 @@ test('name collision refuses implicit winner across unscoped, duplicate, unknown
       /Unresolved skill collision/
     )
 
-    // 2. Blank scope
+    // 2. Blank decision scope and blank caller projectScope
     writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([{ method: 'cairn-unit', winner: 'project', scope: '   ' }]))
     assert.throws(() => lookupFromAutoDiscovery(dir, 'cairn-unit'), /Unresolved skill collision/)
+    assert.throws(() => lookupFromAutoDiscovery(dir, 'cairn-unit', { projectScope: '   ' }), /Invalid projectScope/)
 
-    // 3. Duplicate conflicting decisions
+    // 3. Non-applicable scope ('different-project') on stale valid index and regenerated index
+    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([{ method: 'cairn-unit', winner: 'project', scope: DEFAULT_PROJECT_SCOPE }]))
+    writeFile(dir, INDEX_ARTIFACT_REL, JSON.stringify(buildSkillIndex(dir), null, 2))
+    assert.equal(lookupFromRepositoryIndex(dir, 'cairn-unit').status, 'resolved')
+
+    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([{ method: 'cairn-unit', winner: 'project', scope: 'different-project' }]))
+    assert.throws(() => lookupFromRepositoryIndex(dir, 'cairn-unit'), /Unresolved skill collision/)
+    assert.throws(() => lookupFromAutoDiscovery(dir, 'cairn-unit'), /Unresolved skill collision/)
+    writeFile(dir, INDEX_ARTIFACT_REL, JSON.stringify(buildSkillIndex(dir), null, 2))
+    assert.throws(() => lookupFromRepositoryIndex(dir, 'cairn-unit'), /Unresolved skill collision/)
+
+    // 4. Duplicate conflicting decisions
     writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([
-      { method: 'cairn-unit', winner: 'project', scope: 'repo' },
-      { method: 'cairn-unit', winner: 'kit', scope: 'repo' }
+      { method: 'cairn-unit', winner: 'project', scope: DEFAULT_PROJECT_SCOPE },
+      { method: 'cairn-unit', winner: 'kit', scope: DEFAULT_PROJECT_SCOPE }
     ]))
     assert.throws(() => lookupFromAutoDiscovery(dir, 'cairn-unit'), /Unresolved skill collision/)
 
-    // 4. Unknown winner layer
-    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([{ method: 'cairn-unit', winner: 'personal', scope: 'repo' }]))
+    // 5. Unknown winner layer
+    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([{ method: 'cairn-unit', winner: 'personal', scope: DEFAULT_PROJECT_SCOPE }]))
     assert.throws(() => lookupFromAutoDiscovery(dir, 'cairn-unit'), /Unresolved skill collision/)
 
-    // 5. Same-layer duplicate folders declaring same name
+    // 6. Same-layer duplicate folders declaring same name
     writeFile(
       dir,
       'project/skills/cairn-unit-alt/SKILL.md',
       '---\nname: cairn-unit\ndescription: Second colliding project skill.\n---\n'
     )
-    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([{ method: 'cairn-unit', winner: 'project', scope: 'repo' }]))
+    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([{ method: 'cairn-unit', winner: 'project', scope: DEFAULT_PROJECT_SCOPE }]))
     assert.throws(() => lookupFromAutoDiscovery(dir, 'cairn-unit'), /Unresolved skill collision/)
 
     // Removing the same-layer duplicate admits the single explicit scoped winner.
@@ -402,6 +478,19 @@ test('unavailable preferred method refuses without fallback to kit or auto-insta
     )
     commitAll(dir, 'prefer project cairn-unit requiring browser-check')
 
+    // Serialize while browser-check is available (positive control on both surfaces).
+    writeFile(dir, INDEX_ARTIFACT_REL, JSON.stringify(buildSkillIndex(dir, { availableTools: ['browser-check'] }), null, 2))
+    commitAll(dir, 'serialize index with browser-check available')
+    assert.equal(lookupFromRepositoryIndex(dir, 'cairn-unit', { availableTools: ['browser-check'] }).status, 'resolved')
+    assert.equal(lookupFromAutoDiscovery(dir, 'cairn-unit', { availableTools: ['browser-check'] }).status, 'resolved')
+
+    // Removing browser-check blocks BOTH stale serialized index and live auto-discovery.
+    const staleUnavailable = lookupFromRepositoryIndex(dir, 'cairn-unit', { availableTools: [] })
+    assert.equal(staleUnavailable.status, 'unavailable')
+    assert.equal(staleUnavailable.winner, null)
+    assert.equal(staleUnavailable.blocked.provenance.layer, 'project')
+    assert.deepEqual(staleUnavailable.missing, ['browser-check'])
+
     const unavailable = lookupFromAutoDiscovery(dir, 'cairn-unit', { availableTools: [] })
     assert.equal(unavailable.status, 'unavailable')
     assert.equal(unavailable.winner, null)
@@ -415,10 +504,84 @@ test('unavailable preferred method refuses without fallback to kit or auto-insta
     assert.equal(existsSync(join(dir, '.claude', 'skills')), false)
     assert.equal(git(dir, 'status', '--porcelain'), '')
 
-    // Toggle only availableTools on the same surface.
+    // Toggle only availableTools on the same surface, plus stale unavailable index now satisfied.
     const available = lookupFromAutoDiscovery(dir, 'cairn-unit', { availableTools: ['browser-check'] })
     assert.equal(available.status, 'resolved')
     assert.equal(available.winner.provenance.layer, 'project')
+    writeFile(dir, INDEX_ARTIFACT_REL, JSON.stringify(buildSkillIndex(dir, { availableTools: [] }), null, 2))
+    assert.equal(lookupFromRepositoryIndex(dir, 'cairn-unit', { availableTools: ['browser-check'] }).status, 'resolved')
+  })
+})
+
+test('deleting required project SKILL.md while precedence remains blocks only that method', () => {
+  withDisposableRepo(({ dir }) => {
+    const localUnit = '---\nname: cairn-unit\ndescription: Required project unit skill.\n---\n'
+    writeFile(dir, 'project/skills/cairn-unit/SKILL.md', localUnit)
+    writeFile(
+      dir,
+      PRECEDENCE_DECISIONS_REL,
+      JSON.stringify([{ method: 'cairn-unit', winner: 'project', scope: DEFAULT_PROJECT_SCOPE }])
+    )
+    commitAll(dir, 'add required project cairn-unit with precedence')
+    writeFile(dir, INDEX_ARTIFACT_REL, JSON.stringify(buildSkillIndex(dir), null, 2))
+    commitAll(dir, 'serialize index with required project cairn-unit')
+
+    // Positive control before deletion: both surfaces resolve cairn-unit to project and cairn-learn to kit.
+    assert.equal(lookupFromRepositoryIndex(dir, 'cairn-unit').winner.provenance.layer, 'project')
+    assert.equal(lookupFromAutoDiscovery(dir, 'cairn-unit').winner.provenance.layer, 'project')
+    assert.equal(lookupFromRepositoryIndex(dir, 'cairn-learn').winner.provenance.layer, 'kit')
+
+    // Delete project SKILL.md while leaving project precedence in place.
+    rmSync(join(dir, 'project', 'skills', 'cairn-unit'), { recursive: true, force: true })
+    commitAll(dir, 'delete required project cairn-unit SKILL.md')
+
+    // Stale serialized index and live auto-discovery both block cairn-unit only.
+    for (const lookup of [lookupFromRepositoryIndex, lookupFromAutoDiscovery]) {
+      const blocked = lookup(dir, 'cairn-unit')
+      assert.equal(blocked.status, 'unavailable')
+      assert.equal(blocked.winner, null)
+      assert.deepEqual(blocked.missing, ['preferred-layer:project'])
+      assert.equal(blocked.decisionRef, PRECEDENCE_DECISIONS_REL)
+      const unrelated = lookup(dir, 'cairn-learn')
+      assert.equal(unrelated.status, 'resolved')
+      assert.equal(unrelated.winner.provenance.layer, 'kit')
+    }
+
+    // Regenerating the index still refuses fallback to kit.
+    writeFile(dir, INDEX_ARTIFACT_REL, JSON.stringify(buildSkillIndex(dir), null, 2))
+    commitAll(dir, 'regenerate index after deleting required project SKILL.md')
+    const regenBlocked = lookupFromRepositoryIndex(dir, 'cairn-unit')
+    assert.equal(regenBlocked.status, 'unavailable')
+    assert.equal(regenBlocked.winner, null)
+    assert.deepEqual(regenBlocked.missing, ['preferred-layer:project'])
+    assert.equal(existsSync(join(dir, 'project', 'skills', 'cairn-unit')), false)
+    assert.equal(git(dir, 'status', '--porcelain'), '')
+
+    // Neighboring positive control: restoring the required project SKILL.md admits it again.
+    writeFile(dir, 'project/skills/cairn-unit/SKILL.md', localUnit)
+    commitAll(dir, 'restore required project cairn-unit SKILL.md')
+    writeFile(dir, INDEX_ARTIFACT_REL, JSON.stringify(buildSkillIndex(dir), null, 2))
+    assert.equal(lookupFromAutoDiscovery(dir, 'cairn-unit').winner.provenance.layer, 'project')
+    assert.equal(lookupFromRepositoryIndex(dir, 'cairn-unit').winner.provenance.layer, 'project')
+
+    // Deleted required project-only skill (no kit counterpart) stays unavailable via allNames.
+    writeFile(
+      dir,
+      PRECEDENCE_DECISIONS_REL,
+      JSON.stringify([
+        { method: 'cairn-unit', winner: 'project', scope: DEFAULT_PROJECT_SCOPE },
+        { method: 'local-only', winner: 'project', scope: DEFAULT_PROJECT_SCOPE }
+      ])
+    )
+    const missingOnly = lookupFromAutoDiscovery(dir, 'local-only')
+    assert.equal(missingOnly.status, 'unavailable')
+    assert.deepEqual(missingOnly.missing, ['preferred-layer:project'])
+    writeFile(dir, INDEX_ARTIFACT_REL, JSON.stringify(buildSkillIndex(dir), null, 2))
+    assert.equal(lookupFromRepositoryIndex(dir, 'local-only').status, 'unavailable')
+
+    // Deleting a non-precedence skill on a stale serialized index reports missing, not unavailable.
+    rmSync(join(dir, 'skills', 'cairn-learn'), { recursive: true, force: true })
+    assert.equal(lookupFromRepositoryIndex(dir, 'cairn-learn').status, 'missing')
   })
 })
 

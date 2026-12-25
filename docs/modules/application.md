@@ -525,12 +525,14 @@ all automated actors are `scripted`/`simulated`.
 controls outside `package.json`'s `"files"` list (no active kit, installer, or
 skill edits). It generates one shared skill index directly from repo-local
 `SKILL.md` frontmatter with provenance (`gitCommit: null` when dirty), access
-prerequisites, and explicit `project/skill-precedence.json` decisions; checks
-two-surface parity between the serialized repository index and live
-frontmatter discovery; refuses implicit winners (including same-layer
-duplicates) and unavailable/missing methods without fallback or auto-install;
-and ignores `HOME`/`XDG_CONFIG_HOME`. All lookups are tagged `scripted-lookup`
-rather than independent blind discovery.
+prerequisites, and exact-`scope` `project/skill-precedence.json` decisions;
+re-checks current `availableTools`, `projectScope`, and winning-path existence
+on both the serialized repository index and live frontmatter discovery so a
+stale catalog cannot authorize; refuses implicit winners (including same-layer
+duplicates), missing required preferred layers (blocking only that method),
+and unavailable/missing methods without fallback or auto-install; and ignores
+`HOME`/`XDG_CONFIG_HOME`. All lookups are tagged `scripted-lookup` rather than
+independent blind discovery.
 
 ## Testing
 

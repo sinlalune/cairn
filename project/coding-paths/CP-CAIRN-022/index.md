@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-022
   route: full
   status: running
-  current_step: S01
+  current_step: S02
   base_commit: d059ec2df87389ee6521a162685bbe9ee27de998
   branch: path/cp-cairn-022
   assigned_writer: cairn-unit
@@ -102,21 +102,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-25 (*« Enregistrer 
 ## Steps
 
 - **S01** — complete (`steps/S01.md`): shared skill index generated directly from repo-local `SKILL.md` frontmatter and disposable Git controls (`tools/cairn-coord.test.mjs`, 5/5 pass, `scripted-lookup` only); `docs/modules/application.md` updated; recorded 1 runtime-required owner launch after registration separately from scope approval and pending trial counters.
+- **S02** — complete (`steps/S02.md`): hardened `tools/cairn-coord.test.mjs` against stale capabilities, non-applicable/blank scope (including stale `skill-precedence.json` drift), and deleted required preferred `SKILL.md` (with or without kit counterpart), with neighboring positive controls (6/6 pass, `npm test` 411/411 pass); recorded 1 owner choice of sequencing separately from launch-only prompts and trials.
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
-unit   : 1
+commit : a2153dd2b3bbf4fcb81b155bf46d0c94d381b96c
+unit   : 2
 base   : d059ec2df87389ee6521a162685bbe9ee27de998
 trunk  : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
 ```
 
 ### Next action
 
-Await owner direction for `S02`: implement state-first method selection (`D01`–`D04`, `M01`–`M02`, `M10`) and/or schedule the independent fresh-session blind-discovery trial. Do not start `S02` or integrate this path without explicit owner direction.
+Await owner direction for `S03` (e.g. state-first method selection `D01`–`D04` or the independent fresh-session blind-discovery trial). Do not start `S03`, the blind trial, or integration without explicit owner direction.
 
 ### Blockers
 
@@ -126,7 +127,8 @@ None.
 
 - Opening scope approval: `1` (registration PR `#49`, merged at `b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645`).
 - Runtime-required owner launch after registration: `1` (to start `S01`; tracked separately from scope approval and future trial counters).
-- Blind-discovery trial prompts: `pending` (all `S01` lookups are `scripted-lookup`).
+- Owner choice of sequencing: `1` (selecting `S02` to harden the index before the blind-discovery trial; tracked separately from launch-only prompts and trial prompts).
+- Blind-discovery trial prompts: `pending` (all `S01`/`S02` lookups are `scripted-lookup`).
 - Multi-step continuation trial prompts: `pending`.
 
 ### Reading order
