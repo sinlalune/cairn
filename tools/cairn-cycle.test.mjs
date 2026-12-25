@@ -1264,11 +1264,9 @@ function readActiveRestrictions(dir, trunkRef, basePath, acceptedBy) {
   return { active, unreadable }
 }
 
-function readOpeningAndState(dir, id) {
+function readOpening(dir, id) {
   const trunkRef = 'origin/main'
-  const branchRef = `origin/path/${id.toLowerCase()}`
   const basePath = `project/coding-paths/${id}`
-
   const openingRead = readJsonAtRef(dir, trunkRef, `${basePath}/opening.json`)
   if (!openingRead.exists || openingRead.error) return { ok: false, reason: 'missing-opening' }
   const opening = openingRead.data
@@ -1277,10 +1275,18 @@ function readOpeningAndState(dir, id) {
   }
   if (!isNonBlank(opening.scopeText)) return { ok: false, reason: 'missing-scope-text' }
   if (sha256(opening.scopeText) !== opening.scopeDigest) return { ok: false, reason: 'scope-digest-mismatch' }
+  return { ok: true, trunkRef, basePath, opening }
+}
+
+function readOpeningAndState(dir, id, { branchRef = `origin/path/${id.toLowerCase()}` } = {}) {
+  const op = readOpening(dir, id)
+  if (!op.ok) return op
+  const { trunkRef, basePath, opening } = op
 
   const stateRead = readJsonAtRef(dir, branchRef, `${basePath}/state.json`)
   if (!stateRead.exists || stateRead.error) return { ok: false, reason: 'missing-state-evidence' }
   const s = stateRead.data
+  if (s.id !== id) return { ok: false, reason: 'missing-state-evidence' }
   if (!s.candidate || !isAncestor(dir, s.candidate, branchRef)) return { ok: false, reason: 'candidate-not-on-branch' }
   if (s.candidate === opening.base || !isAncestor(dir, opening.base, s.candidate)) return { ok: false, reason: 'candidate-not-from-base' }
   if (!s.checks?.command || s.checks.ok !== true || s.checks.exitCode !== 0 || !isNonBlank(s.checks.output) || s.checks.candidate !== s.candidate) {
@@ -1994,9 +2000,8 @@ function checkOrderProof(dir, id, req, ver) {
  * five-field request-to-verdict matching (including transcripts), and commit-order
  * proof without claiming Git authenticates real-world actors.
  */
-function evaluateReviewLifecycle(dir, id) {
+function evaluateReviewLifecycle(dir, id, { branchRef = `origin/path/${id.toLowerCase()}` } = {}) {
   const trunkRef = 'origin/main'
-  const branchRef = `origin/path/${id.toLowerCase()}`
   const basePath = `project/coding-paths/${id}`
 
   const openingRead = readJsonAtRef(dir, trunkRef, `${basePath}/opening.json`)
@@ -3421,16 +3426,32 @@ function freshBareRemoteReader(remoteUrl, label) {
   }
 }
 
-function findFirstParentIntegrationCommit(dir, base, candidate, trunkRef) {
-  const commits = git(dir, 'rev-list', '--first-parent', '--reverse', `${base}..${trunkRef}`)
-    .split('\n').map((c) => c.trim()).filter(Boolean)
-  return commits.find((c) => isAncestor(dir, candidate, c)) || null
+function findFirstParentIntegrationMerge(dir, base, id, basePath, trunkRef) {
+  const lines = git(dir, 'rev-list', '--first-parent', '--merges', '--parents', '--reverse', `${base}..${trunkRef}`)
+    .split('\n').map((l) => l.trim()).filter(Boolean)
+  for (const line of lines) {
+    const [commit, ...parents] = line.split(/\s+/)
+    if (parents.length !== 2) continue
+    const [trunkBefore, mergedTip] = parents
+    const stateRead = readJsonAtRef(dir, mergedTip, `${basePath}/state.json`)
+    if (!stateRead.exists || stateRead.error) continue
+    const s = stateRead.data
+    if (s.id !== id || !isNonBlank(s.candidate)) continue
+    if (s.candidate === base || !isAncestor(dir, base, s.candidate)) continue
+    if (!isAncestor(dir, s.candidate, mergedTip)) continue
+    if (isAncestor(dir, s.candidate, trunkBefore)) continue
+    return { integrationCommit: commit, trunkBefore, mergedTip }
+  }
+  return null
 }
 
 /**
  * Verifies the actually integrated result on `origin/main`, its committed
  * transport-specific journal entry, and any distribution/deferred-observation
  * evidence solely from freshly fetched Git refs (no local working-tree state).
+ * Post-merge recovery anchors exclusively in the first-parent integration
+ * merge and its immutable second parent (`parents[1]`), never the mutable
+ * path branch tip; pre-merge callers still require `origin/path/<id>`.
  */
 function evaluatePostIntegration(dir, id, { transport } = {}) {
   const fail = (reason, extra = {}) => ({
@@ -3449,22 +3470,28 @@ function evaluatePostIntegration(dir, id, { transport } = {}) {
 
   if (!VALID_TRANSPORTS.has(transport)) return fail('invalid-transport')
 
-  const loaded = readOpeningAndState(dir, id)
-  if (!loaded.ok) return fail(loaded.reason)
-  const { trunkRef, branchRef, basePath, opening, state: s } = loaded
+  const op = readOpening(dir, id)
+  if (!op.ok) return fail(op.reason)
+  const { trunkRef, basePath, opening } = op
+  if (!isAncestor(dir, opening.base, trunkRef)) return fail('invalid-opening-mandate')
 
-  const review = evaluateReviewLifecycle(dir, id)
-  if (!review.ok || !review.reviewCurrent) {
-    return fail('review-not-current', { reviewStatus: review.ok ? review.status : review.reason })
-  }
-
-  if (!isAncestor(dir, s.candidate, trunkRef)) {
+  const merged = findFirstParentIntegrationMerge(dir, opening.base, id, basePath, trunkRef)
+  if (!merged) {
+    const preLoaded = readOpeningAndState(dir, id)
+    if (!preLoaded.ok) return fail(preLoaded.reason)
+    const preReview = evaluateReviewLifecycle(dir, id)
+    if (!preReview.ok || !preReview.reviewCurrent) {
+      return fail('review-not-current', { candidate: preLoaded.state.candidate, reviewStatus: preReview.ok ? preReview.status : preReview.reason })
+    }
+    if (isAncestor(dir, preLoaded.state.candidate, trunkRef)) {
+      return fail('invalid-integration-commit', { candidate: preLoaded.state.candidate })
+    }
     return {
       ok: true,
       reason: 'not-integrated',
       state: 'not-integrated',
       transport,
-      candidate: s.candidate,
+      candidate: preLoaded.state.candidate,
       integrated: false,
       journalCommitted: false,
       distributed: false,
@@ -3474,40 +3501,38 @@ function evaluatePostIntegration(dir, id, { transport } = {}) {
     }
   }
 
-  const integrationCommit = findFirstParentIntegrationCommit(dir, opening.base, s.candidate, trunkRef)
-  if (!integrationCommit) return fail('integration-commit-not-found')
-  const parents = git(dir, 'rev-list', '--parents', '-n', '1', integrationCommit).split(/\s+/).slice(1)
-  if (parents.length < 2) return fail('invalid-integration-commit', { integrationCommit })
-  const trunkBefore = parents[0]
+  const { integrationCommit, trunkBefore, mergedTip } = merged
+  const anchored = { integrated: true, integrationCommit, mergedTip, trunkBefore }
+  const loaded = readOpeningAndState(dir, id, { branchRef: mergedTip })
+  if (!loaded.ok) return fail(loaded.reason, anchored)
+  const { state: s } = loaded
+
+  const review = evaluateReviewLifecycle(dir, id, { branchRef: mergedTip })
+  if (!review.ok || !review.reviewCurrent) {
+    return fail('review-not-current', { ...anchored, candidate: s.candidate, reviewStatus: review.ok ? review.status : review.reason })
+  }
 
   const journalPath = `project/log/${id}.json`
-  const mergeTreeRes = spawnSync('git', ['merge-tree', '--write-tree', '--no-messages', trunkBefore, s.candidate], {
+  const mergeTreeRes = spawnSync('git', ['merge-tree', '--write-tree', '--no-messages', trunkBefore, mergedTip], {
     cwd: dir,
     encoding: 'utf8',
     env: IDENTITY
   })
   if (mergeTreeRes.status !== 0) {
-    return fail('landed-content-mismatch', { candidate: s.candidate, integrationCommit, reasonDetail: 'merge-tree-conflict' })
+    return fail('landed-content-mismatch', { ...anchored, candidate: s.candidate, reasonDetail: 'merge-tree-conflict' })
   }
   const expectedTree = mergeTreeRes.stdout.trim()
   const mergeDiffFiles = git(dir, 'diff', '--name-only', expectedTree, integrationCommit)
     .split('\n').map((f) => f.trim()).filter(Boolean)
-  for (const f of mergeDiffFiles) {
-    const isManualJournal = transport === 'manual-git' && f === journalPath
-    const isBranchMeta = (
-      f === `${basePath}/state.json` ||
-      f.startsWith(`${basePath}/reviews/`) ||
-      f.startsWith(`${basePath}/decisions/`)
-    ) && blobShaAt(dir, integrationCommit, f) === blobShaAt(dir, branchRef, f)
-    if (!isManualJournal && !isBranchMeta) {
-      return fail('landed-content-mismatch', { file: f, candidate: s.candidate, integrationCommit })
-    }
+  const disallowed = mergeDiffFiles.filter((f) => !(transport === 'manual-git' && f === journalPath))
+  if (disallowed.length > 0) {
+    return fail('landed-content-mismatch', { ...anchored, file: disallowed[0], candidate: s.candidate })
   }
 
   const journalEvents = listHistoryEvents(dir, trunkRef, 'project/log').filter((e) => e.file === journalPath)
   if (journalEvents.length === 0) {
     if (transport === 'manual-git') {
-      return fail('journal-not-in-merge', { integrated: true, candidate: s.candidate, integrationCommit })
+      return fail('journal-not-in-merge', { ...anchored, candidate: s.candidate })
     }
     return {
       ok: true,
@@ -3515,9 +3540,7 @@ function evaluatePostIntegration(dir, id, { transport } = {}) {
       state: 'integrated-journal-pending',
       transport,
       candidate: s.candidate,
-      integrationCommit,
-      trunkBefore,
-      integrated: true,
+      ...anchored,
       journalCommitted: false,
       distributed: false,
       observation: 'none',
@@ -3526,42 +3549,48 @@ function evaluatePostIntegration(dir, id, { transport } = {}) {
     }
   }
   if (journalEvents.length > 1) {
-    return fail('journal-altered', { integrated: true, candidate: s.candidate, integrationCommit })
+    return fail('journal-altered', { ...anchored, candidate: s.candidate })
   }
 
   const firstJournalCommit = journalEvents[0].commit
   const firstJournalBlob = blobShaAt(dir, firstJournalCommit, journalPath)
   const curJournalBlob = blobShaAt(dir, trunkRef, journalPath)
-  if (!curJournalBlob) return fail('journal-deleted', { integrated: true, candidate: s.candidate, integrationCommit })
-  if (curJournalBlob !== firstJournalBlob) return fail('journal-altered', { integrated: true, candidate: s.candidate, integrationCommit })
+  if (!curJournalBlob) return fail('journal-deleted', { ...anchored, candidate: s.candidate })
+  if (curJournalBlob !== firstJournalBlob) return fail('journal-altered', { ...anchored, candidate: s.candidate })
 
   const journalRead = readJsonAtRef(dir, trunkRef, journalPath)
-  if (journalRead.error) return fail('journal-unreadable', { integrated: true, candidate: s.candidate, integrationCommit })
+  if (journalRead.error) return fail('journal-unreadable', { ...anchored, candidate: s.candidate })
   const j = journalRead.data
-  if (j.id !== id) return fail('journal-id-mismatch', { integrated: true, integrationCommit })
-  if (j.transport !== transport) return fail('journal-transport-mismatch', { integrated: true, integrationCommit })
-  if (j.subjectCommit !== s.candidate) return fail('journal-candidate-mismatch', { integrated: true, integrationCommit })
-  if (!isNonBlank(j.mode)) return fail('journal-mode-missing', { integrated: true, integrationCommit })
+  if (j.id !== id) return fail('journal-id-mismatch', anchored)
+  if (j.transport !== transport) return fail('journal-transport-mismatch', anchored)
+  if (j.subjectCommit !== s.candidate) return fail('journal-candidate-mismatch', anchored)
+  if (!isNonBlank(j.mode)) return fail('journal-mode-missing', anchored)
 
   if (transport === 'manual-git') {
     if (firstJournalCommit !== integrationCommit) {
-      return fail('journal-not-in-merge', { integrated: true, integrationCommit, journalCommit: firstJournalCommit })
+      return fail('journal-not-in-merge', { ...anchored, journalCommit: firstJournalCommit })
     }
     if (j.trunkBefore !== trunkBefore) {
-      return fail('journal-trunk-before-mismatch', { integrated: true, integrationCommit, expected: trunkBefore, actual: j.trunkBefore ?? null })
+      return fail('journal-trunk-before-mismatch', { ...anchored, expected: trunkBefore, actual: j.trunkBefore ?? null })
     }
     if (j.integrationCommit != null) {
-      return fail('journal-circular-integration-commit', { integrated: true, integrationCommit })
+      return fail('journal-circular-integration-commit', anchored)
     }
   } else {
     if (firstJournalCommit === integrationCommit || !isAncestor(dir, integrationCommit, firstJournalCommit)) {
-      return fail('journal-order-invalid', { integrated: true, integrationCommit, journalCommit: firstJournalCommit })
+      return fail('journal-order-invalid', { ...anchored, journalCommit: firstJournalCommit })
     }
     if (j.integrationCommit !== integrationCommit) {
-      return fail('journal-integration-commit-mismatch', { integrated: true, integrationCommit, actual: j.integrationCommit ?? null })
+      return fail('journal-integration-commit-mismatch', { ...anchored, actual: j.integrationCommit ?? null })
     }
   }
 
+  if (j.distributionRequired !== undefined && typeof j.distributionRequired !== 'boolean') {
+    return fail('journal-evidence-invalid', { ...anchored, journalCommitted: true, field: 'distributionRequired' })
+  }
+  if (j.deferredObservationRequired !== undefined && typeof j.deferredObservationRequired !== 'boolean') {
+    return fail('journal-evidence-invalid', { ...anchored, journalCommitted: true, field: 'deferredObservationRequired' })
+  }
   const distributionRequired = j.distributionRequired === true
   const deferredObservationRequired = j.deferredObservationRequired === true
   const seenObsFiles = new Set()
@@ -3981,10 +4010,126 @@ test('post-integration and journal verification: manual-git and simulated pull-r
     } finally { repo.cleanup() }
   }
 
+  // Positive 5 (S12): manual-git remains integrated and waiting after remote path branch deletion.
+  {
+    const { repo, candidate } = setupBase('post-pos-deleted-branch-manual')
+    try {
+      mergeManualGit(repo, (tb) => ({
+        id, transport: 'manual-git', subjectCommit: candidate, trunkBefore: tb, deferredObservationRequired: true, mode: 'simulated'
+      }))
+      git(repo.dir, 'push', '-q', 'origin', '--delete', branch)
+      const res = assertFreshResumeUnchanged(repo.remote, 'manual-git', 'wait-observation', 'deferred-observation-pending')
+      assert.equal(res.evaluation.integrated, true)
+      assert.equal(res.evaluation.closureReady, false)
+    } finally { repo.cleanup() }
+  }
+
+  // Positive 6 (S12): PR remains integrated after remote path branch deletion (both journal-pending and waiting).
+  {
+    const { repo, scopeDigest, candidate } = setupBase('post-pos-deleted-branch-pr')
+    try {
+      const ic = approveAndMergePr(repo, candidate, scopeDigest)
+      git(repo.dir, 'push', '-q', 'origin', '--delete', branch)
+      const pending = assertFreshResumeUnchanged(repo.remote, 'pull-request', 'journal-required', 'integrated-journal-pending')
+      assert.equal(pending.evaluation.integrated, true)
+      assert.equal(pending.evaluation.closureReady, false)
+
+      commitTrunk(repo, journalPath, `${JSON.stringify({
+        id, transport: 'pull-request', subjectCommit: candidate, integrationCommit: ic, deferredObservationRequired: true, mode: 'simulated'
+      }, null, 2)}\n`, `${id}: commit PR journal after branch delete`)
+      const waiting = assertFreshResumeUnchanged(repo.remote, 'pull-request', 'wait-observation', 'deferred-observation-pending')
+      assert.equal(waiting.evaluation.integrated, true)
+      assert.equal(waiting.evaluation.closureReady, false)
+    } finally { repo.cleanup() }
+  }
+
+  // Positive 7 (S12): later unrelated note on mutable path branch does not lose integrated:true or wait state.
+  {
+    const { repo, scopeDigest, candidate } = setupBase('post-pos-moved-branch-pr')
+    try {
+      const ic = approveAndMergePr(repo, candidate, scopeDigest)
+      commitTrunk(repo, journalPath, `${JSON.stringify({
+        id, transport: 'pull-request', subjectCommit: candidate, integrationCommit: ic, deferredObservationRequired: true, mode: 'simulated'
+      }, null, 2)}\n`, `${id}: commit PR journal`)
+      git(repo.dir, 'checkout', '-q', branch)
+      write(repo.dir, 'notes/post-merge.txt', 'Unrelated later branch note.\n')
+      repo.commit('post-merge branch note', ['notes/post-merge.txt'])
+      repo.push(['origin', branch])
+      const waiting = assertFreshResumeUnchanged(repo.remote, 'pull-request', 'wait-observation', 'deferred-observation-pending')
+      assert.equal(waiting.evaluation.integrated, true)
+      assert.equal(waiting.evaluation.closureReady, false)
+    } finally { repo.cleanup() }
+  }
+
+  // Negatives 19-22 (S12): non-boolean requirement flags fail closed in both transports.
+  for (const [transport, flag] of [
+    ['manual-git', 'deferredObservationRequired'],
+    ['manual-git', 'distributionRequired'],
+    ['pull-request', 'deferredObservationRequired'],
+    ['pull-request', 'distributionRequired']
+  ]) {
+    const { repo, scopeDigest, candidate } = setupBase(`post-neg-nonbool-${transport}-${flag}`)
+    try {
+      if (transport === 'manual-git') {
+        mergeManualGit(repo, (tb) => ({
+          id, transport, subjectCommit: candidate, trunkBefore: tb, [flag]: 'true', mode: 'simulated'
+        }))
+      } else {
+        const ic = approveAndMergePr(repo, candidate, scopeDigest)
+        commitTrunk(repo, journalPath, `${JSON.stringify({
+          id, transport, subjectCommit: candidate, integrationCommit: ic, [flag]: 'true', mode: 'simulated'
+        }, null, 2)}\n`, `${id}: non-boolean ${flag}`)
+      }
+      const res = assertFreshResumeUnchanged(repo.remote, transport, 'halt', 'journal-evidence-invalid')
+      assert.equal(res.evaluation.integrated, true)
+      assert.equal(res.evaluation.closureReady, false)
+    } finally { repo.cleanup() }
+  }
+
+  // Negatives 23-26 (S12): stripping state.json or VER-01.json separately at merge fails closed as landed-content-mismatch.
+  for (const [transport, stripped] of [
+    ['manual-git', `${basePath}/state.json`],
+    ['manual-git', `${basePath}/reviews/VER-01.json`],
+    ['pull-request', `${basePath}/state.json`],
+    ['pull-request', `${basePath}/reviews/VER-01.json`]
+  ]) {
+    const { repo, candidate } = setupBase(`post-neg-strip-${transport}-${stripped.split('/').pop()}`)
+    try {
+      git(repo.dir, 'checkout', '-q', '-B', 'main', 'origin/main')
+      const tb = git(repo.dir, 'rev-parse', 'HEAD')
+      git(repo.dir, 'merge', '-q', '--no-ff', '--no-commit', `origin/${branch}`)
+      git(repo.dir, 'rm', '-qf', stripped)
+      if (transport === 'manual-git') {
+        write(repo.dir, journalPath, `${JSON.stringify({ id, transport, subjectCommit: candidate, trunkBefore: tb, mode: 'simulated' }, null, 2)}\n`)
+        git(repo.dir, 'add', journalPath)
+      }
+      git(repo.dir, 'commit', '-qm', `Integrate ${id} missing ${stripped}`)
+      const ic = git(repo.dir, 'rev-parse', 'HEAD')
+      git(repo.dir, 'push', '-q', 'origin', 'main')
+      if (transport === 'pull-request') {
+        commitTrunk(repo, journalPath, `${JSON.stringify({ id, transport, subjectCommit: candidate, integrationCommit: ic, mode: 'simulated' }, null, 2)}\n`, `${id}: PR journal`)
+      }
+      const res = assertFreshResumeUnchanged(repo.remote, transport, 'halt', 'landed-content-mismatch')
+      assert.equal(res.evaluation.integrated, true)
+      assert.equal(res.evaluation.closureReady, false)
+    } finally { repo.cleanup() }
+  }
+
+  // Negative 27 (S12): deleting path branch BEFORE integration still fails closed with integrated:false (S09 guard preserved).
+  {
+    const { repo } = setupBase('post-neg-premerge-missing-branch')
+    try {
+      git(repo.dir, 'push', '-q', 'origin', '--delete', branch)
+      const res = assertFreshResumeUnchanged(repo.remote, 'pull-request', 'halt', 'missing-state-evidence')
+      assert.equal(res.evaluation.integrated, false)
+      assert.equal(res.evaluation.closureReady, false)
+    } finally { repo.cleanup() }
+  }
+
   t.diagnostic(JSON.stringify({
     postIntegration: {
-      positiveControls: 4,
-      negativeControls: 18,
+      positiveControls: 7,
+      negativeControls: 27,
       transports: ['manual-git', 'pull-request(simulated)'],
       actors: 'scripted',
       liveGitHubPullRequest: 'unavailable',

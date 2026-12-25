@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-021
   route: full
   status: running
-  current_step: S11
+  current_step: S12
   base_commit: 42be70f01e0e7a15440a9d341685131d94013566
   branch: path/cp-cairn-021
   assigned_writer: cairn-unit
@@ -115,21 +115,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-24 (`Enregistrer et 
 - **[S09](./steps/S09.md)** — harden S08 restriction vocabulary, remote-ref presence, and unresolved-draft guards — COMPLETE
 - **[S10](./steps/S10.md)** — restore wildcard/integrate restriction protections and fail closed on unknown or invalid restrictions — COMPLETE
 - **[S11](./steps/S11.md)** — post-integration and journal verification across manual-git and simulated pull-request — COMPLETE
+- **[S12](./steps/S12.md)** — anchor post-merge recovery in immutable integration parents and validate landed metadata and flags — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 0b90ceda9360f8faa0813da54541e4524d19fa24
-unit   : 11
+commit : 5eba5ae0d710667281919fe124fcfbbf77d25029
+unit   : 12
 base   : 42be70f01e0e7a15440a9d341685131d94013566
 trunk  : 42be70f01e0e7a15440a9d341685131d94013566
 ```
 
 ### Next action
 
-Run `S12` on `path/cp-cairn-021` (separate step) to implement the bare-remote protected-trunk closure variant comparison under ADR-048 (DoD item 7), followed by the final verdict and cost/limit synthesis in `docs/modules/application.md` and `tools/soundness.md`.
+Run `S13` on `path/cp-cairn-021` (separate step) to implement the bare-remote protected-trunk closure variant comparison under ADR-048 (DoD item 7), followed by the final verdict and cost/limit synthesis in `docs/modules/application.md` and `tools/soundness.md`.
 
 ### Owner standing communication preference
 

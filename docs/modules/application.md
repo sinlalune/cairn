@@ -381,9 +381,15 @@ proofs, later restrictions, `manual-git` revocation replay when a parent preserv
 an earlier approval, and separation of merge from deploy or bundled unauthorized
 effects before any remote side effect), post-integration and journal verification
 across `manual-git` and simulated `pull-request` (evaluating freshly initialized
-bare remote readers with no working tree or local branch state; binding exact
-reviewed candidate, `git merge-tree --write-tree` landed-tree fidelity at the
-first-parent integration commit, and transport-specific committed journal
+bare remote readers with no working tree or local branch state; anchoring
+post-merge recovery solely in the actual `origin/main` first-parent integration
+merge and its immutable second parent `parents[1]` — never the mutable
+`origin/path/<id>` tip, including when a `pull-request` journal is pending,
+after branch deletion, or after later unrelated branch notes — while preserving
+pre-merge missing-branch refusal; binding exact reviewed candidate, full
+`git merge-tree --write-tree` landed-tree fidelity against `parents[1]`
+including validated metadata with only the `manual-git` journal exception,
+strict boolean requirement flags, and transport-specific committed journal
 evidence — non-circular `trunkBefore` inside the `manual-git` merge commit vs
 separate post-merge `pull-request` commit naming `integrationCommit`;
 distinguishing `not-integrated`, `integrated-journal-pending`,
