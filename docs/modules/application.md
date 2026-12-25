@@ -519,7 +519,7 @@ all automated actors are `scripted`/`simulated`.
     `S13`/`S14`, and `humanTimeSavings` are `unavailable` and never inferred
     from automated runs.
 
-### Experimental coordination fixture (`tools/cairn-coord.test.mjs`)
+## Experimental coordination fixture (`tools/cairn-coord.test.mjs`)
 
 [`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs disposable Git
 controls outside `package.json`'s `"files"` list (no active kit, installer, or
@@ -532,8 +532,19 @@ deterministic authorization — no keyword classifier, no default-to-edit, liter
 `=== true` + matching `mandate.scope` + resolved required method for edits,
 and `D01` pending review bound to `candidateResultDigest` rather than `HEAD`
 (including metadata-only commits, unknown status, changed candidate, and fresh
-clone). All lookups and interpretations remain `scripted` rather than
-independent blind discovery.
+clone). All automated checks remain `scripted` (and deleting
+`project/review-request.json` while `project/review-receipt.json` remains is a
+preserved counterexample where `authorizeAction` still grants `product-edit`).
+Separately, a `CP-CAIRN-022` blind trial ran `6` isolated `gemini-helium`
+readers (`36` batched responses across `6` neutral prompts, not `36`
+independent prompts) plus `3` startup-only self-reports (not harness telemetry)
+listing `0` (repo-only), `0` (`.claude/skills/`), and `9` (untracked
+`.agents/skills` symlink → `../skills` kit skills; `project/skills/ui-verify`
+manual) startup-loaded skills; `5/6` cited `project/skill-index.json`, `6/6`
+found `ui-verify`, none claimed browser execution, and `.claude/skills/` readers
+emitted ambiguous *« Édition : autorisée »* on the pending-review continuation
+prompt (`D01`; general mandate often conflated under read-only constraints;
+review-deletion fixture Git commit subjects were explicit).
 
 ## Testing
 

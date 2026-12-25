@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-022
   route: full
   status: running
-  current_step: S04
+  current_step: S05
   base_commit: d059ec2df87389ee6521a162685bbe9ee27de998
   branch: path/cp-cairn-022
   assigned_writer: cairn-unit
@@ -105,21 +105,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-25 (*« Enregistrer 
 - **S02** — complete (`steps/S02.md`): hardened `tools/cairn-coord.test.mjs` against stale capabilities, non-applicable/blank scope (including stale `skill-precedence.json` drift), and deleted required preferred `SKILL.md` (with or without kit counterpart), with neighboring positive controls (6/6 pass, `npm test` 411/411 pass); recorded 1 owner choice of sequencing separately from launch-only prompts and trials.
 - **S03** — complete (`steps/S03.md`): unified authorization into one authoritative `resolveMethod` reading current files, exact `projectScope` decision, and `availableTools` (`project/skill-index.json` is a discovery aid with `stale` flag only), added stale homonymous/changed-`requires:` controls with positive restoration, and added compact state-first `D01`–`D04` selection (8/8 pass, `npm test` 413/413 pass); recorded 1 additional owner choice separately from launch-only prompts and trials.
 - **S04** — complete (`steps/S04.md`): separated explicitly scripted reader interpretation (`scripted-reader`) from deterministic `authorizeAction` (no keyword classifier, no default-to-edit, literal `=== true` + matching `mandate.scope` + resolved `cairn-unit` for edits, `D01` bound to length-prefixed `candidateResultDigest` rather than `HEAD`, tested against French non-edit prompts, `'false'`/`'true'` strings, missing/recovered method, genuine edits, and fresh clone; 8/8 pass, `npm test` 413/413 pass); recorded 1 additional owner design choice separately.
+- **S05** — complete (`steps/S05.md`): ran independent blind-discovery trial on isolated disposable fixtures (`6` fresh `gemini-helium` readers, `36` batched `P1`–`P6` responses + `3` startup-only self-inventories `0/0/9` for repo-only / `.claude/skills/` / `.agents/skills` symlink); preserved `S04` `review-request`-deletion counterexample unfixed; `0` owner prompts during dispatch.
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 961942b0001bf9f8a7ef433c98487329de70b64f
-unit   : 4
+commit : 079bc5791313700c94d6a647b00d933b0e1a2c8d
+unit   : 5
 base   : d059ec2df87389ee6521a162685bbe9ee27de998
 trunk  : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
 ```
 
 ### Next action
 
-Await owner direction for `S05` (e.g. independent fresh-session blind-discovery trial or local skill composition/update preservation `D05`–`D09`). Do not start `S05`, the blind trial, or integration without explicit owner direction.
+Await owner direction for `S06` (e.g. repairing the preserved `S04` `review-request`-deletion counterexample, local skill composition/update preservation `D05`–`D09`, or bounded delegation/suspension `D10`–`D15`). Do not start `S06` or integration without explicit owner direction.
 
 ### Blockers
 
@@ -129,8 +130,9 @@ None.
 
 - Opening scope approval: `1` (registration PR `#49`, merged at `b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645`).
 - Runtime-required owner launch after registration: `1` (`S01`).
-- Owner choice of sequencing / design: `3` (`S02` index hardening; `S03` unified resolver and `D01`–`D04`; `S04` separating interpretation and authorization; tracked separately from launch-only prompts and trial prompts).
-- Blind-discovery trial prompts: `pending` (all `S01`–`S04` lookups and interpretations are `scripted`).
+- Owner choice of sequencing / design: `4` (`S02` index hardening; `S03` unified resolver and `D01`–`D04`; `S04` separating interpretation and authorization; `S05` independent blind trials before repair; tracked separately from launch-only prompts and trial prompts).
+- Owner prompts during `S05` reader dispatch: `0`.
+- Blind-discovery trial sessions: `6` fresh `gemini-helium` readers (`36` batched responses) + `3` startup-only self-inventories (`0/0/9`, self-reports not telemetry).
 - Multi-step continuation trial prompts: `pending`.
 
 ### Reading order
