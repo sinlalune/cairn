@@ -21,7 +21,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -3511,6 +3511,9 @@ function evaluatePostIntegration(dir, id, { transport } = {}) {
   if (!review.ok || !review.reviewCurrent) {
     return fail('review-not-current', { ...anchored, candidate: s.candidate, reviewStatus: review.ok ? review.status : review.reason })
   }
+  if (readUnresolvedDrafts(dir, mergedTip, basePath).length > 0) {
+    return fail('unresolved-draft', { ...anchored, candidate: s.candidate })
+  }
 
   const journalPath = `project/log/${id}.json`
   const mergeTreeRes = spawnSync('git', ['merge-tree', '--write-tree', '--no-messages', trunkBefore, mergedTip], {
@@ -4136,4 +4139,635 @@ test('post-integration and journal verification: manual-git and simulated pull-r
       liveDeployments: 'unavailable'
     }
   }))
+})
+
+// ---------------------------------------------------------------------------
+// S13: Protected-trunk closure variant comparison (DoD items 7 & 8)
+// ---------------------------------------------------------------------------
+
+/** Install a bare-remote pre-receive hook refusing non-merge pushes to main. */
+function installPrOnlyTrunkHook(remoteDir) {
+  const hook = join(remoteDir, 'hooks/pre-receive')
+  writeFileSync(hook, `#!/usr/bin/env bash
+set -euo pipefail
+while read -r oldrev newrev refname; do
+  if [ "$refname" = "refs/heads/main" ]; then
+    parents="$(git rev-list --parents -n 1 "$newrev" | wc -w)"
+    if [ "$parents" -lt 3 ]; then
+      echo "protected-trunk: direct push to $refname refused (merge commit required)" >&2
+      exit 1
+    fi
+  fi
+done
+`)
+  chmodSync(hook, 0o755)
+}
+
+/** Negative test proving a direct non-merge push to refs/heads/main is refused. */
+function assertDirectPushRejected(repo, relPath, content, label) {
+  const beforeRemote = remoteRefSha(repo.dir)
+  const prevHead = git(repo.dir, 'rev-parse', 'HEAD')
+  git(repo.dir, 'checkout', '-q', '-B', 'tmp-direct-push', 'origin/main')
+  write(repo.dir, relPath, content)
+  git(repo.dir, 'add', relPath)
+  git(repo.dir, 'commit', '-qm', `Direct push attempt (${label})`)
+  const res = spawnSync('git', ['push', 'origin', 'HEAD:refs/heads/main'], {
+    cwd: repo.dir,
+    encoding: 'utf8',
+    env: IDENTITY
+  })
+  assert.notEqual(res.status, 0, `${label}: direct push to protected main must fail`)
+  assert.match(res.stderr ?? '', /protected-trunk: direct push to refs\/heads\/main refused/)
+  assert.equal(remoteRefSha(repo.dir), beforeRemote, `${label}: remote main must stay unchanged after refused push`)
+  git(repo.dir, 'checkout', '-q', prevHead)
+  git(repo.dir, 'branch', '-q', '-D', 'tmp-direct-push')
+}
+
+/**
+ * Extract genuine pinned `cairn-check.mjs` + `cairn-config.mjs` from git archive
+ * without touching the target repo's working tree.
+ */
+function preparePinnedChecker(commit, label) {
+  assert.equal(git(WORKSPACE, 'rev-parse', '--verify', commit), commit)
+  const runnerDir = mkdtempSync(join(tmpdir(), `cairn-checker-${label}-`))
+  const archive = execFileSync('git', ['archive', commit, '--', 'tools/cairn-check.mjs', 'tools/cairn-config.mjs'], {
+    cwd: WORKSPACE,
+    maxBuffer: 16 * 1024 * 1024
+  })
+  execFileSync('tar', ['-x', '-C', runnerDir], { input: archive })
+  const cfgPath = join(runnerDir, 'tools/cairn-config.mjs')
+  const orig = readFileSync(cfgPath, 'utf8')
+  const needle = "export const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')"
+  assert.ok(orig.includes(needle), `${label}: expected REPO export in tools/cairn-config.mjs`)
+  writeFileSync(cfgPath, orig.replace(needle, 'export const REPO = resolve(process.env.TARGET_REPO_DIR)'))
+  const cleanEnv = Object.fromEntries(
+    Object.entries(IDENTITY).filter(([k]) => !k.startsWith('GITHUB_') && !k.startsWith('CAIRN_'))
+  )
+  return {
+    commit,
+    run(targetDir, ...args) {
+      const res = spawnSync(process.execPath, [join(runnerDir, 'tools/cairn-check.mjs'), '--json', ...args], {
+        cwd: targetDir,
+        encoding: 'utf8',
+        env: { ...cleanEnv, TARGET_REPO_DIR: targetDir }
+      })
+      const parsed = res.stdout ? JSON.parse(res.stdout) : { findings: [] }
+      const blocking = (parsed.findings ?? []).filter((f) => f.level === 'blocking')
+      return {
+        ok: res.status === 0,
+        exitCode: res.status,
+        blocking: blocking.map((f) => f.rule),
+        messages: blocking.map((f) => `${f.rule}: ${f.message}`)
+      }
+    },
+    cleanup() {
+      rmSync(runnerDir, { recursive: true, force: true })
+    }
+  }
+}
+
+test('protected-trunk closure variants (S13): PR evidence-only (1.2.0 refusal vs 42be70f admission) vs derived-from-merge on direct-push-rejecting bare remote', async (t) => {
+  const checker120 = preparePinnedChecker(PINNED_120_COMMIT, '120')
+  const checker42b = preparePinnedChecker(POST_020_COMMIT, '42b')
+  const variantAControls = { positive: 0, negative: 0 }
+  const variantBControls = { positive: 0, negative: 0 }
+
+  try {
+    // -----------------------------------------------------------------------
+    // Variant A: protected evidence-only closure PR (1.2.0 vs post-020-host)
+    // -----------------------------------------------------------------------
+    const makeVariantARepo = async (label) => {
+      const id = 'CP-PROT-021'
+      const branch = 'path/cp-prot-021'
+      const regBranch = 'register/cp-prot-021'
+      const closeBranch = 'close/cp-prot-021'
+      const rec = `project/coding-paths/${id}/index.md`
+      const step = `project/coding-paths/${id}/steps/S01.md`
+      const journal = `project/log/${TODAY}-${id.toLowerCase()}.md`
+      const repo = createRepo(`s13-a-${label}`)
+      git(repo.dir, 'init', '-q', '-b', 'main')
+      await installPinnedKit(repo.dir, { commit: POST_020_COMMIT, release: POST_020_RELEASE })
+      write(repo.dir, 'docs/modules/application.md', '# Application\n\nClamp helper.\n')
+      repo.commit('Initial baseline and post-020 kit', ['.'], { count: false })
+      repo.initRemote()
+      const base = seedProduct(repo)
+      const kitBase = git(repo.dir, 'rev-parse', 'HEAD')
+      installPrOnlyTrunkHook(repo.remote)
+      // Negative test: direct push of a plain commit to protected main is refused.
+      assertDirectPushRejected(repo, 'direct-probe.txt', 'must be refused\n', `variantA-${label}-probe`)
+
+      // Non-bypass opening via metadata-only register/* merge onto main.
+      git(repo.dir, 'checkout', '-q', '-b', regBranch, kitBase)
+      write(repo.dir, rec, pathRecord({ id, branch, base: kitBase, digest: `sha256:${'0'.repeat(64)}` }))
+      write(repo.dir, rec, pathRecord({ id, branch, base: kitBase, digest: digestOf(repo, rec) }))
+      runTool(repo, 'tools/cairn-active.mjs')
+      repo.commit(`Register ${id}`, [rec, 'project/coding-paths/ACTIVE.md'])
+      repo.push(['origin', regBranch])
+      git(repo.dir, 'checkout', '-q', 'main')
+      const regMerge = repo.mergeNoFf(regBranch, `Merge ${regBranch}`, { isTrunk: true })
+      repo.push(['origin', 'main'])
+
+      // Implementation on path/* branch with failing-before / passing-after clamp test.
+      git(repo.dir, 'checkout', '-q', '-b', branch, regMerge)
+      assert.equal(runProductTest(repo.dir).ok, false, 'product test must fail before fix')
+      write(repo.dir, 'src/clamp.js', FIXED_CLAMP_JS)
+      write(repo.dir, 'docs/modules/application.md', '# Application\n\nClamp preserves inclusive max.\n')
+      write(repo.dir, step, stepRecord(id))
+      const digest = digestOf(repo, rec)
+      write(repo.dir, rec, pathRecord({ id, branch, base: kitBase, digest, stepLinked: true }))
+      const candidate = repo.commit(`${id} S01: fix clamp upper bound`, ['src/clamp.js', 'docs/modules/application.md', rec, step])
+      assert.equal(runProductTest(repo.dir).ok, true, 'product test must pass after fix')
+      write(repo.dir, rec, pathRecord({ id, branch, base: kitBase, digest, status: 'ready', subject: candidate, stepLinked: true }))
+      runTool(repo, 'tools/cairn-active.mjs')
+      repo.commit(`Ready ${id} candidate ${candidate.slice(0, 7)}`, [rec, 'project/coding-paths/ACTIVE.md'])
+      repo.push(['origin', branch])
+      git(repo.dir, 'checkout', '-q', 'main')
+      const merged = repo.mergeNoFf(branch, `Merge ${branch}`, { isTrunk: true })
+      repo.push(['origin', 'main'])
+
+      return { repo, id, branch, closeBranch, rec, step, journal, base: kitBase, digest, candidate, merged, seedBase: base }
+    }
+
+    const makeIsolatedClose = (ctx, mutate = null) => {
+      const { repo, id, branch, closeBranch, rec, journal, base, digest, candidate, merged } = ctx
+      git(repo.dir, 'checkout', '-q', '-b', closeBranch, merged)
+      const doneText = pathRecord({ id, branch, base, digest, status: 'done', subject: candidate, stepLinked: true })
+        .replace('  resolution: null', '  resolution: completed')
+      write(repo.dir, rec, doneText)
+      write(repo.dir, journal, journalEntry({ id, subject: candidate, merged }))
+      runTool(repo, 'tools/cairn-active.mjs')
+      if (mutate) mutate(ctx)
+      const touched = git(repo.dir, 'status', '--porcelain', '-uall').split('\n').filter(Boolean).map((l) => l.replace(/^\s*\S+\s+/, ''))
+      const closeCommit = repo.commit(`Close ${id} candidate ${candidate.slice(0, 7)}`, touched)
+      repo.push(['origin', closeBranch])
+      return closeCommit
+    }
+
+    // Variant A: build base state up to integration merge M once, then clone for A1–A6.
+    const ctxABase = await makeVariantARepo('base')
+    const cloneVariantA = (label) => {
+      const dir = mkdtempSync(join(tmpdir(), `cairn-cycle-s13-a-${label}-`))
+      const remote = `${dir}.git`
+      execFileSync('git', ['clone', '--quiet', '--bare', ctxABase.repo.remote, remote], { env: IDENTITY })
+      execFileSync('git', ['clone', '--quiet', '--branch', 'main', `file://${remote}`, dir], { env: IDENTITY })
+      installPrOnlyTrunkHook(remote)
+      const repo = {
+        dir, remote, metrics: { commits: 0, remoteContentPushes: 0, remoteBranchDeletes: 0, trunkWrites: 0, authoredArtifactSet: new Set(), protocolEvents: [] },
+        cleanup: () => { rmSync(dir, { recursive: true, force: true }); rmSync(remote, { recursive: true, force: true }) },
+        commit: (msg, paths) => { git(dir, 'add', ...paths); git(dir, 'commit', '-qm', msg); return git(dir, 'rev-parse', 'HEAD') },
+        mergeNoFf: (b, msg) => { git(dir, 'merge', '-q', '--no-ff', '-m', msg, b); return git(dir, 'rev-parse', 'HEAD') },
+        push: (args) => git(dir, 'push', '-q', ...args),
+        event: () => {}
+      }
+      return { ...ctxABase, repo }
+    }
+    let variantAMetrics
+    let v120Verdict
+    let v42bVerdict
+    try {
+      // Negative test: direct push of plain closure commit to protected main is refused.
+      assertDirectPushRejected(ctxABase.repo, ctxABase.journal, 'plain closure refused\n', 'variantA-direct-done')
+
+      const ctxA = cloneVariantA('main')
+      ctxA.repo.metrics = {
+        commits: ctxABase.repo.metrics.commits,
+        remoteContentPushes: ctxABase.repo.metrics.remoteContentPushes,
+        remoteBranchDeletes: ctxABase.repo.metrics.remoteBranchDeletes,
+        trunkWrites: ctxABase.repo.metrics.trunkWrites,
+        authoredArtifactSet: new Set(ctxABase.repo.metrics.authoredArtifactSet),
+        protocolEvents: []
+      }
+      try {
+        const closeCommit = makeIsolatedClose(ctxA)
+        ctxA.repo.metrics.commits += 1
+        ctxA.repo.metrics.remoteContentPushes += 1
+        ctxA.repo.metrics.authoredArtifactSet.add(ctxA.journal)
+        git(ctxA.repo.dir, 'checkout', '-q', 'main')
+        const closureMerge = ctxA.repo.mergeNoFf(ctxA.closeBranch, `Merge ${ctxA.closeBranch}`)
+        ctxA.repo.metrics.commits += 1
+        ctxA.repo.metrics.trunkWrites += 1
+        ctxA.repo.push(['origin', 'main'])
+        ctxA.repo.metrics.remoteContentPushes += 1
+
+        // Run BOTH genuine pinned checkers against the exact same landed commit and base.
+        v120Verdict = checker120.run(ctxA.repo.dir, '--branch', 'main', '--base', ctxA.merged)
+        v42bVerdict = checker42b.run(ctxA.repo.dir, '--branch', 'main', '--base', ctxA.merged)
+
+        assert.equal(v120Verdict.ok, false, 'pinned 1.2.0 must refuse pull-request closure merge carrying done')
+        assert.ok(v120Verdict.blocking.includes('acceptance'), `expected 1.2.0 acceptance refusal, got: ${v120Verdict.messages.join('; ')}`)
+        assert.equal(v42bVerdict.ok, true, `post-020 host 42be70f must admit faithful closure merge, got: ${v42bVerdict.messages.join('; ')}`)
+        variantAControls.positive += 1
+
+        // Fresh bare-remote concordance check (no path branch/worktree needed).
+        const reader = freshBareRemoteReader(ctxA.repo.remote, 's13-fresh-a')
+        try {
+          git(reader.dir, 'fetch', '--prune', '-q', 'origin', 'refs/heads/*:refs/remotes/origin/*')
+          assert.equal(git(reader.dir, 'rev-parse', 'origin/main'), closureMerge)
+          assert.equal(git(reader.dir, 'rev-parse', 'origin/main^1'), ctxA.merged)
+          assert.equal(git(reader.dir, 'rev-parse', 'origin/main^2'), closeCommit)
+          assert.equal(git(reader.dir, 'rev-parse', `${closureMerge}^{tree}`), git(reader.dir, 'rev-parse', `${closeCommit}^{tree}`))
+          assert.equal(isAncestor(reader.dir, ctxA.candidate, ctxA.merged), true)
+          assert.equal(git(reader.dir, 'show', 'origin/main:project/coding-paths/ACTIVE.md').includes(ctxA.id), false)
+        } finally {
+          reader.cleanup()
+        }
+
+        variantAMetrics = {
+          commits: ctxA.repo.metrics.commits,
+          remoteContentPushes: ctxA.repo.metrics.remoteContentPushes,
+          remoteBranchDeletes: ctxA.repo.metrics.remoteBranchDeletes,
+          trunkWrites: ctxA.repo.metrics.trunkWrites,
+          authoredArtifacts: ctxA.repo.metrics.authoredArtifactSet.size
+        }
+        assert.deepEqual(variantAMetrics, { commits: 7, remoteContentPushes: 6, remoteBranchDeletes: 0, trunkWrites: 3, authoredArtifacts: 4 })
+      } finally { ctxA.repo.cleanup() }
+
+      // Adverse A1–A6 on cloned base state (single-variable mutations).
+      const checkVariantAAdverse = (label, expectedRule, fn) => {
+        const c = cloneVariantA(label)
+        try {
+          const baseRef = fn(c) ?? c.merged
+          const v = checker42b.run(c.repo.dir, '--branch', 'main', '--base', baseRef)
+          assert.equal(v.ok, false, `${label}: expected refusal`)
+          assert.ok(v.blocking.includes(expectedRule), `${label}: expected ${expectedRule}, got: ${v.messages.join('; ')}`)
+          variantAControls.negative += 1
+        } finally { c.repo.cleanup() }
+      }
+
+      checkVariantAAdverse('hidden-prod', 'acceptance', (c) => {
+        makeIsolatedClose(c, (x) => { write(x.repo.dir, 'src/clamp.js', SEED_CLAMP_JS) })
+        git(c.repo.dir, 'checkout', '-q', 'main')
+        c.repo.mergeNoFf(c.closeBranch, `Merge ${c.closeBranch}`)
+      })
+      checkVariantAAdverse('absent-cand', 'journal-entry', (c) => {
+        makeIsolatedClose(c, (x) => { write(x.repo.dir, x.journal, journalEntry({ id: x.id, subject: x.seedBase, merged: x.merged })) })
+        git(c.repo.dir, 'checkout', '-q', 'main')
+        c.repo.mergeNoFf(c.closeBranch, `Merge ${c.closeBranch}`)
+      })
+      checkVariantAAdverse('withdrawn', 'acceptance', (c) => {
+        git(c.repo.dir, 'checkout', '-q', '-b', 'withdraw-ready', c.merged)
+        write(c.repo.dir, c.rec, pathRecord({
+          id: c.id, branch: c.branch, base: c.base, digest: c.digest, status: 'running', subject: c.candidate, stepLinked: true
+        }))
+        runTool(c.repo, 'tools/cairn-active.mjs')
+        c.repo.commit('Withdraw ready', [c.rec, 'project/coding-paths/ACTIVE.md'])
+        git(c.repo.dir, 'checkout', '-q', 'main')
+        const withdrawnBase = c.repo.mergeNoFf('withdraw-ready', 'Merge withdrawal')
+        c.merged = withdrawnBase
+        makeIsolatedClose(c)
+        git(c.repo.dir, 'checkout', '-q', 'main')
+        c.repo.mergeNoFf(c.closeBranch, `Merge ${c.closeBranch}`)
+        return withdrawnBase
+      })
+      checkVariantAAdverse('tree-tamper', 'acceptance', (c) => {
+        makeIsolatedClose(c)
+        git(c.repo.dir, 'checkout', '-q', 'main')
+        git(c.repo.dir, 'merge', '-q', '--no-ff', '--no-commit', c.closeBranch)
+        write(c.repo.dir, 'docs/modules/application.md', '# Application\n\nSilent merge-time edit.\n')
+        git(c.repo.dir, 'add', 'docs/modules/application.md')
+        git(c.repo.dir, 'commit', '-qm', 'Tampered closure merge')
+      })
+      checkVariantAAdverse('writer-tamper', 'acceptance', (c) => {
+        makeIsolatedClose(c, (x) => {
+          const tampered = pathRecord({ id: x.id, branch: x.branch, base: x.base, digest: x.digest, status: 'done', subject: x.candidate, stepLinked: true })
+            .replace('  resolution: null', '  resolution: completed')
+            .replace('  assigned_writer: cycle-author', '  assigned_writer: other-writer')
+          write(x.repo.dir, x.rec, tampered)
+        })
+        git(c.repo.dir, 'checkout', '-q', 'main')
+        c.repo.mergeNoFf(c.closeBranch, `Merge ${c.closeBranch}`)
+      })
+      checkVariantAAdverse('journal-ic-mismatch', 'journal-entry', (c) => {
+        makeIsolatedClose(c, (x) => { write(x.repo.dir, x.journal, journalEntry({ id: x.id, subject: x.candidate, merged: x.base })) })
+        git(c.repo.dir, 'checkout', '-q', 'main')
+        c.repo.mergeNoFf(c.closeBranch, `Merge ${c.closeBranch}`)
+      })
+    } finally { ctxABase.repo.cleanup() }
+
+    // -----------------------------------------------------------------------
+    // Variant B: closure derived from integration merge + durable evidence
+    //            (hook installed BEFORE opening; every push/commit counted)
+    // -----------------------------------------------------------------------
+    const idB = 'CP-S13-B01'
+    const branchB = 'path/cp-s13-b01'
+    const basePathB = `project/coding-paths/${idB}`
+    const journalPathB = `project/log/${idB}.json`
+    const setupB = (label, { omitReview = false, extraBranchFile = null } = {}) => {
+      const repo = createRepo(`s13-b-${label}`)
+      git(repo.dir, 'init', '-q', '-b', 'main')
+      write(repo.dir, 'docs/modules/application.md', '# Application\n\nClamp helper.\n')
+      repo.commit('Initial baseline', ['docs/modules/application.md'], { count: false })
+      repo.initRemote()
+      const base = seedProduct(repo)
+      installPrOnlyTrunkHook(repo.remote)
+      assertDirectPushRejected(repo, 'opening-probe.txt', 'must be refused\n', `variantB-${label}-opening-probe`)
+
+      // Non-bypass opening via register/* merge onto protected main.
+      const regBranch = `register/${idB.toLowerCase()}`
+      const scopeText = `${idB}: fix clamp inclusive max and update docs/modules/application.md`
+      const scopeDigest = sha256(scopeText)
+      git(repo.dir, 'checkout', '-q', '-b', regBranch, base)
+      write(repo.dir, `${basePathB}/opening.json`, `${JSON.stringify({
+        id: idB, base, mode: 'implementation', acceptedBy: 'cycle-owner', scopeText, scopeDigest, writes: ['src/clamp.js', 'docs/modules/application.md'], authorizesIntegration: false
+      }, null, 2)}\n`)
+      repo.commit(`${idB}: open via register branch`, [`${basePathB}/opening.json`])
+      repo.push(['origin', regBranch])
+      git(repo.dir, 'checkout', '-q', 'main')
+      const regMerge = repo.mergeNoFf(regBranch, `Merge ${regBranch}`, { isTrunk: true })
+      repo.push(['origin', 'main'])
+
+      // Implementation on path/* branch matching Variant A (src/clamp.js + docs/modules/application.md).
+      git(repo.dir, 'checkout', '-q', '-b', branchB, regMerge)
+      assert.equal(runProductTest(repo.dir).ok, false, 'product test must fail before fix')
+      write(repo.dir, 'src/clamp.js', FIXED_CLAMP_JS)
+      write(repo.dir, 'docs/modules/application.md', '# Application\n\nClamp preserves inclusive max.\n')
+      const candidateFiles = ['src/clamp.js', 'docs/modules/application.md']
+      if (extraBranchFile) {
+        write(repo.dir, extraBranchFile.path, extraBranchFile.content)
+        candidateFiles.push(extraBranchFile.path)
+      }
+      const candidate = repo.commit(`${idB}: fix clamp`, candidateFiles)
+      const after = runProductTest(repo.dir)
+      assert.equal(after.ok, true, 'product test must pass after fix')
+      write(repo.dir, `${basePathB}/state.json`, `${JSON.stringify({
+        id: idB, candidate, checks: { command: 'node --test src/clamp.test.mjs', ok: true, exitCode: after.exitCode, output: after.output.trim(), candidate }
+      }, null, 2)}\n`)
+      repo.commit(`${idB}: publish state`, [`${basePathB}/state.json`])
+      if (!omitReview) {
+        const diffDigest = computeDiffDigest(repo.dir, base, candidate, basePathB)
+        write(repo.dir, `${basePathB}/reviews/REQ-01.json`, `${JSON.stringify({
+          kind: 'request', requestId: 'REQ-01', status: 'in-flight', candidate, diffDigest, author: 'cycle-author', reviewer: 'independent-reviewer', mode: 'scripted'
+        }, null, 2)}\n`)
+        repo.commit(`${idB}: request independent review REQ-01`, [`${basePathB}/reviews/REQ-01.json`])
+        write(repo.dir, `${basePathB}/reviews/VER-01.json`, `${JSON.stringify({
+          kind: 'verdict', requestId: 'REQ-01', candidate, diffDigest, author: 'cycle-author', reviewer: 'independent-reviewer', verdict: 'clean', mode: 'scripted'
+        }, null, 2)}\n`)
+        repo.commit(`${idB}: record clean verdict`, [`${basePathB}/reviews/VER-01.json`])
+      }
+      repo.push(['-u', 'origin', branchB])
+      git(repo.dir, 'checkout', '-q', 'main')
+      return { repo, base, scopeDigest, candidate }
+    }
+    const publishDelegationViaMerge = (repo, { id: delId = 'DEL-01', candidate, scopeDigest, validity = 'valid', authorizedEffects = ['merge'] }) => {
+      const dBranch = `delegation/${idB.toLowerCase()}-${delId.toLowerCase()}`
+      const rel = `${basePathB}/approvals/${delId}.json`
+      git(repo.dir, 'checkout', '-q', '-b', dBranch, 'origin/main')
+      write(repo.dir, rel, `${JSON.stringify({
+        kind: 'delegation',
+        id: delId,
+        issuedBy: 'cycle-owner',
+        candidate,
+        scopeDigest,
+        validity,
+        authorizedEffects,
+        mode: 'scripted'
+      }, null, 2)}\n`)
+      repo.commit(`${idB}: ${delId} (${validity})`, [rel])
+      repo.push(['origin', dBranch])
+      git(repo.dir, 'checkout', '-q', '-B', 'main', 'origin/main')
+      repo.mergeNoFf(dBranch, `Merge ${dBranch}`, { isTrunk: true })
+      repo.push(['origin', 'main'])
+    }
+
+    // Main Variant B (pull-request on PR-only trunk): direct plain journal push is refused,
+    // so durable journal lands via a --no-ff merge commit (no separate `done` closure PR).
+    let variantBPrMetrics
+    {
+      const { repo, scopeDigest, candidate } = setupB('pr-main')
+      try {
+        assertDirectPushRejected(repo, journalPathB, '{}\n', 'variantB-pr-direct-journal')
+        publishDelegationViaMerge(repo, { candidate, scopeDigest })
+        const integ = executeDelegatedIntegration(repo, idB, { requestedEffects: ['merge'] })
+        assert.equal(integ.integrated, true, `expected delegated integration to succeed, got: ${integ.reason}`)
+        repo.metrics.commits += 1
+        repo.metrics.trunkWrites += 1
+        repo.metrics.remoteContentPushes += 1
+        const ic = remoteRefSha(repo.dir)
+        // Land PR journal via non-bypass --no-ff merge commit.
+        const jBranch = `journal/${idB.toLowerCase()}`
+        git(repo.dir, 'checkout', '-q', '-b', jBranch, 'origin/main')
+        write(repo.dir, journalPathB, `${JSON.stringify({
+          id: idB, transport: 'pull-request', subjectCommit: candidate, integrationCommit: ic, mode: 'simulated'
+        }, null, 2)}\n`)
+        repo.commit(`${idB}: PR journal`, [journalPathB])
+        repo.push(['origin', jBranch])
+        git(repo.dir, 'checkout', '-q', '-B', 'main', 'origin/main')
+        repo.mergeNoFf(jBranch, `Merge ${jBranch}`, { isTrunk: true })
+        repo.push(['origin', 'main'])
+
+        const reader = freshBareRemoteReader(repo.remote, 's13-b-pr-reader')
+        try {
+          const { evaluation: ev } = resumePostIntegration(reader.dir, idB, { transport: 'pull-request' })
+          assert.equal(ev.ok, true, `derived closure must succeed, got: ${ev.reason}`)
+          assert.equal(ev.state, 'complete')
+          assert.equal(ev.integrated, true)
+          assert.equal(ev.journalCommitted, true)
+          assert.equal(ev.closureReady, true)
+        } finally { reader.cleanup() }
+        variantBControls.positive += 1
+        variantBPrMetrics = {
+          commits: repo.metrics.commits,
+          remoteContentPushes: repo.metrics.remoteContentPushes,
+          remoteBranchDeletes: repo.metrics.remoteBranchDeletes,
+          trunkWrites: repo.metrics.trunkWrites,
+          authoredArtifacts: repo.metrics.authoredArtifactSet.size
+        }
+        assert.deepEqual(variantBPrMetrics, { commits: 11, remoteContentPushes: 8, remoteBranchDeletes: 0, trunkWrites: 4, authoredArtifacts: 6 })
+      } finally { repo.cleanup() }
+    }
+
+    // Main Variant B (manual-git on PR-only trunk): journal lands inside the single --no-ff merge.
+    let variantBManualMetrics
+    {
+      const { repo, candidate } = setupB('manual-main')
+      try {
+        git(repo.dir, 'checkout', '-q', '-B', 'main', 'origin/main')
+        const tb = git(repo.dir, 'rev-parse', 'HEAD')
+        git(repo.dir, 'merge', '-q', '--no-ff', '--no-commit', `origin/${branchB}`)
+        write(repo.dir, journalPathB, `${JSON.stringify({
+          id: idB, transport: 'manual-git', subjectCommit: candidate, trunkBefore: tb, mode: 'simulated'
+        }, null, 2)}\n`)
+        git(repo.dir, 'add', journalPathB)
+        git(repo.dir, 'commit', '-qm', `Integrate ${idB} (manual-git)`)
+        repo.metrics.commits += 1
+        repo.metrics.trunkWrites += 1
+        repo.metrics.authoredArtifactSet.add(journalPathB)
+        repo.push(['origin', 'main'])
+        const reader = freshBareRemoteReader(repo.remote, 's13-b-manual-reader')
+        try {
+          const { evaluation: ev } = resumePostIntegration(reader.dir, idB, { transport: 'manual-git' })
+          assert.equal(ev.ok, true)
+          assert.equal(ev.state, 'complete')
+          assert.equal(ev.integrated, true)
+          assert.equal(ev.closureReady, true)
+        } finally { reader.cleanup() }
+        variantBControls.positive += 1
+        variantBManualMetrics = {
+          commits: repo.metrics.commits,
+          remoteContentPushes: repo.metrics.remoteContentPushes,
+          remoteBranchDeletes: repo.metrics.remoteBranchDeletes,
+          trunkWrites: repo.metrics.trunkWrites,
+          authoredArtifacts: repo.metrics.authoredArtifactSet.size
+        }
+        assert.deepEqual(variantBManualMetrics, { commits: 7, remoteContentPushes: 4, remoteBranchDeletes: 0, trunkWrites: 2, authoredArtifacts: 5 })
+      } finally { repo.cleanup() }
+    }
+
+    // Adverse B1–B7 via one shared runner helper.
+    const checkVariantBAdverse = (label, opts, fn) => {
+      const ctx = setupB(label, opts)
+      try {
+        fn(ctx)
+        variantBControls.negative += 1
+      } finally { ctx.repo.cleanup() }
+    }
+
+    checkVariantBAdverse('hidden-prod', {}, ({ repo, scopeDigest, candidate }) => {
+      publishDelegationViaMerge(repo, { candidate, scopeDigest })
+      git(repo.dir, 'checkout', '-q', '-B', 'main', 'origin/main')
+      git(repo.dir, 'merge', '-q', '--no-ff', '--no-commit', `origin/${branchB}`)
+      write(repo.dir, 'src/clamp.js', SEED_CLAMP_JS)
+      git(repo.dir, 'add', 'src/clamp.js')
+      git(repo.dir, 'commit', '-qm', `Tampered merge ${idB}`)
+      git(repo.dir, 'push', '-q', 'origin', 'main')
+      const reader = freshBareRemoteReader(repo.remote, 's13-b-tamper')
+      try {
+        const { evaluation: ev } = resumePostIntegration(reader.dir, idB, { transport: 'pull-request' })
+        assert.equal(ev.ok, false)
+        assert.equal(ev.reason, 'landed-content-mismatch')
+        assert.equal(ev.integrated, true)
+        assert.equal(ev.closureReady, false)
+      } finally { reader.cleanup() }
+    })
+
+    checkVariantBAdverse('absent-cand', {}, ({ repo }) => {
+      const reader = freshBareRemoteReader(repo.remote, 's13-b-absent')
+      try {
+        const { evaluation: ev } = resumePostIntegration(reader.dir, idB, { transport: 'pull-request' })
+        assert.equal(ev.ok, true)
+        assert.equal(ev.state, 'not-integrated')
+        assert.equal(ev.integrated, false)
+        assert.equal(ev.closureReady, false)
+      } finally { reader.cleanup() }
+    })
+
+    checkVariantBAdverse('withdrawn', {}, ({ repo, scopeDigest, candidate }) => {
+      publishDelegationViaMerge(repo, { candidate, scopeDigest })
+      const rBranch = `revoke/${idB.toLowerCase()}-rev-01`
+      const revPath = `${basePathB}/approvals/REV-01.json`
+      git(repo.dir, 'checkout', '-q', '-b', rBranch, 'origin/main')
+      write(repo.dir, revPath, `${JSON.stringify({ kind: 'revocation', revokes: 'DEL-01', issuedBy: 'cycle-owner', mode: 'scripted' }, null, 2)}\n`)
+      repo.commit(`${idB}: revoke DEL-01`, [revPath])
+      repo.push(['origin', rBranch])
+      git(repo.dir, 'checkout', '-q', '-B', 'main', 'origin/main')
+      repo.mergeNoFf(rBranch, `Merge ${rBranch}`, { isTrunk: true })
+      repo.push(['origin', 'main'])
+      const res = executeDelegatedIntegration(repo, idB, { requestedEffects: ['merge'], delegationId: 'DEL-01' })
+      assert.equal(res.integrated, false)
+      assert.equal(res.reason, 'approval-revoked')
+    })
+
+    checkVariantBAdverse('draft', {
+      extraBranchFile: {
+        path: `${basePathB}/drafts/DRF-01.json`,
+        content: `${JSON.stringify({ id: 'DRF-01', status: 'provisional', note: 'open question' }, null, 2)}\n`
+      }
+    }, ({ repo, candidate }) => {
+      git(repo.dir, 'checkout', '-q', '-B', 'main', 'origin/main')
+      const tb = git(repo.dir, 'rev-parse', 'HEAD')
+      git(repo.dir, 'merge', '-q', '--no-ff', '--no-commit', `origin/${branchB}`)
+      write(repo.dir, journalPathB, `${JSON.stringify({ id: idB, transport: 'manual-git', subjectCommit: candidate, trunkBefore: tb, mode: 'simulated' }, null, 2)}\n`)
+      git(repo.dir, 'add', journalPathB)
+      git(repo.dir, 'commit', '-qm', `Integrate ${idB} with unresolved draft`)
+      git(repo.dir, 'push', '-q', 'origin', 'main')
+      const reader = freshBareRemoteReader(repo.remote, 's13-b-draft')
+      try {
+        const { evaluation: ev } = resumePostIntegration(reader.dir, idB, { transport: 'manual-git' })
+        assert.equal(ev.ok, false)
+        assert.equal(ev.reason, 'unresolved-draft')
+        assert.equal(ev.integrated, true)
+        assert.equal(ev.closureReady, false)
+      } finally { reader.cleanup() }
+    })
+
+    for (const [flag, expectedState] of [
+      ['deferredObservationRequired', 'deferred-observation-pending'],
+      ['distributionRequired', 'integrated-journal-committed']
+    ]) {
+      checkVariantBAdverse(`pending-${flag}`, {}, ({ repo, candidate }) => {
+        git(repo.dir, 'checkout', '-q', '-B', 'main', 'origin/main')
+        const tb = git(repo.dir, 'rev-parse', 'HEAD')
+        git(repo.dir, 'merge', '-q', '--no-ff', '--no-commit', `origin/${branchB}`)
+        write(repo.dir, journalPathB, `${JSON.stringify({
+          id: idB, transport: 'manual-git', subjectCommit: candidate, trunkBefore: tb, [flag]: true, mode: 'simulated'
+        }, null, 2)}\n`)
+        git(repo.dir, 'add', journalPathB)
+        git(repo.dir, 'commit', '-qm', `Integrate ${idB} with ${flag}`)
+        git(repo.dir, 'push', '-q', 'origin', 'main')
+        const reader = freshBareRemoteReader(repo.remote, `s13-b-${flag}`)
+        try {
+          const { evaluation: ev } = resumePostIntegration(reader.dir, idB, { transport: 'manual-git' })
+          assert.equal(ev.ok, true)
+          assert.equal(ev.state, expectedState)
+          assert.equal(ev.integrated, true)
+          assert.equal(ev.closureReady, false)
+          assert.equal(ev.waiting, true)
+        } finally { reader.cleanup() }
+      })
+    }
+
+    checkVariantBAdverse('self-review', { omitReview: true }, ({ repo, base, candidate }) => {
+      git(repo.dir, 'checkout', '-q', branchB)
+      const diffDigest = computeDiffDigest(repo.dir, base, candidate, basePathB)
+      write(repo.dir, `${basePathB}/reviews/REQ-01.json`, `${JSON.stringify({
+        kind: 'request', requestId: 'REQ-01', status: 'in-flight', candidate, diffDigest, author: 'author-a', reviewer: 'author-a', mode: 'scripted'
+      }, null, 2)}\n`)
+      repo.commit('self-review request', [`${basePathB}/reviews/REQ-01.json`])
+      write(repo.dir, `${basePathB}/reviews/VER-01.json`, `${JSON.stringify({
+        kind: 'verdict', requestId: 'REQ-01', candidate, diffDigest, author: 'author-a', reviewer: 'author-a', verdict: 'clean', mode: 'scripted'
+      }, null, 2)}\n`)
+      repo.commit('self-review verdict', [`${basePathB}/reviews/VER-01.json`])
+      repo.push(['origin', branchB])
+      const reader = freshBareRemoteReader(repo.remote, 's13-b-self-review')
+      try {
+        const { evaluation: ev } = resumePostIntegration(reader.dir, idB, { transport: 'pull-request' })
+        assert.equal(ev.ok, false)
+        assert.equal(ev.reason, 'review-not-current')
+        assert.equal(ev.closureReady, false)
+      } finally { reader.cleanup() }
+    })
+
+    t.diagnostic(JSON.stringify({
+      protectedClosureComparison: {
+        directPushHookRefusal: 'proven',
+        upfrontOpeningViaMerge: 'feasible-non-bypass',
+        variantA: {
+          mode: 'evidence-only-closure-pr',
+          pinned120: { commit: PINNED_120_COMMIT, ok: v120Verdict.ok, blocking: v120Verdict.blocking, bypassRequired: true },
+          post020Host: { commit: POST_020_COMMIT, ok: v42bVerdict.ok, blocking: v42bVerdict.blocking, bypassRequired: false },
+          controls: variantAControls,
+          metrics: { ...variantAMetrics, humanDecisions: 'scripted', protocolPrompts: 'unavailable', publications: 'unavailable' }
+        },
+        variantB: {
+          mode: 'derived-from-merge-plus-durable-evidence',
+          controls: variantBControls,
+          pullRequestJournalMerge: { ...variantBPrMetrics, note: 'direct plain journal push rejected by hook; landed via --no-ff merge', bypassRequired: false },
+          manualGitSingleMerge: { ...variantBManualMetrics, bypassRequired: false },
+          humanDecisions: 'scripted',
+          protocolPrompts: 'unavailable',
+          publications: 'unavailable'
+        },
+        limits: {
+          localHookSimulation: 'simulated',
+          liveGitHubRulesets: 'unavailable',
+          requiredChecks: 'unavailable',
+          mergeButtonSemantics: 'unavailable',
+          humanTimeSavings: 'unavailable'
+        }
+      }
+    }))
+  } finally {
+    checker120.cleanup()
+    checker42b.cleanup()
+  }
 })

@@ -396,8 +396,27 @@ distinguishing `not-integrated`, `integrated-journal-pending`,
 `integrated-journal-committed`, `deferred-observation-pending`, `distributed`,
 and `complete`; and proving repeated resume triggers neither a second merge nor
 premature closure across missing, altered, deleted, corrupt, or mismatched
-evidence, silent merge edits, and unrelated later trunk work), and no active
-kit changes), and
+evidence, silent merge edits, and unrelated later trunk work), protected-trunk
+closure variant comparison on a disposable bare remote whose `pre-receive` hook
+refuses non-merge pushes to `refs/heads/main` (proven with negative tests
+before opening, closure, and journal publication; comparing Variant A
+evidence-only `close/*` PR — genuine pinned `1.2.0` `d6183c08` blocking
+`acceptance` refusal with `bypassRequired: true` versus `post-020-host`
+`42be70f0` ADR-048 admission with `bypassRequired: false` on the exact same
+landed history, plus 6 adverse controls and fresh-clone concordance — against
+Variant B closure derived from the integration merge and durable evidence
+reusing S08/S12 helpers plus a new `unresolved-draft` guard in
+`evaluatePostIntegration` on `mergedTip`, with 7 adverse controls covering
+tampered merge trees, absent candidates, pre-merge merged `REV-01` revocations
+(not post-merge revocation replay), unresolved drafts on `mergedTip`, pending
+observation/distribution obligations, and pre-merge self-review refusal; install the hook before opening in both variants with
+upfront negative tests and non-bypass `register/*` merges, assert exact
+counted metrics, and measure that a direct plain `pull-request` journal push is
+also rejected by the hook so `pull-request` Variant B still requires a `--no-ff`
+journal merge whereas `manual-git` lands its journal inside the single
+integration merge; reporting local hook simulation, live GitHub rulesets,
+required checks, merge-button semantics, and human time savings honestly as
+`simulated`/`unavailable`), and no active kit changes), and
 [`cairn-protected-closure.test.mjs`](../../tools/cairn-protected-closure.test.mjs)
 (the pinned `940708e04bc891c158c09d128e4c8c1190fd3921` baseline-vs-candidate
 suite for `CP-CAIRN-020`, covering registration, closure surface/field
