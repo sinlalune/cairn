@@ -526,12 +526,13 @@ controls outside `package.json`'s `"files"` list (no active kit, installer, or
 skill edits). One authoritative resolver (`resolveMethod`) reads current
 repo-local `SKILL.md` frontmatter, exact-`scope` `project/skill-precedence.json`
 decisions, and current `availableTools`; `project/skill-index.json` stays a
-discovery aid (`stale` flag only, never authorization). Controls cover
-provenance (`gitCommit: null` when dirty), implicit-winner refusals (including
-same-layer duplicates), deleted required preferred layers (blocking only that
-method), stale index drift (homonymous local skill or changed `requires:`),
-`HOME`/`XDG_CONFIG_HOME` isolation, and state-first `D01`–`D04` selection
-against real repo state. All lookups are tagged `scripted-lookup` rather than
+discovery aid (`stale` flag only, never authorization). `authorizeAction`
+separates explicitly scripted reader interpretation (`scripted-reader`) from
+deterministic authorization — no keyword classifier, no default-to-edit, literal
+`=== true` + matching `mandate.scope` + resolved required method for edits,
+and `D01` pending review bound to `candidateResultDigest` rather than `HEAD`
+(including metadata-only commits, unknown status, changed candidate, and fresh
+clone). All lookups and interpretations remain `scripted` rather than
 independent blind discovery.
 
 ## Testing

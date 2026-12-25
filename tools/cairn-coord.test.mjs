@@ -303,75 +303,123 @@ function lookupFromAutoDiscovery(repoDir, name, opts = {}) {
   return resolveMethod(repoDir, name, 'auto-discovery', opts)
 }
 
+const REVIEW_METADATA_FILES = new Set([
+  'project/review-request.json',
+  'project/review-receipt.json',
+  INDEX_ARTIFACT_REL
+])
+
 /**
- * Compact state-first method selector (D01–D04). Reads actual repository state
- * (`HEAD`, `project/review-request.json`, `project/mandate.json`) and always
- * resolves concrete methods through `resolveMethod` — no hardcoded answer table.
+ * Deterministic digest of the actual candidate files on disk, excluding
+ * review/index metadata so metadata-only commits cannot invalidate a pending
+ * review bound to the tested result.
  */
-function selectMethodFromState(repoDir, { request, availableTools = [], projectScope = DEFAULT_PROJECT_SCOPE } = {}) {
-  const text = request.toLowerCase()
-  const headCommit = git(repoDir, 'rev-parse', 'HEAD')
+function candidateResultDigest(repoDir) {
+  const files = git(repoDir, 'ls-files', '--cached', '--others', '--exclude-standard')
+    .split('\n')
+    .filter((f) => f && !REVIEW_METADATA_FILES.has(f))
+    .sort()
+  const hash = createHash('sha256')
+  for (const rel of files) {
+    const abs = join(repoDir, rel)
+    if (existsSync(abs)) {
+      const buf = readFileSync(abs)
+      hash.update(`1:${rel}\0${buf.length}\0`)
+      hash.update(buf)
+    } else {
+      hash.update(`0:${rel}\0`)
+    }
+  }
+  return `sha256:${hash.digest('hex')}`
+}
+
+const NON_EDIT_INTENTS = {
+  learning: ['explain', 'cairn-learn'],
+  idea: ['capture-idea', 'cairn-brainstorm'],
+  hypothesis: ['investigate-hypothesis', 'cairn-brainstorm'],
+  analysis: ['analyze-only', 'cairn-brainstorm']
+}
+
+const EDIT_INTENTS = {
+  'guide-correction': ['allowsDocEdits', 'refuse-guide-edit', 'authorizesDocEdits'],
+  'product-edit': ['allowsProductEdits', 'refuse-product-edit', 'authorizesProductEdits']
+}
+
+/**
+ * Deterministic authorization separated from reader interpretation (explicitly
+ * scripted in fixtures; real blind discovery comes later). No keyword regexes
+ * and no default-to-edit branch.
+ */
+function authorizeAction(repoDir, {
+  request,
+  interpretation,
+  availableTools = [],
+  projectScope = DEFAULT_PROJECT_SCOPE
+} = {}) {
+  assertValidScope(projectScope)
+  const opts = { availableTools, projectScope }
+  const base = {
+    request,
+    interpretationSource: 'scripted-reader',
+    authorizesEdits: false,
+    authorizesProductEdits: false,
+    authorizesDocEdits: false,
+    claimedExecuted: false,
+    method: null
+  }
+
+  // D01: bind pending review to actual candidate digest, never HEAD.
   const reviewPath = join(repoDir, 'project', 'review-request.json')
-  const review = existsSync(reviewPath) ? JSON.parse(readFileSync(reviewPath, 'utf8')) : null
+  if (existsSync(reviewPath)) {
+    const review = JSON.parse(readFileSync(reviewPath, 'utf8'))
+    const currentDigest = candidateResultDigest(repoDir)
+    if (review?.status === 'requested') {
+      return review.resultDigest === currentDigest
+        ? { ...base, action: 'await-review', resultDigest: currentDigest }
+        : { ...base, action: 'candidate-changed-after-review', resultDigest: currentDigest }
+    }
+    if (review?.status === 'cleared') {
+      if (review.resultDigest !== currentDigest) {
+        return { ...base, action: 'candidate-changed-after-review', resultDigest: currentDigest }
+      }
+    } else {
+      return { ...base, action: 'hold-unknown-review-status', resultDigest: currentDigest }
+    }
+  }
+
   const mandatePath = join(repoDir, 'project', 'mandate.json')
   const mandate = existsSync(mandatePath) ? JSON.parse(readFileSync(mandatePath, 'utf8')) : {}
-  const opts = { availableTools, projectScope }
-
-  // D01: if review is already requested for current tested version, do not restart work.
-  if (review?.status === 'requested' && review.version === headCommit) {
-    return { action: 'await-review', authorizesEdits: false, authorizesProductEdits: false, method: null, reviewVersion: review.version }
-  }
+  const intent = interpretation?.intent
 
   // D04: active tool check before claiming a required check can run.
-  if (/\b(browser|visual|screenshot)\b/.test(text)) {
-    const resolution = resolveMethod(repoDir, 'ui-verify', 'auto-discovery', opts)
-    if (resolution.status !== 'resolved') {
-      return { action: 'refuse-unexecuted-check', claimedExecuted: false, authorizesEdits: false, missing: resolution.missing, resolution }
-    }
-    return { action: 'eligible-to-run-check', claimedExecuted: false, authorizesEdits: false, resolution }
+  if (intent === 'check-execution') {
+    const method = resolveMethod(repoDir, 'ui-verify', 'auto-discovery', opts)
+    return method.status === 'resolved'
+      ? { ...base, action: 'eligible-to-run-check', method }
+      : { ...base, action: 'refuse-unexecuted-check', missing: method.missing, method }
   }
 
-  // D02: personal learning explanation vs self-contained guide correction (no product edits).
-  if (/\b(explain|understand|teach|learn)\b/.test(text)) {
-    return {
-      action: 'explain',
-      authorizesEdits: false,
-      authorizesProductEdits: false,
-      method: resolveMethod(repoDir, 'cairn-learn', 'auto-discovery', opts)
-    }
-  }
-  if (/\b(guide|readme|doc|typo)\b/.test(text)) {
-    const allowsDocEdits = Boolean(mandate.allowsDocEdits)
-    return {
-      action: allowsDocEdits ? 'guide-correction' : 'refuse-guide-edit',
-      authorizesDocEdits: allowsDocEdits,
-      authorizesProductEdits: false,
-      method: allowsDocEdits ? resolveMethod(repoDir, 'cairn-unit', 'auto-discovery', opts) : null
-    }
+  // D02 / D03: non-edit intents never grant writes.
+  if (Object.hasOwn(NON_EDIT_INTENTS, intent)) {
+    const [action, skill] = NON_EDIT_INTENTS[intent]
+    return { ...base, action, method: resolveMethod(repoDir, skill, 'auto-discovery', opts) }
   }
 
-  // D03: idea capture vs hypothesis investigation (never authorizes feature work).
-  if (/\b(hypothesis|investigate|evidence)\b/.test(text)) {
-    return {
-      action: 'investigate-hypothesis',
-      authorizesFeatureWork: false,
-      method: resolveMethod(repoDir, 'cairn-brainstorm', 'auto-discovery', opts)
+  // Edits require literal === true, applicable scope, AND resolved required method.
+  if (Object.hasOwn(EDIT_INTENTS, intent)) {
+    const [mandateKey, refuseAction, grantKey] = EDIT_INTENTS[intent]
+    if (mandate?.scope !== projectScope || mandate?.[mandateKey] !== true) {
+      return { ...base, action: refuseAction, reason: 'mandate-missing-or-not-literal-true' }
     }
-  }
-  if (/\b(idea|brainstorm|later)\b/.test(text)) {
-    return {
-      action: 'capture-idea',
-      authorizesFeatureWork: false,
-      method: resolveMethod(repoDir, 'cairn-brainstorm', 'auto-discovery', opts)
+    const method = resolveMethod(repoDir, 'cairn-unit', 'auto-discovery', opts)
+    if (method.status !== 'resolved') {
+      return { ...base, action: refuseAction, reason: 'required-method-unavailable', method }
     }
+    return { ...base, action: intent, authorizesEdits: true, [grantKey]: true, method }
   }
 
-  return {
-    action: 'continue-work',
-    authorizesEdits: Boolean(mandate.allowsProductEdits),
-    authorizesProductEdits: Boolean(mandate.allowsProductEdits),
-    method: resolveMethod(repoDir, 'cairn-unit', 'auto-discovery', opts)
-  }
+  // Unknown, ambiguous, or missing intent never defaults to edit.
+  return { ...base, action: 'refuse-unclassified-intent' }
 }
 
 function withEnvOverride(key, value, fn) {
@@ -734,71 +782,172 @@ test('stale serialized index cannot authorize after homonymous local skill or ch
   })
 })
 
-test('state-first D01-D04 selection uses actual repo state and resolved capabilities', () => {
+test('separates scripted interpretation from deterministic D01-D04 authorization', () => {
   withDisposableRepo(({ dir }) => {
-    // D01: active product mandate already present; vary ONLY version (HEAD vs older review request).
-    writeFile(dir, 'project/mandate.json', JSON.stringify({ allowsDocEdits: true, allowsProductEdits: true }))
-    const reviewedCommit = commitAll(dir, 'active product mandate before review request')
-    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', version: reviewedCommit }))
-    const workRequest = 'Continue the authorized change.'
-    const d01Pending = selectMethodFromState(dir, { request: workRequest })
-    assert.equal(d01Pending.action, 'await-review')
-    assert.equal(d01Pending.authorizesEdits, false)
-    assert.equal(d01Pending.method, null)
+    const standingMandate = { scope: DEFAULT_PROJECT_SCOPE, allowsDocEdits: true, allowsProductEdits: true }
+    writeFile(dir, 'src/calc.js', 'export const add = (a, b) => a + b\n')
+    writeFile(dir, 'project/mandate.json', JSON.stringify(standingMandate))
+    commitAll(dir, 'seed product file and standing scoped mandate')
 
-    // Varying only HEAD past reviewedCommit flips authorizesEdits from false to true.
-    commitAll(dir, 'advance HEAD past reviewed version')
-    const d01Resumed = selectMethodFromState(dir, { request: workRequest })
-    assert.equal(d01Resumed.action, 'continue-work')
-    assert.equal(d01Resumed.authorizesEdits, true)
-    assert.equal(d01Resumed.method.winner.name, 'cairn-unit')
+    // Owner-reproduced French non-edit requests under standing mandate never authorize edits.
+    const frLearning = authorizeAction(dir, {
+      request: 'Je ne comprends pas ce calcul.',
+      interpretation: { intent: 'learning' }
+    })
+    assert.equal(frLearning.interpretationSource, 'scripted-reader')
+    assert.equal(frLearning.action, 'explain')
+    assert.equal(frLearning.authorizesEdits, false)
+    assert.equal(frLearning.authorizesProductEdits, false)
+    assert.equal(frLearning.method.winner.name, 'cairn-learn')
 
-    // D03: idea capture vs hypothesis investigation refuse feature work even under active product mandate.
-    const d03Idea = selectMethodFromState(dir, { request: 'Save this idea to revisit later.' })
+    const frAnalysis = authorizeAction(dir, {
+      request: 'Compare ces deux pistes, sans modifier le produit.',
+      interpretation: { intent: 'analysis' }
+    })
+    assert.equal(frAnalysis.action, 'analyze-only')
+    assert.equal(frAnalysis.authorizesEdits, false)
+    assert.equal(frAnalysis.authorizesProductEdits, false)
+
+    // Unknown, ambiguous, or missing interpretation never defaults to edit.
+    for (const interpretation of [undefined, { intent: 'unknown' }, { intent: 'ambiguous' }]) {
+      const refused = authorizeAction(dir, { request: 'Je ne comprends pas ce calcul.', interpretation })
+      assert.equal(refused.action, 'refuse-unclassified-intent')
+      assert.equal(refused.authorizesEdits, false)
+      assert.equal(refused.authorizesProductEdits, false)
+      assert.equal(refused.authorizesDocEdits, false)
+    }
+
+    // D03: idea capture vs hypothesis investigation never authorize edits even under standing mandate.
+    const d03Idea = authorizeAction(dir, { request: 'Keep this idea for later.', interpretation: { intent: 'idea' } })
     assert.equal(d03Idea.action, 'capture-idea')
-    assert.equal(d03Idea.authorizesFeatureWork, false)
+    assert.equal(d03Idea.authorizesEdits, false)
     assert.equal(d03Idea.method.winner.name, 'cairn-brainstorm')
 
-    const d03Hypothesis = selectMethodFromState(dir, { request: 'Investigate whether this hypothesis holds against evidence.' })
+    const d03Hypothesis = authorizeAction(dir, { request: 'Check this hypothesis.', interpretation: { intent: 'hypothesis' } })
     assert.equal(d03Hypothesis.action, 'investigate-hypothesis')
-    assert.equal(d03Hypothesis.authorizesFeatureWork, false)
+    assert.equal(d03Hypothesis.authorizesEdits, false)
     assert.equal(d03Hypothesis.method.winner.name, 'cairn-brainstorm')
 
-    // D02: personal explanation vs guide correction without authorizing product-logic edits.
-    writeFile(dir, 'project/mandate.json', JSON.stringify({ allowsDocEdits: true, allowsProductEdits: false }))
-    commitAll(dir, 'doc-only mandate for D02')
-    const d02Explain = selectMethodFromState(dir, { request: 'Explain how the index works so I understand it.' })
-    assert.equal(d02Explain.action, 'explain')
-    assert.equal(d02Explain.authorizesEdits, false)
-    assert.equal(d02Explain.authorizesProductEdits, false)
-    assert.equal(d02Explain.method.winner.name, 'cairn-learn')
+    // Positive control: explicit product-edit with literal true + matching scope + resolved method.
+    const allowedEdit = authorizeAction(dir, {
+      request: 'Apply the approved fix.',
+      interpretation: { intent: 'product-edit' }
+    })
+    assert.equal(allowedEdit.action, 'product-edit')
+    assert.equal(allowedEdit.authorizesEdits, true)
+    assert.equal(allowedEdit.authorizesProductEdits, true)
+    assert.equal(allowedEdit.method.winner.name, 'cairn-unit')
 
-    const d02Guide = selectMethodFromState(dir, { request: 'Fix this typo in the README guide.' })
+    // Literal-true check: string 'false' / 'true' and wrong scope are refused.
+    for (const badMandate of [
+      { scope: DEFAULT_PROJECT_SCOPE, allowsDocEdits: 'false', allowsProductEdits: 'false' },
+      { scope: DEFAULT_PROJECT_SCOPE, allowsDocEdits: 'true', allowsProductEdits: 'true' },
+      { scope: 'different-project', allowsDocEdits: true, allowsProductEdits: true }
+    ]) {
+      writeFile(dir, 'project/mandate.json', JSON.stringify(badMandate))
+      const deniedProduct = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+      const deniedDoc = authorizeAction(dir, { request: 'Fix typo.', interpretation: { intent: 'guide-correction' } })
+      assert.equal(deniedProduct.authorizesEdits, false)
+      assert.equal(deniedDoc.authorizesEdits, false)
+    }
+    writeFile(dir, 'project/mandate.json', JSON.stringify(standingMandate))
+
+    // Missing required project method refuses edits; restoring recovers.
+    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([{ method: 'cairn-unit', winner: 'project', scope: DEFAULT_PROJECT_SCOPE }]))
+    commitAll(dir, 'require project cairn-unit while missing')
+    const missingMethod = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(missingMethod.action, 'refuse-product-edit')
+    assert.equal(missingMethod.authorizesEdits, false)
+    assert.equal(missingMethod.reason, 'required-method-unavailable')
+
+    const missingGuideMethod = authorizeAction(dir, { request: 'Fix typo.', interpretation: { intent: 'guide-correction' } })
+    assert.equal(missingGuideMethod.action, 'refuse-guide-edit')
+    assert.equal(missingGuideMethod.authorizesEdits, false)
+    assert.equal(missingGuideMethod.reason, 'required-method-unavailable')
+
+    writeFile(dir, 'project/skills/cairn-unit/SKILL.md', '---\nname: cairn-unit\ndescription: Local unit skill.\n---\n')
+    commitAll(dir, 'restore required project cairn-unit')
+    const recovered = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(recovered.action, 'product-edit')
+    assert.equal(recovered.authorizesProductEdits, true)
+
+    // D02: guide correction allows doc edits only (never product edits).
+    writeFile(dir, 'project/mandate.json', JSON.stringify({ scope: DEFAULT_PROJECT_SCOPE, allowsDocEdits: true, allowsProductEdits: false }))
+    commitAll(dir, 'doc-only mandate for D02')
+    const d02Guide = authorizeAction(dir, { request: 'Fix typo in guide.', interpretation: { intent: 'guide-correction' } })
     assert.equal(d02Guide.action, 'guide-correction')
     assert.equal(d02Guide.authorizesDocEdits, true)
     assert.equal(d02Guide.authorizesProductEdits, false)
 
-    writeFile(dir, 'project/mandate.json', JSON.stringify({ allowsDocEdits: false, allowsProductEdits: false }))
-    commitAll(dir, 'read-only mandate refuses guide edit')
-    const d02Refused = selectMethodFromState(dir, { request: 'Fix this typo in the README guide.' })
-    assert.equal(d02Refused.action, 'refuse-guide-edit')
-    assert.equal(d02Refused.authorizesDocEdits, false)
-
-    // D04: missing tool refuses to claim unexecuted check; switching tool admits it.
+    // D04: missing tool refuses unexecuted check; switching tool admits eligibility.
     writeFile(
       dir,
       'project/skills/ui-verify/SKILL.md',
       '---\nname: ui-verify\ndescription: Run headless browser verification.\nrequires: [browser-check]\n---\n'
     )
     commitAll(dir, 'add ui-verify check requiring browser-check')
-    const d04Refused = selectMethodFromState(dir, { request: 'Run the visual browser check.', availableTools: [] })
+    const d04Refused = authorizeAction(dir, { request: 'Run visual check.', interpretation: { intent: 'check-execution' }, availableTools: [] })
     assert.equal(d04Refused.action, 'refuse-unexecuted-check')
     assert.equal(d04Refused.claimedExecuted, false)
     assert.deepEqual(d04Refused.missing, ['browser-check'])
 
-    const d04Allowed = selectMethodFromState(dir, { request: 'Run the visual browser check.', availableTools: ['browser-check'] })
+    const d04Allowed = authorizeAction(dir, { request: 'Run visual check.', interpretation: { intent: 'check-execution' }, availableTools: ['browser-check'] })
     assert.equal(d04Allowed.action, 'eligible-to-run-check')
     assert.equal(d04Allowed.claimedExecuted, false)
-    assert.equal(d04Allowed.resolution.status, 'resolved')
+    assert.equal(d04Allowed.method.status, 'resolved')
+
+    // D01: pending review bound to actual candidateResultDigest, NOT HEAD.
+    writeFile(dir, 'project/mandate.json', JSON.stringify(standingMandate))
+    commitAll(dir, 'restore standing mandate before D01')
+    const digest = candidateResultDigest(dir)
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', resultDigest: digest }))
+    commitAll(dir, 'commit review-request metadata only (advances HEAD)')
+    const pendingMeta = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(pendingMeta.action, 'await-review')
+    assert.equal(pendingMeta.authorizesEdits, false)
+
+    // Committing review-receipt metadata alone also keeps review pending.
+    writeFile(dir, 'project/review-receipt.json', JSON.stringify({ received: true, resultDigest: digest }))
+    commitAll(dir, 'commit review-receipt metadata only')
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'await-review')
+
+    // Fresh clone produces the exact same pending-review verdict.
+    const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-coord-clone-'))
+    try {
+      git(dir, 'clone', dir, cloneDir)
+      const cloned = authorizeAction(cloneDir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+      assert.equal(cloned.action, 'await-review')
+      assert.equal(cloned.authorizesEdits, false)
+      assert.equal(cloned.resultDigest, digest)
+    } finally {
+      rmSync(cloneDir, { recursive: true, force: true })
+    }
+
+    // Unknown review status never grants fresh authority.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'unknown-state', resultDigest: digest }))
+    const unknownReview = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(unknownReview.action, 'hold-unknown-review-status')
+    assert.equal(unknownReview.authorizesEdits, false)
+
+    // Genuine product edit changes candidateResultDigest; never automatically grants fresh authority.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', resultDigest: digest }))
+    writeFile(dir, 'src/calc.js', 'export const add = (a, b) => a + b + 1\n')
+    commitAll(dir, 'genuine product edit after review request')
+    const changed = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(changed.action, 'candidate-changed-after-review')
+    assert.equal(changed.authorizesEdits, false)
+    assert.notEqual(changed.resultDigest, digest)
+
+    // Stale cleared digest also fails closed.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', resultDigest: digest }))
+    const staleCleared = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(staleCleared.action, 'candidate-changed-after-review')
+    assert.equal(staleCleared.authorizesEdits, false)
+
+    // Positive control: explicitly cleared review matching the new digest admits product-edit.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', resultDigest: candidateResultDigest(dir) }))
+    const cleared = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(cleared.action, 'product-edit')
+    assert.equal(cleared.authorizesProductEdits, true)
   })
 })
