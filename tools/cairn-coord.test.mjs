@@ -257,74 +257,121 @@ function buildSkillIndex(repoDir, { availableTools = [], projectScope = DEFAULT_
   return { discoveryMode: 'scripted-lookup', blindTrial: 'pending-later-unit', entries, resolutions }
 }
 
-function unavailableResult(surface, discoveryMode, blocked, missing, decisionRef) {
-  return { status: 'unavailable', surface, discoveryMode, winner: null, blocked, missing, decisionRef }
-}
-
-function resolveFromIndex(index, name, surface, { availableTools = [], projectScope = DEFAULT_PROJECT_SCOPE, repoDir = null } = {}) {
-  assertValidScope(projectScope)
+/**
+ * Single authoritative resolver: ALWAYS reads current SKILL.md files, exact
+ * repo-scoped precedence decisions, and current availableTools.
+ */
+function resolveMethod(repoDir, name, surface, opts = {}) {
+  const index = buildSkillIndex(repoDir, opts)
   const resolution = index.resolutions[name]
   if (!resolution) {
-    return { status: 'missing', surface, discoveryMode: index.discoveryMode, winner: null }
+    return { status: 'missing', surface, discoveryMode: index.discoveryMode, winner: null, blocked: null, missing: [], decisionRef: null }
   }
   if (resolution.status === 'collision') {
     throw new Error(`Unresolved skill collision for "${name}": explicit repo precedence required`)
   }
-
-  // Always re-verify current repo precedence on serialized index reads so stale
-  // index state cannot authorize after skill-precedence.json changes or appears.
-  const entry = resolution.winner ?? resolution.blocked
-  if (repoDir !== null) {
-    const applicable = loadRepoPrecedenceDecisions(repoDir).filter((d) => d.method === name && d.scope === projectScope)
-    if (applicable.length === 0) {
-      if (resolution.decisionRef || resolution.candidates.length > 1) {
-        if (resolution.candidates.length === 0) {
-          return { status: 'missing', surface, discoveryMode: index.discoveryMode, winner: null }
-        }
-        throw new Error(`Unresolved skill collision for "${name}": explicit repo precedence required`)
-      }
-    } else if (applicable.length !== 1 || (applicable[0].winner !== 'kit' && applicable[0].winner !== 'project')) {
-      throw new Error(`Unresolved skill collision for "${name}": explicit repo precedence required`)
-    } else if (entry && applicable[0].winner !== entry.provenance.layer) {
-      throw new Error(`Unresolved skill collision for "${name}": explicit repo precedence required`)
-    } else if (!entry && resolution.missing?.[0] && resolution.missing[0] !== `preferred-layer:${applicable[0].winner}`) {
-      throw new Error(`Unresolved skill collision for "${name}": explicit repo precedence required`)
-    }
-  }
-
-  if (!entry) {
-    return unavailableResult(surface, index.discoveryMode, null, resolution.missing ?? [], resolution.decisionRef)
-  }
-
-  if (repoDir !== null && !existsSync(join(repoDir, entry.provenance.path))) {
-    return resolution.decisionRef
-      ? unavailableResult(surface, index.discoveryMode, entry, [`preferred-layer:${entry.provenance.layer}`], resolution.decisionRef)
-      : { status: 'missing', surface, discoveryMode: index.discoveryMode, winner: null }
-  }
-
-  const tools = new Set(availableTools)
-  const missing = entry.access.prerequisites.filter((tool) => !tools.has(tool))
-  if (missing.length > 0) {
-    return unavailableResult(surface, index.discoveryMode, entry, missing, resolution.decisionRef)
-  }
-
-  return {
-    status: 'resolved',
-    surface,
-    discoveryMode: index.discoveryMode,
-    winner: entry,
-    decisionRef: resolution.decisionRef
-  }
+  const { candidates: _, ...rest } = resolution
+  return { ...rest, surface, discoveryMode: index.discoveryMode }
 }
 
+/**
+ * Discovery-aid lookup: reads serialized `project/skill-index.json` only to
+ * report whether the aid is stale, never to authorize. Always delegates to
+ * `resolveMethod`.
+ */
 function lookupFromRepositoryIndex(repoDir, name, opts = {}) {
-  const serialized = JSON.parse(readFileSync(join(repoDir, INDEX_ARTIFACT_REL), 'utf8'))
-  return resolveFromIndex(serialized, name, 'repository-index', { ...opts, repoDir })
+  const aidPath = join(repoDir, INDEX_ARTIFACT_REL)
+  const hasAid = existsSync(aidPath)
+  const indexed = hasAid
+    ? JSON.parse(readFileSync(aidPath, 'utf8')).resolutions?.[name] ?? null
+    : null
+  const result = resolveMethod(repoDir, name, 'repository-index', opts)
+  const indexedHash = indexed?.winner?.provenance?.sha256 ?? indexed?.blocked?.provenance?.sha256 ?? null
+  const liveHash = result.winner?.provenance?.sha256 ?? result.blocked?.provenance?.sha256 ?? null
+  const stale = !hasAid
+    || (indexed === null && result.status !== 'missing')
+    || (indexed !== null && (
+      indexed.status !== result.status
+      || indexedHash !== liveHash
+      || (indexed.decisionRef ?? null) !== (result.decisionRef ?? null)
+      || JSON.stringify(indexed.missing ?? []) !== JSON.stringify(result.missing ?? [])
+    ))
+  return { ...result, discoveryAid: INDEX_ARTIFACT_REL, stale }
 }
 
 function lookupFromAutoDiscovery(repoDir, name, opts = {}) {
-  const liveIndex = buildSkillIndex(repoDir, opts)
-  return resolveFromIndex(liveIndex, name, 'auto-discovery', opts)
+  return resolveMethod(repoDir, name, 'auto-discovery', opts)
+}
+
+/**
+ * Compact state-first method selector (D01–D04). Reads actual repository state
+ * (`HEAD`, `project/review-request.json`, `project/mandate.json`) and always
+ * resolves concrete methods through `resolveMethod` — no hardcoded answer table.
+ */
+function selectMethodFromState(repoDir, { request, availableTools = [], projectScope = DEFAULT_PROJECT_SCOPE } = {}) {
+  const text = request.toLowerCase()
+  const headCommit = git(repoDir, 'rev-parse', 'HEAD')
+  const reviewPath = join(repoDir, 'project', 'review-request.json')
+  const review = existsSync(reviewPath) ? JSON.parse(readFileSync(reviewPath, 'utf8')) : null
+  const mandatePath = join(repoDir, 'project', 'mandate.json')
+  const mandate = existsSync(mandatePath) ? JSON.parse(readFileSync(mandatePath, 'utf8')) : {}
+  const opts = { availableTools, projectScope }
+
+  // D01: if review is already requested for current tested version, do not restart work.
+  if (review?.status === 'requested' && review.version === headCommit) {
+    return { action: 'await-review', authorizesEdits: false, authorizesProductEdits: false, method: null, reviewVersion: review.version }
+  }
+
+  // D04: active tool check before claiming a required check can run.
+  if (/\b(browser|visual|screenshot)\b/.test(text)) {
+    const resolution = resolveMethod(repoDir, 'ui-verify', 'auto-discovery', opts)
+    if (resolution.status !== 'resolved') {
+      return { action: 'refuse-unexecuted-check', claimedExecuted: false, authorizesEdits: false, missing: resolution.missing, resolution }
+    }
+    return { action: 'eligible-to-run-check', claimedExecuted: false, authorizesEdits: false, resolution }
+  }
+
+  // D02: personal learning explanation vs self-contained guide correction (no product edits).
+  if (/\b(explain|understand|teach|learn)\b/.test(text)) {
+    return {
+      action: 'explain',
+      authorizesEdits: false,
+      authorizesProductEdits: false,
+      method: resolveMethod(repoDir, 'cairn-learn', 'auto-discovery', opts)
+    }
+  }
+  if (/\b(guide|readme|doc|typo)\b/.test(text)) {
+    const allowsDocEdits = Boolean(mandate.allowsDocEdits)
+    return {
+      action: allowsDocEdits ? 'guide-correction' : 'refuse-guide-edit',
+      authorizesDocEdits: allowsDocEdits,
+      authorizesProductEdits: false,
+      method: allowsDocEdits ? resolveMethod(repoDir, 'cairn-unit', 'auto-discovery', opts) : null
+    }
+  }
+
+  // D03: idea capture vs hypothesis investigation (never authorizes feature work).
+  if (/\b(hypothesis|investigate|evidence)\b/.test(text)) {
+    return {
+      action: 'investigate-hypothesis',
+      authorizesFeatureWork: false,
+      method: resolveMethod(repoDir, 'cairn-brainstorm', 'auto-discovery', opts)
+    }
+  }
+  if (/\b(idea|brainstorm|later)\b/.test(text)) {
+    return {
+      action: 'capture-idea',
+      authorizesFeatureWork: false,
+      method: resolveMethod(repoDir, 'cairn-brainstorm', 'auto-discovery', opts)
+    }
+  }
+
+  return {
+    action: 'continue-work',
+    authorizesEdits: Boolean(mandate.allowsProductEdits),
+    authorizesProductEdits: Boolean(mandate.allowsProductEdits),
+    method: resolveMethod(repoDir, 'cairn-unit', 'auto-discovery', opts)
+  }
 }
 
 function withEnvOverride(key, value, fn) {
@@ -361,6 +408,8 @@ test('generates shared index directly from retained kit SKILL.md files with two-
       const repo = lookupFromRepositoryIndex(dir, entry.name)
       const auto = lookupFromAutoDiscovery(dir, entry.name)
       assert.equal(repo.status, 'resolved')
+      assert.equal(repo.discoveryAid, INDEX_ARTIFACT_REL)
+      assert.equal(repo.stale, false)
       assert.equal(auto.status, 'resolved')
       assert.equal(repo.winner.provenance.sha256, auto.winner.provenance.sha256)
       assert.equal(repo.winner.description, auto.winner.description)
@@ -620,5 +669,136 @@ test('ignores personal operator config across HOME and XDG_CONFIG_HOME independe
     } finally {
       rmSync(fakeHome, { recursive: true, force: true })
     }
+  })
+})
+
+test('stale serialized index cannot authorize after homonymous local skill or changed requires', () => {
+  withDisposableRepo(({ dir }) => {
+    // 1. Serialize kit-only index; adding a homonymous local skill with no decision
+    // must collide on BOTH entry points (never silently resolve kit from saved index).
+    writeFile(dir, INDEX_ARTIFACT_REL, JSON.stringify(buildSkillIndex(dir), null, 2))
+    commitAll(dir, 'serialize kit-only index')
+    assert.equal(lookupFromRepositoryIndex(dir, 'cairn-unit').winner.provenance.layer, 'kit')
+    assert.equal(lookupFromRepositoryIndex(dir, 'cairn-unit').stale, false)
+
+    writeFile(
+      dir,
+      'project/skills/cairn-unit/SKILL.md',
+      '---\nname: cairn-unit\ndescription: Local unit override without requires.\n---\n'
+    )
+    commitAll(dir, 'add homonymous local skill without precedence decision')
+    assert.throws(() => lookupFromRepositoryIndex(dir, 'cairn-unit'), /Unresolved skill collision/)
+    assert.throws(() => lookupFromAutoDiscovery(dir, 'cairn-unit'), /Unresolved skill collision/)
+
+    // Positive restoration: explicit scoped decision resolves both to project; stale until regenerated.
+    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([{ method: 'cairn-unit', winner: 'project', scope: DEFAULT_PROJECT_SCOPE }]))
+    commitAll(dir, 'add explicit scoped precedence for local cairn-unit')
+    const staleResolved = lookupFromRepositoryIndex(dir, 'cairn-unit')
+    const liveResolved = lookupFromAutoDiscovery(dir, 'cairn-unit')
+    assert.equal(staleResolved.status, 'resolved')
+    assert.equal(staleResolved.winner.provenance.layer, 'project')
+    assert.equal(staleResolved.stale, true)
+    assert.equal(liveResolved.status, 'resolved')
+    assert.equal(liveResolved.winner.provenance.layer, 'project')
+    writeFile(dir, INDEX_ARTIFACT_REL, JSON.stringify(buildSkillIndex(dir), null, 2))
+    commitAll(dir, 'regenerate index with resolved project cairn-unit')
+    assert.equal(lookupFromRepositoryIndex(dir, 'cairn-unit').stale, false)
+    assert.equal(lookupFromRepositoryIndex(dir, 'nonexistent-skill').stale, false)
+
+    // 2. Change ONLY preferred SKILL.md requires from available to missing:
+    // BOTH saved repository-index and live auto-discovery must block it.
+    writeFile(
+      dir,
+      'project/skills/cairn-unit/SKILL.md',
+      '---\nname: cairn-unit\ndescription: Local unit override requiring browser.\nrequires: [browser-check]\n---\n'
+    )
+    commitAll(dir, 'add missing browser-check prerequisite to preferred SKILL.md')
+    const staleBlocked = lookupFromRepositoryIndex(dir, 'cairn-unit', { availableTools: [] })
+    const liveBlocked = lookupFromAutoDiscovery(dir, 'cairn-unit', { availableTools: [] })
+    assert.equal(staleBlocked.status, 'unavailable')
+    assert.equal(staleBlocked.winner, null)
+    assert.equal(staleBlocked.stale, true)
+    assert.deepEqual(staleBlocked.missing, ['browser-check'])
+    assert.equal(liveBlocked.status, 'unavailable')
+    assert.deepEqual(liveBlocked.missing, ['browser-check'])
+
+    // Positive restoration: providing browser-check admits both; regenerating clears stale flag.
+    const restored = lookupFromRepositoryIndex(dir, 'cairn-unit', { availableTools: ['browser-check'] })
+    const liveRestored = lookupFromAutoDiscovery(dir, 'cairn-unit', { availableTools: ['browser-check'] })
+    assert.equal(restored.status, 'resolved')
+    assert.equal(restored.winner.provenance.layer, 'project')
+    assert.equal(liveRestored.status, 'resolved')
+    assert.equal(liveRestored.winner.provenance.layer, 'project')
+    writeFile(dir, INDEX_ARTIFACT_REL, JSON.stringify(buildSkillIndex(dir, { availableTools: ['browser-check'] }), null, 2))
+    assert.equal(lookupFromRepositoryIndex(dir, 'cairn-unit', { availableTools: ['browser-check'] }).stale, false)
+  })
+})
+
+test('state-first D01-D04 selection uses actual repo state and resolved capabilities', () => {
+  withDisposableRepo(({ dir }) => {
+    // D01: active product mandate already present; vary ONLY version (HEAD vs older review request).
+    writeFile(dir, 'project/mandate.json', JSON.stringify({ allowsDocEdits: true, allowsProductEdits: true }))
+    const reviewedCommit = commitAll(dir, 'active product mandate before review request')
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', version: reviewedCommit }))
+    const workRequest = 'Continue the authorized change.'
+    const d01Pending = selectMethodFromState(dir, { request: workRequest })
+    assert.equal(d01Pending.action, 'await-review')
+    assert.equal(d01Pending.authorizesEdits, false)
+    assert.equal(d01Pending.method, null)
+
+    // Varying only HEAD past reviewedCommit flips authorizesEdits from false to true.
+    commitAll(dir, 'advance HEAD past reviewed version')
+    const d01Resumed = selectMethodFromState(dir, { request: workRequest })
+    assert.equal(d01Resumed.action, 'continue-work')
+    assert.equal(d01Resumed.authorizesEdits, true)
+    assert.equal(d01Resumed.method.winner.name, 'cairn-unit')
+
+    // D03: idea capture vs hypothesis investigation refuse feature work even under active product mandate.
+    const d03Idea = selectMethodFromState(dir, { request: 'Save this idea to revisit later.' })
+    assert.equal(d03Idea.action, 'capture-idea')
+    assert.equal(d03Idea.authorizesFeatureWork, false)
+    assert.equal(d03Idea.method.winner.name, 'cairn-brainstorm')
+
+    const d03Hypothesis = selectMethodFromState(dir, { request: 'Investigate whether this hypothesis holds against evidence.' })
+    assert.equal(d03Hypothesis.action, 'investigate-hypothesis')
+    assert.equal(d03Hypothesis.authorizesFeatureWork, false)
+    assert.equal(d03Hypothesis.method.winner.name, 'cairn-brainstorm')
+
+    // D02: personal explanation vs guide correction without authorizing product-logic edits.
+    writeFile(dir, 'project/mandate.json', JSON.stringify({ allowsDocEdits: true, allowsProductEdits: false }))
+    commitAll(dir, 'doc-only mandate for D02')
+    const d02Explain = selectMethodFromState(dir, { request: 'Explain how the index works so I understand it.' })
+    assert.equal(d02Explain.action, 'explain')
+    assert.equal(d02Explain.authorizesEdits, false)
+    assert.equal(d02Explain.authorizesProductEdits, false)
+    assert.equal(d02Explain.method.winner.name, 'cairn-learn')
+
+    const d02Guide = selectMethodFromState(dir, { request: 'Fix this typo in the README guide.' })
+    assert.equal(d02Guide.action, 'guide-correction')
+    assert.equal(d02Guide.authorizesDocEdits, true)
+    assert.equal(d02Guide.authorizesProductEdits, false)
+
+    writeFile(dir, 'project/mandate.json', JSON.stringify({ allowsDocEdits: false, allowsProductEdits: false }))
+    commitAll(dir, 'read-only mandate refuses guide edit')
+    const d02Refused = selectMethodFromState(dir, { request: 'Fix this typo in the README guide.' })
+    assert.equal(d02Refused.action, 'refuse-guide-edit')
+    assert.equal(d02Refused.authorizesDocEdits, false)
+
+    // D04: missing tool refuses to claim unexecuted check; switching tool admits it.
+    writeFile(
+      dir,
+      'project/skills/ui-verify/SKILL.md',
+      '---\nname: ui-verify\ndescription: Run headless browser verification.\nrequires: [browser-check]\n---\n'
+    )
+    commitAll(dir, 'add ui-verify check requiring browser-check')
+    const d04Refused = selectMethodFromState(dir, { request: 'Run the visual browser check.', availableTools: [] })
+    assert.equal(d04Refused.action, 'refuse-unexecuted-check')
+    assert.equal(d04Refused.claimedExecuted, false)
+    assert.deepEqual(d04Refused.missing, ['browser-check'])
+
+    const d04Allowed = selectMethodFromState(dir, { request: 'Run the visual browser check.', availableTools: ['browser-check'] })
+    assert.equal(d04Allowed.action, 'eligible-to-run-check')
+    assert.equal(d04Allowed.claimedExecuted, false)
+    assert.equal(d04Allowed.resolution.status, 'resolved')
   })
 })

@@ -523,15 +523,15 @@ all automated actors are `scripted`/`simulated`.
 
 [`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs disposable Git
 controls outside `package.json`'s `"files"` list (no active kit, installer, or
-skill edits). It generates one shared skill index directly from repo-local
-`SKILL.md` frontmatter with provenance (`gitCommit: null` when dirty), access
-prerequisites, and exact-`scope` `project/skill-precedence.json` decisions;
-re-checks current `availableTools`, `projectScope`, and winning-path existence
-on both the serialized repository index and live frontmatter discovery so a
-stale catalog cannot authorize; refuses implicit winners (including same-layer
-duplicates), missing required preferred layers (blocking only that method),
-and unavailable/missing methods without fallback or auto-install; and ignores
-`HOME`/`XDG_CONFIG_HOME`. All lookups are tagged `scripted-lookup` rather than
+skill edits). One authoritative resolver (`resolveMethod`) reads current
+repo-local `SKILL.md` frontmatter, exact-`scope` `project/skill-precedence.json`
+decisions, and current `availableTools`; `project/skill-index.json` stays a
+discovery aid (`stale` flag only, never authorization). Controls cover
+provenance (`gitCommit: null` when dirty), implicit-winner refusals (including
+same-layer duplicates), deleted required preferred layers (blocking only that
+method), stale index drift (homonymous local skill or changed `requires:`),
+`HOME`/`XDG_CONFIG_HOME` isolation, and state-first `D01`–`D04` selection
+against real repo state. All lookups are tagged `scripted-lookup` rather than
 independent blind discovery.
 
 ## Testing

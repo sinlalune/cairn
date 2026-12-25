@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-022
   route: full
   status: running
-  current_step: S02
+  current_step: S03
   base_commit: d059ec2df87389ee6521a162685bbe9ee27de998
   branch: path/cp-cairn-022
   assigned_writer: cairn-unit
@@ -103,21 +103,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-25 (*« Enregistrer 
 
 - **S01** — complete (`steps/S01.md`): shared skill index generated directly from repo-local `SKILL.md` frontmatter and disposable Git controls (`tools/cairn-coord.test.mjs`, 5/5 pass, `scripted-lookup` only); `docs/modules/application.md` updated; recorded 1 runtime-required owner launch after registration separately from scope approval and pending trial counters.
 - **S02** — complete (`steps/S02.md`): hardened `tools/cairn-coord.test.mjs` against stale capabilities, non-applicable/blank scope (including stale `skill-precedence.json` drift), and deleted required preferred `SKILL.md` (with or without kit counterpart), with neighboring positive controls (6/6 pass, `npm test` 411/411 pass); recorded 1 owner choice of sequencing separately from launch-only prompts and trials.
+- **S03** — complete (`steps/S03.md`): unified authorization into one authoritative `resolveMethod` reading current files, exact `projectScope` decision, and `availableTools` (`project/skill-index.json` is a discovery aid with `stale` flag only), added stale homonymous/changed-`requires:` controls with positive restoration, and added compact state-first `D01`–`D04` selection (8/8 pass, `npm test` 413/413 pass); recorded 1 additional owner choice separately from launch-only prompts and trials.
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : a2153dd2b3bbf4fcb81b155bf46d0c94d381b96c
-unit   : 2
+commit : 3ed0b3784aa7b0e68b8dab14d0324354e4361ddd
+unit   : 3
 base   : d059ec2df87389ee6521a162685bbe9ee27de998
 trunk  : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
 ```
 
 ### Next action
 
-Await owner direction for `S03` (e.g. state-first method selection `D01`–`D04` or the independent fresh-session blind-discovery trial). Do not start `S03`, the blind trial, or integration without explicit owner direction.
+Await owner direction for `S04` (e.g. independent fresh-session blind-discovery trial or local skill composition/update preservation `D05`–`D09`). Do not start `S04`, the blind trial, or integration without explicit owner direction.
 
 ### Blockers
 
@@ -126,9 +127,9 @@ None.
 ### Observed runtime counters
 
 - Opening scope approval: `1` (registration PR `#49`, merged at `b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645`).
-- Runtime-required owner launch after registration: `1` (to start `S01`; tracked separately from scope approval and future trial counters).
-- Owner choice of sequencing: `1` (selecting `S02` to harden the index before the blind-discovery trial; tracked separately from launch-only prompts and trial prompts).
-- Blind-discovery trial prompts: `pending` (all `S01`/`S02` lookups are `scripted-lookup`).
+- Runtime-required owner launch after registration: `1` (`S01`).
+- Owner choice of sequencing / scope: `2` (`S02` index hardening; `S03` unified resolver and `D01`–`D04`; tracked separately from launch-only prompts and trial prompts).
+- Blind-discovery trial prompts: `pending` (all `S01`–`S03` lookups are `scripted-lookup`).
 - Multi-step continuation trial prompts: `pending`.
 
 ### Reading order
