@@ -379,7 +379,19 @@ review-lifecycle proofs; verifying exact candidate, scope digest, `writes:`,
 unrelated vs overlapping intervening trunk changes, missing/inaccessible/unknown-validity
 proofs, later restrictions, `manual-git` revocation replay when a parent preserves
 an earlier approval, and separation of merge from deploy or bundled unauthorized
-effects before any remote side effect), and no active kit changes), and
+effects before any remote side effect), post-integration and journal verification
+across `manual-git` and simulated `pull-request` (evaluating freshly initialized
+bare remote readers with no working tree or local branch state; binding exact
+reviewed candidate, `git merge-tree --write-tree` landed-tree fidelity at the
+first-parent integration commit, and transport-specific committed journal
+evidence — non-circular `trunkBefore` inside the `manual-git` merge commit vs
+separate post-merge `pull-request` commit naming `integrationCommit`;
+distinguishing `not-integrated`, `integrated-journal-pending`,
+`integrated-journal-committed`, `deferred-observation-pending`, `distributed`,
+and `complete`; and proving repeated resume triggers neither a second merge nor
+premature closure across missing, altered, deleted, corrupt, or mismatched
+evidence, silent merge edits, and unrelated later trunk work), and no active
+kit changes), and
 [`cairn-protected-closure.test.mjs`](../../tools/cairn-protected-closure.test.mjs)
 (the pinned `940708e04bc891c158c09d128e4c8c1190fd3921` baseline-vs-candidate
 suite for `CP-CAIRN-020`, covering registration, closure surface/field
