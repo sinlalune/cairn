@@ -7,13 +7,13 @@ timestamp: 2026-12-24T00:00:00Z
 cairn:
   id: CP-CAIRN-021
   route: full
-  status: running
+  status: ready
   current_step: S14
   base_commit: 42be70f01e0e7a15440a9d341685131d94013566
   branch: path/cp-cairn-021
   assigned_writer: cairn-unit
   depends_on: []
-  subject_commit: null
+  subject_commit: 23cc2a106da9488ef4908909cd069905e61804f9
   resolution: null
   writes:
     - tools/cairn-pilot.mjs
@@ -124,7 +124,7 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-24 (`Enregistrer et 
 ### Checkpoint
 
 ```text
-commit : 070c4314dcaa915198e93b2bc3fdc1d36279ddcf
+commit : 23cc2a106da9488ef4908909cd069905e61804f9
 unit   : 14
 base   : 42be70f01e0e7a15440a9d341685131d94013566
 trunk  : 42be70f01e0e7a15440a9d341685131d94013566
