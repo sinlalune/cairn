@@ -424,6 +424,101 @@ protection, exact Git-tree journal references, faithful PR closure merges,
 preserved `manual-git`, and fresh-clone concordance using local `pre-receive`
 hooks — not a live GitHub ruleset/check proof).
 
+## Experimental cycle synthesis (`CP-CAIRN-021`, S14)
+
+**Verdict (owner decision: *Consigner l’échec et terminer le bilan*):** the
+experimental derived-from-merge closure variant (Variant B) **fails the
+recommendation threshold** and is **not adopted**. The active kit, checker,
+rules, and skills remain unchanged; the current ADR-048 evidence-only `close/*`
+closure PR (`42be70f01e0e7a15440a9d341685131d94013566`) is retained. Per the
+owner's decision, no prototype repair was applied to `evaluatePostIntegration`
+or `resumePostIntegration` in `tools/cairn-cycle.test.mjs`. A documented
+negative result retains the current rule rather than authorizing adoption.
+
+### Reproduced Variant B safeguard failures (not green guarantees)
+
+Alongside the S13 Variant B positive controls, S14 records two reproducible
+real-history negative cases against a clean control on a bare remote with a
+`pre-receive` hook rejecting non-merge pushes to `refs/heads/main`:
+
+| Case | Independent violation proof on `origin/main` | Observed `resumePostIntegration` verdict | Classification |
+| :-- | :-- | :-- | :-- |
+| Clean control | `src/clamp.js` equals `FIXED_CLAMP_JS`; `node --test src/clamp.test.mjs` passes; no `REV-01.json` | `ok: true`, `state: 'complete'`, `closureReady: true` | Clean baseline |
+| PR `journal/*` merge also reverting `src/clamp.js` to `SEED_CLAMP_JS` | `src/clamp.js` on `origin/main` equals `SEED_CLAMP_JS`; `node --test src/clamp.test.mjs` fails (`ok: false`) | `ok: true`, `state: 'complete'`, `closureReady: true` | **Failed safeguard** (false green) |
+| `DEL-01` revoked by `REV-01` on trunk before integration; simulated external merge lands branch, then clean `journal/*` merge | `executeDelegatedIntegration` refuses (`approval-revoked`, `integrated: false`); `REV-01.json` revoking `DEL-01` exists on `origin/main` | `ok: true`, `state: 'complete'`, `closureReady: true` | **Failed safeguard** (false green) |
+
+Both failures share the same root cause: `evaluatePostIntegration` anchors its
+landed-tree check only at `integrationCommit` against `parents[1]`, never
+verifying subsequent `journal/*` merge commits on `origin/main` and never
+replaying `approvals/` revocations against `origin/main`. S13's `withdrawn`
+control only exercised pre-merge `executeDelegatedIntegration`, and S13's
+`self-review` control left the branch unmerged — neither proved post-merge
+safeguarding.
+
+### Cross-regime comparison (unprotected vs protected kept separate)
+
+All figures below come directly from the recorded disposable-repository runs
+(`S01` and `S13`). Commits and pushes are never conflated; `protocolPrompts`
+and `publications` are reported as `unavailable` where not directly instrumented;
+all automated actors are `scripted`/`simulated`.
+
+**Unprotected `pull-request` baseline (`S01` harness after `S02` shared-opening fix, no `pre-receive` hook):**
+
+| Regime | Commits | Remote content pushes | Branch deletes | Trunk writes | Protocol artifacts | Human decisions | Observed fixture events | Real prompts / site deployments / time savings |
+| :-- | --: | --: | --: | --: | --: | :-- | --: | :-- |
+| `git-review` | 2 | 2 | 0 | 1 | 0 | 1 (scripted) | 0 | `unavailable` |
+| Pinned `cairn-1.2.0` (`d6183c08`) | 6 | 5 | 1 | 3 | 4 | 2 (scripted) | 12 | `unavailable` |
+| `post-020-host` (`42be70f0`) | 6 | 5 | 1 | 3 | 4 | 2 (scripted) | 12 | `unavailable` |
+| `experimental` (shared pre-edit opening, no opening re-confirm, no intermediate narrative) | 4 | 3 | 0 | 2 | 2 | 1 (scripted) | 2 | `unavailable` |
+
+**Protected-trunk bare remote (`S13`, `pre-receive` hook rejecting non-merge pushes to `refs/heads/main`):**
+
+| Variant | Commits | Remote content pushes | Branch deletes | Trunk writes | Authored artifacts | Bypass required | Verdict |
+| :-- | --: | --: | --: | --: | --: | :-- | :-- |
+| Variant A — `1.2.0` (`d6183c08`) evidence-only `close/*` PR | — | — | — | — | — | **Yes** (`acceptance` blocking) | Refused (comparison baseline) |
+| Variant A — `42be70f0` (ADR-048) evidence-only `close/*` PR | 7 | 6 | 0 | 3 | 4 | **No** | Admitted; 6/6 adverse controls refused; retained |
+| Variant B — `pull-request` (`DEL-01` + `journal/*` `--no-ff` merge) | 11 | 8 | 0 | 4 | 6 | No (local hook) | **Failed** (2 S14 false greens; more writes/commits/artifacts than A) |
+| Variant B — `manual-git` (single merge carrying journal) | 7 | 4 | 0 | 2 | 5 | No (local hook) | Incomplete / **not recommended** (same post-merge revocation gap) |
+
+### Controls, shifted costs, recommendation threshold, and limits
+
+- **Non-equivalent controls:** `S01` ran without a `pre-receive` hook; `S13`/`S14`
+  ran with one. In `S13`, Variant A tested genuine pinned `cairn-check.mjs`
+  verdicts (`1.2.0` vs `42be70f0`) while Variant B tested the custom
+  experimental prototype (`evaluatePostIntegration`/`resumePostIntegration`).
+  Direct plain `pull-request` journal pushes were rejected by the hook, forcing
+  Variant B `pull-request` to land its journal via a `--no-ff` merge commit —
+  increasing commits (`11` vs `7`), remote content pushes (`8` vs `6`), trunk
+  writes (`4` vs `3`), and authored artifacts (`6` vs `4`) relative to
+  Variant A. Costs were **shifted, not removed**.
+- **Missing upfront closure proof (Variant B):** opening feasibility via
+  `register/*` merge was proven upfront, and direct plain journal pushes were
+  proven rejected, but Variant B did not establish an upfront non-bypass
+  post-integration closure proof comparable to Variant A's real checker check on
+  the landed closure tree.
+- **Recommendation threshold:** on the simple bounded correction, the
+  `apples-to-apples` suite showed fewer commits (`4` vs `6`), protocol
+  artifacts (`2` vs `4`), and observed fixture events (`2` vs `12`; real human
+  prompts remain `unavailable`) when dropping the redundant opening
+  confirmation and intermediate narrative in an unprotected single-pass
+  harness, and `S04` showed bare-remote recovery worked only after persisting
+  `scopeText` bound to `scopeDigest` (two fresh-session blind handoff reads,
+  distinct from scripted actors). However, under protected-trunk closure,
+  Variant B failed authorization and integrity control (both S14 false greens)
+  and added ceremony on `pull-request`. **Decision: retain the current rule
+  and ADR-048 closure PR.**
+- **Explicit limits:**
+  - The bare-remote `pre-receive` hook only refuses pushes to `refs/heads/main`
+    with fewer than 3 `git rev-list --parents` tokens (i.e. it accepts any local
+    merge commit push). It is **NOT** proof of live GitHub rulesets, required
+    status checks, or merge-button semantics.
+  - All approvals, delegations, revocations, reviews, and transport events in
+    automated tests are `scripted`/`simulated` (only the two `S04` blind reads
+    used fresh independent sessions).
+  - Live GitHub Pages deployment counts (`publications`), `protocolPrompts` in
+    `S13`/`S14`, and `humanTimeSavings` are `unavailable` and never inferred
+    from automated runs.
+
 ## Testing
 
 `npm run cairn-test` runs Node's own runner over `tools/*.test.mjs`, and

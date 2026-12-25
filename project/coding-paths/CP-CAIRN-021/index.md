@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-021
   route: full
   status: running
-  current_step: S13
+  current_step: S14
   base_commit: 42be70f01e0e7a15440a9d341685131d94013566
   branch: path/cp-cairn-021
   assigned_writer: cairn-unit
@@ -117,21 +117,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-24 (`Enregistrer et 
 - **[S11](./steps/S11.md)** — post-integration and journal verification across manual-git and simulated pull-request — COMPLETE
 - **[S12](./steps/S12.md)** — anchor post-merge recovery in immutable integration parents and validate landed metadata and flags — COMPLETE
 - **[S13](./steps/S13.md)** — compare protected-trunk closure variants on a direct-push-rejecting bare remote — COMPLETE
+- **[S14](./steps/S14.md)** — record Variant B safeguard failures and final synthesis verdict — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 14e4f013664be680ea59fbdde1279648ed4fd77f
-unit   : 13
+commit : 070c4314dcaa915198e93b2bc3fdc1d36279ddcf
+unit   : 14
 base   : 42be70f01e0e7a15440a9d341685131d94013566
 trunk  : 42be70f01e0e7a15440a9d341685131d94013566
 ```
 
 ### Next action
 
-Run `S14` (final synthesis unit) on `path/cp-cairn-021` to evaluate all experimental results against the recommendation threshold and record the verdict, shifted/added costs, behavior, and limits in `docs/modules/application.md` and `tools/soundness.md`.
+Present the checked `CP-CAIRN-021` candidate (`S01`–`S14`, Variant B negative conclusion retaining the ADR-048 closure PR) and documented gaps/limits to the owner for review; do not transition to `ready`, open a PR, integrate, or remove the worktree without owner authorization.
 
 ### Owner standing communication preference
 

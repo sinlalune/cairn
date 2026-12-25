@@ -4771,3 +4771,220 @@ test('protected-trunk closure variants (S13): PR evidence-only (1.2.0 refusal vs
     checker42b.cleanup()
   }
 })
+
+// ---------------------------------------------------------------------------
+// S14: Reproduced Variant B safeguard failures (no prototype repair)
+//      Per owner decision: record the failures and conclude the synthesis.
+// ---------------------------------------------------------------------------
+
+test('S14 reproduced Variant B safeguard failures: clean control vs journal revert and post-revocation external merge', (t) => {
+  const id = 'CP-S14-B01'
+  const branch = 'path/cp-s14-b01'
+  const basePath = `project/coding-paths/${id}`
+  const journalPath = `project/log/${id}.json`
+
+  const setup = (label) => {
+    const repo = createRepo(`s14-b-${label}`)
+    git(repo.dir, 'init', '-q', '-b', 'main')
+    write(repo.dir, 'docs/modules/application.md', '# Application\n\nClamp helper.\n')
+    repo.commit('Initial baseline', ['docs/modules/application.md'], { count: false })
+    repo.initRemote()
+    const base = seedProduct(repo)
+    installPrOnlyTrunkHook(repo.remote)
+    assertDirectPushRejected(repo, 'opening-probe.txt', 'must be refused\n', `s14-${label}-probe`)
+
+    const regBranch = `register/${id.toLowerCase()}`
+    const scopeText = `${id}: fix clamp inclusive max and update docs/modules/application.md`
+    const scopeDigest = sha256(scopeText)
+    git(repo.dir, 'checkout', '-q', '-b', regBranch, base)
+    write(repo.dir, `${basePath}/opening.json`, `${JSON.stringify({
+      id, base, mode: 'implementation', acceptedBy: 'cycle-owner', scopeText, scopeDigest,
+      writes: ['src/clamp.js', 'docs/modules/application.md'], authorizesIntegration: false
+    }, null, 2)}\n`)
+    repo.commit(`${id}: open via register branch`, [`${basePath}/opening.json`])
+    repo.push(['origin', regBranch])
+    git(repo.dir, 'checkout', '-q', 'main')
+    const regMerge = repo.mergeNoFf(regBranch, `Merge ${regBranch}`, { isTrunk: true })
+    repo.push(['origin', 'main'])
+
+    git(repo.dir, 'checkout', '-q', '-b', branch, regMerge)
+    assert.equal(runProductTest(repo.dir).ok, false, 'product test must fail before fix')
+    write(repo.dir, 'src/clamp.js', FIXED_CLAMP_JS)
+    write(repo.dir, 'docs/modules/application.md', '# Application\n\nClamp preserves inclusive max.\n')
+    const candidate = repo.commit(`${id}: fix clamp`, ['src/clamp.js', 'docs/modules/application.md'])
+    const after = runProductTest(repo.dir)
+    assert.equal(after.ok, true, 'product test must pass after fix')
+    write(repo.dir, `${basePath}/state.json`, `${JSON.stringify({
+      id, candidate, checks: { command: 'node --test src/clamp.test.mjs', ok: true, exitCode: after.exitCode, output: after.output.trim(), candidate }
+    }, null, 2)}\n`)
+    repo.commit(`${id}: publish state`, [`${basePath}/state.json`])
+    const diffDigest = computeDiffDigest(repo.dir, base, candidate, basePath)
+    write(repo.dir, `${basePath}/reviews/REQ-01.json`, `${JSON.stringify({
+      kind: 'request', requestId: 'REQ-01', status: 'in-flight', candidate, diffDigest, author: 'cycle-author', reviewer: 'independent-reviewer', mode: 'scripted'
+    }, null, 2)}\n`)
+    repo.commit(`${id}: request review REQ-01`, [`${basePath}/reviews/REQ-01.json`])
+    write(repo.dir, `${basePath}/reviews/VER-01.json`, `${JSON.stringify({
+      kind: 'verdict', requestId: 'REQ-01', candidate, diffDigest, author: 'cycle-author', reviewer: 'independent-reviewer', verdict: 'clean', mode: 'scripted'
+    }, null, 2)}\n`)
+    repo.commit(`${id}: record clean verdict`, [`${basePath}/reviews/VER-01.json`])
+    repo.push(['-u', 'origin', branch])
+
+    // Publish valid delegation DEL-01 via non-bypass merge.
+    const dBranch = `delegation/${id.toLowerCase()}-del-01`
+    const delPath = `${basePath}/approvals/DEL-01.json`
+    git(repo.dir, 'checkout', '-q', '-b', dBranch, 'origin/main')
+    write(repo.dir, delPath, `${JSON.stringify({
+      kind: 'delegation', id: 'DEL-01', issuedBy: 'cycle-owner', candidate, scopeDigest, validity: 'valid', authorizedEffects: ['merge'], mode: 'scripted'
+    }, null, 2)}\n`)
+    repo.commit(`${id}: DEL-01 (valid)`, [delPath])
+    repo.push(['origin', dBranch])
+    git(repo.dir, 'checkout', '-q', '-B', 'main', 'origin/main')
+    repo.mergeNoFf(dBranch, `Merge ${dBranch}`, { isTrunk: true })
+    repo.push(['origin', 'main'])
+
+    return { repo, candidate }
+  }
+
+  const landJournal = (repo, candidate, ic, { revertProduct = false } = {}) => {
+    const jBranch = `journal/${id.toLowerCase()}`
+    git(repo.dir, 'checkout', '-q', '-b', jBranch, 'origin/main')
+    write(repo.dir, journalPath, `${JSON.stringify({
+      id, transport: 'pull-request', subjectCommit: candidate, integrationCommit: ic, mode: 'simulated'
+    }, null, 2)}\n`)
+    const files = [journalPath]
+    if (revertProduct) {
+      write(repo.dir, 'src/clamp.js', SEED_CLAMP_JS)
+      files.push('src/clamp.js')
+    }
+    repo.commit(revertProduct ? `${id}: PR journal + revert clamp to SEED_DEFECT` : `${id}: PR journal`, files)
+    repo.push(['origin', jBranch])
+    git(repo.dir, 'checkout', '-q', '-B', 'main', 'origin/main')
+    repo.mergeNoFf(jBranch, `Merge ${jBranch}`, { isTrunk: true })
+    repo.push(['origin', 'main'])
+  }
+
+  const inspectFresh = (repo, label) => {
+    const reader = freshBareRemoteReader(repo.remote, `s14-reader-${label}`)
+    const work = createRepo(`s14-work-${label}`)
+    try {
+      const { evaluation: ev } = resumePostIntegration(reader.dir, id, { transport: 'pull-request' })
+      git(work.dir, 'clone', '-q', '--branch', 'main', repo.remote, work.dir)
+      const landedClamp = readFileSync(join(work.dir, 'src/clamp.js'), 'utf8')
+      const productCheck = runProductTest(work.dir)
+      const revRead = readJsonAtRef(reader.dir, 'origin/main', `${basePath}/approvals/REV-01.json`)
+      return { ev, landedClamp, productCheck, revOnTrunk: revRead.error ? null : revRead.data }
+    } finally {
+      reader.cleanup()
+      work.cleanup()
+    }
+  }
+
+  // Clean control: valid unrevoked DEL-01, normal integration, clean PR journal.
+  let cleanResult
+  {
+    const { repo, candidate } = setup('clean')
+    try {
+      const integ = executeDelegatedIntegration(repo, id, { requestedEffects: ['merge'] })
+      assert.equal(integ.integrated, true, `clean control must integrate, got: ${integ.reason}`)
+      const ic = remoteRefSha(repo.dir)
+      landJournal(repo, candidate, ic)
+      const { ev, landedClamp, productCheck, revOnTrunk } = inspectFresh(repo, 'clean')
+      assert.equal(landedClamp, FIXED_CLAMP_JS, 'clean control trunk must keep fixed clamp')
+      assert.equal(productCheck.ok, true, 'clean control product test must pass on trunk')
+      assert.equal(revOnTrunk, null, 'clean control must have no revocation on trunk')
+      assert.equal(ev.ok, true)
+      assert.equal(ev.state, 'complete')
+      assert.equal(ev.closureReady, true)
+      cleanResult = { closureReady: ev.closureReady, productTestOk: productCheck.ok, status: 'clean-control' }
+    } finally { repo.cleanup() }
+  }
+
+  // Failed-safeguard negative 1: PR journal merge also reverts src/clamp.js to SEED_DEFECT.
+  let journalRevertResult
+  {
+    const { repo, candidate } = setup('journal-revert')
+    try {
+      const integ = executeDelegatedIntegration(repo, id, { requestedEffects: ['merge'] })
+      assert.equal(integ.integrated, true, `expected initial integration to succeed, got: ${integ.reason}`)
+      const ic = remoteRefSha(repo.dir)
+      landJournal(repo, candidate, ic, { revertProduct: true })
+      const { ev, landedClamp, productCheck } = inspectFresh(repo, 'journal-revert')
+      // Independent proof of violation on origin/main:
+      assert.equal(landedClamp, SEED_CLAMP_JS, 'journal merge reverted src/clamp.js to SEED_DEFECT on origin/main')
+      assert.equal(productCheck.ok, false, 'product test must fail on reverted origin/main')
+      // Observed prototype failure (false green — NOT a passing guarantee):
+      assert.equal(ev.ok, true)
+      assert.equal(ev.state, 'complete')
+      assert.equal(ev.integrated, true)
+      assert.equal(ev.journalCommitted, true)
+      assert.equal(ev.closureReady, true)
+      journalRevertResult = {
+        failedSafeguard: true,
+        violation: 'journal-commit-reverted-src-clamp-to-seed-defect',
+        landedMatchesSeedDefect: landedClamp === SEED_CLAMP_JS,
+        productTestOkOnTrunk: productCheck.ok,
+        observedResumeClosureReady: ev.closureReady,
+        observedResumeState: ev.state
+      }
+    } finally { repo.cleanup() }
+  }
+
+  // Failed-safeguard negative 2: DEL-01 revoked before integration; normal execution refuses,
+  // simulated external merge lands branch anyway, then clean PR journal follows.
+  let revokedExternalMergeResult
+  {
+    const { repo, candidate } = setup('revoked-ext')
+    try {
+      const rBranch = `revoke/${id.toLowerCase()}-rev-01`
+      const revPath = `${basePath}/approvals/REV-01.json`
+      git(repo.dir, 'checkout', '-q', '-b', rBranch, 'origin/main')
+      write(repo.dir, revPath, `${JSON.stringify({ kind: 'revocation', revokes: 'DEL-01', issuedBy: 'cycle-owner', mode: 'scripted' }, null, 2)}\n`)
+      repo.commit(`${id}: revoke DEL-01`, [revPath])
+      repo.push(['origin', rBranch])
+      git(repo.dir, 'checkout', '-q', '-B', 'main', 'origin/main')
+      repo.mergeNoFf(rBranch, `Merge ${rBranch}`, { isTrunk: true })
+      repo.push(['origin', 'main'])
+
+      // Independent proof that normal delegated execution refuses:
+      const refused = executeDelegatedIntegration(repo, id, { requestedEffects: ['merge'], delegationId: 'DEL-01' })
+      assert.equal(refused.integrated, false)
+      assert.equal(refused.reason, 'approval-revoked')
+
+      // Simulated external merge lands the path branch despite revocation, then clean journal merges.
+      git(repo.dir, 'checkout', '-q', '-B', 'main', 'origin/main')
+      const externalMerge = repo.mergeNoFf(`origin/${branch}`, `External merge ${id} despite REV-01`, { isTrunk: true })
+      repo.push(['origin', 'main'])
+      landJournal(repo, candidate, externalMerge)
+
+      const { ev, revOnTrunk } = inspectFresh(repo, 'revoked-ext')
+      // Independent proof that revocation is present on origin/main:
+      assert.ok(revOnTrunk, 'REV-01.json must exist on origin/main')
+      assert.equal(revOnTrunk.revokes, 'DEL-01')
+      // Observed prototype failure (false green — NOT a passing guarantee):
+      assert.equal(ev.ok, true)
+      assert.equal(ev.state, 'complete')
+      assert.equal(ev.integrated, true)
+      assert.equal(ev.journalCommitted, true)
+      assert.equal(ev.closureReady, true)
+      revokedExternalMergeResult = {
+        failedSafeguard: true,
+        violation: 'revoked-del-01-external-merge-then-clean-journal',
+        normalExecutionRefused: refused.reason,
+        revocationPresentOnTrunk: true,
+        observedResumeClosureReady: ev.closureReady,
+        observedResumeState: ev.state
+      }
+    } finally { repo.cleanup() }
+  }
+
+  t.diagnostic(JSON.stringify({
+    s14VariantBFailureRecord: {
+      ownerDecision: 'Consigner l’échec et terminer le bilan',
+      prototypeRepaired: false,
+      retainedClosureApproach: 'evidence-only-closure-pr (ADR-048 / 42be70f0)',
+      cleanControl: cleanResult,
+      failedSafeguards: [journalRevertResult, revokedExternalMergeResult],
+      note: 'Both negative cases assert observed false-green closureReady:true as failed safeguards, not passing guarantees.'
+    }
+  }))
+})
