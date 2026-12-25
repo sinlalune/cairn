@@ -101,26 +101,33 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-25 (*« Enregistrer 
 
 ## Steps
 
-- **S01** — not started; awaits protected registration PR merge on `main` and creation of `path/cp-cairn-022`
+- **S01** — complete (`steps/S01.md`): shared skill index generated directly from repo-local `SKILL.md` frontmatter and disposable Git controls (`tools/cairn-coord.test.mjs`, 5/5 pass, `scripted-lookup` only); `docs/modules/application.md` updated; recorded 1 runtime-required owner launch after registration separately from scope approval and pending trial counters.
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : pending registration commit
-unit   : 0
+commit : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
+unit   : 1
 base   : d059ec2df87389ee6521a162685bbe9ee27de998
-trunk  : d059ec2df87389ee6521a162685bbe9ee27de998
+trunk  : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
 ```
 
 ### Next action
 
-After this protected registration pull request is independently verified, green in CI, and merged on `main` (keeping this commit — no squash, no rebase-merge, no bypass), create and publish `path/cp-cairn-022` in its dedicated worktree and start `S01`.
+Await owner direction for `S02`: implement state-first method selection (`D01`–`D04`, `M01`–`M02`, `M10`) and/or schedule the independent fresh-session blind-discovery trial. Do not start `S02` or integrate this path without explicit owner direction.
 
 ### Blockers
 
 None.
+
+### Observed runtime counters
+
+- Opening scope approval: `1` (registration PR `#49`, merged at `b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645`).
+- Runtime-required owner launch after registration: `1` (to start `S01`; tracked separately from scope approval and future trial counters).
+- Blind-discovery trial prompts: `pending` (all `S01` lookups are `scripted-lookup`).
+- Multi-step continuation trial prompts: `pending`.
 
 ### Reading order
 

@@ -519,6 +519,19 @@ all automated actors are `scripted`/`simulated`.
     `S13`/`S14`, and `humanTimeSavings` are `unavailable` and never inferred
     from automated runs.
 
+### Experimental coordination fixture (`tools/cairn-coord.test.mjs`)
+
+[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs disposable Git
+controls outside `package.json`'s `"files"` list (no active kit, installer, or
+skill edits). It generates one shared skill index directly from repo-local
+`SKILL.md` frontmatter with provenance (`gitCommit: null` when dirty), access
+prerequisites, and explicit `project/skill-precedence.json` decisions; checks
+two-surface parity between the serialized repository index and live
+frontmatter discovery; refuses implicit winners (including same-layer
+duplicates) and unavailable/missing methods without fallback or auto-install;
+and ignores `HOME`/`XDG_CONFIG_HOME`. All lookups are tagged `scripted-lookup`
+rather than independent blind discovery.
+
 ## Testing
 
 `npm run cairn-test` runs Node's own runner over `tools/*.test.mjs`, and
