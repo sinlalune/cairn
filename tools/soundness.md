@@ -319,3 +319,19 @@ likewise simulate a PR-only trunk and prove checker verdicts and fresh-clone
 Git concordance (ADR-048). They do not prove live GitHub ruleset enforcement,
 required-check gating, or merge-button semantics; those require confirmation on
 a real hosted pull request.
+
+The `CP-CAIRN-021` S14 reproduction in `tools/cairn-cycle.test.mjs` illustrates
+the same unsound-proxy failure mode on the experimental Variant B closure
+prototype (`evaluatePostIntegration`/`resumePostIntegration`): checking only
+`integrationCommit` against `parents[1]` left `resumePostIntegration` returning
+`closureReady: true` over two independently proven violations — (1) a
+subsequent `pull-request` `journal/*` merge that reverted `src/clamp.js` to
+`SEED_CLAMP_JS` (failing `node --test src/clamp.test.mjs` on `origin/main`),
+and (2) a `DEL-01` delegation revoked by `REV-01` on `origin/main` before a
+simulated external merge landed the branch followed by a clean `journal/*`
+merge. The owner recorded the failure without repairing the prototype and
+retained the ADR-048 evidence-only closure PR; a negative trial result retains
+the active rule rather than authorizing adoption. Because the local
+`pre-receive` hook accepts any local merge commit push, and automated actors
+are `scripted`/`simulated`, these runs neither prove live GitHub ruleset
+enforcement nor support inferred human time savings.

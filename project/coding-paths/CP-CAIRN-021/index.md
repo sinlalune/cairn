@@ -7,13 +7,13 @@ timestamp: 2026-12-24T00:00:00Z
 cairn:
   id: CP-CAIRN-021
   route: full
-  status: running
-  current_step: S01
+  status: ready
+  current_step: S14
   base_commit: 42be70f01e0e7a15440a9d341685131d94013566
   branch: path/cp-cairn-021
   assigned_writer: cairn-unit
   depends_on: []
-  subject_commit: null
+  subject_commit: 23cc2a106da9488ef4908909cd069905e61804f9
   resolution: null
   writes:
     - tools/cairn-pilot.mjs
@@ -104,26 +104,49 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-24 (`Enregistrer et 
 
 ## Steps
 
-- **S01** — not started; created by the first unit on `path/cp-cairn-021` after registration lands on `origin/main`
+- **[S01](./steps/S01.md)** — apples-to-apples comparative harness on disposable repositories — COMPLETE
+- **[S02](./steps/S02.md)** — shared openings, concurrent entrants, and honest event counts — COMPLETE (five publisher defects later corrected in `S03`)
+- **[S03](./steps/S03.md)** — harden experimental shared-opening publisher against all five S02 defects — COMPLETE
+- **[S04](./steps/S04.md)** — lost-working-copy recovery from bare Git remote and two fresh-session blind handoff reads — COMPLETE
+- **[S05](./steps/S05.md)** — harden recovery against vanished evidence, unapproved lifts, and stale reviews — COMPLETE
+- **[S06](./steps/S06.md)** — review-lifecycle guards, transcription fidelity, and invalidation — COMPLETE
+- **[S07](./steps/S07.md)** — five-field request/verdict matching and order-proof variants — COMPLETE
+- **[S08](./steps/S08.md)** — delegated integration checks and side-effect guards — COMPLETE
+- **[S09](./steps/S09.md)** — harden S08 restriction vocabulary, remote-ref presence, and unresolved-draft guards — COMPLETE
+- **[S10](./steps/S10.md)** — restore wildcard/integrate restriction protections and fail closed on unknown or invalid restrictions — COMPLETE
+- **[S11](./steps/S11.md)** — post-integration and journal verification across manual-git and simulated pull-request — COMPLETE
+- **[S12](./steps/S12.md)** — anchor post-merge recovery in immutable integration parents and validate landed metadata and flags — COMPLETE
+- **[S13](./steps/S13.md)** — compare protected-trunk closure variants on a direct-push-rejecting bare remote — COMPLETE
+- **[S14](./steps/S14.md)** — record Variant B safeguard failures and final synthesis verdict — COMPLETE
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : registration commit on register/cp-cairn-021 (pending registration-only merge into origin/main)
-unit   : 0
+commit : 23cc2a106da9488ef4908909cd069905e61804f9
+unit   : 14
 base   : 42be70f01e0e7a15440a9d341685131d94013566
 trunk  : 42be70f01e0e7a15440a9d341685131d94013566
 ```
 
 ### Next action
 
-Land the metadata-only registration pull request from `register/cp-cairn-021` into `origin/main` as a merge commit or fast-forward (never squash or rebase-merge) after green CI and independent verification, confirm `git merge-base --is-ancestor register/cp-cairn-021 origin/main`, then create and publish `path/cp-cairn-021` in its dedicated worktree and start `S01` with `cairn-unit`.
+Present the checked `CP-CAIRN-021` candidate (`S01`–`S14`, Variant B negative conclusion retaining the ADR-048 closure PR) and documented gaps/limits to the owner for review; do not transition to `ready`, open a PR, integrate, or remove the worktree without owner authorization.
+
+### Owner standing communication preference
+
+Information alone requires no reply: proceed across separate units without further input within authorized Chantier B (`CP-CAIRN-021`) when no owner feedback is needed, interrupt only for genuine decisions or required boundaries, and give clickable options when input is needed.
 
 ### Blockers
 
-None (awaiting independent verification and green CI on the registration PR before merge).
+None.
+
+### Tried and rejected
+
+- Spawning child `node --test src/clamp.test.mjs` inside `node --test` without stripping `NODE_TEST_CONTEXT` silently returned exit code `0` on a failing test; fixed by deleting `NODE_TEST_CONTEXT` from child env and asserting `9 !== 10` before / `pass 1` after.
+- Counting `git push` inside `seedProduct` inflated `remotePushes` relative to post-seed `commits`, and lumping `origin --delete` into `remotePushes` masked branch deletes; fixed by excluding seed push and tracking `remoteContentPushes` and `remoteBranchDeletes` separately.
+- Duplicating `runPilot({ transport: 'pull-request' })` and installing unused pinned tools in `runExperimental()` were removed after fresh `cairn-reviewer` feedback.
 
 ### Reading order
 
