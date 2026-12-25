@@ -550,9 +550,12 @@ causal clearance. Experimental local-method controls (`D05`–`D09`) cover
 complementary-check deduplication (same result/conditions only, retaining
 `keyboard`), scoped override refusal when weakening `independent-review`,
 blocking only the affected unavailable local method, byte-for-byte preservation
-of customized and unmanaged skills on simulated update (distinct from the
-unchanged `tools/cairn.mjs` installer's twin-overwrite discrepancy noted
-above), and non-installing skill proposals. All automated checks remain
+of customized (including unknown baseline) and unmanaged project-owned skills
+on simulated update — updating only proven pristine managed files under
+`skills/` and crediting guarantees only from currently `resolved` providers
+via `buildSkillIndex` (distinct from the unchanged `tools/cairn.mjs`
+installer's twin-overwrite discrepancy noted above) — and non-installing
+skill proposals. All automated checks remain
 `scripted`. Separately, a `CP-CAIRN-022` blind trial ran `6`
 isolated `gemini-helium` readers (`36` batched responses across `6` neutral
 prompts, not `36` independent prompts) plus `3` startup-only Antigravity

@@ -14,6 +14,7 @@ import { execFileSync } from 'node:child_process'
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -22,7 +23,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, relative } from 'node:path'
+import { dirname, isAbsolute, join, relative } from 'node:path'
 import { test } from 'node:test'
 import { isDeepStrictEqual } from 'node:util'
 
@@ -1237,30 +1238,49 @@ function planComplementaryChecks(methods, { resultDigest, conditions, executed =
   return [...new Set(methods.flat())].filter((id) => !done.has(id))
 }
 
-function applyExperimentalUpdate(repoDir, { incomingKitFiles, baselineKitHashes, unmanagedPath, newGuarantee }) {
-  // Experimental safeguard: update only pristine kit files; never overwrite
-  // customized kit copies or unmanaged project skills.
+function applyExperimentalUpdate(repoDir, {
+  incomingKitFiles,
+  baselineKitHashes = {},
+  newGuarantee,
+  availableTools = []
+}) {
+  // Experimental safeguard: update ONLY proven pristine regular files under skills/.
+  // Unknown baseline never authorizes overwrite; project-owned paths remain protected.
+  const skillsRoot = join(repoDir, 'skills')
   const updated = []
   const preserved = []
   for (const [relPath, content] of Object.entries(incomingKitFiles)) {
     const abs = join(repoDir, relPath)
-    const currentHash = sha256(readFileSync(abs, 'utf8'))
-    if (baselineKitHashes[relPath] && currentHash !== baselineKitHashes[relPath]) {
+    const relToSkills = relative(skillsRoot, abs).replace(/\\/g, '/')
+    const managed = !isAbsolute(relPath) && relToSkills !== '' && !relToSkills.startsWith('../') && relToSkills !== '..' && !isAbsolute(relToSkills)
+    const expected = Object.hasOwn(baselineKitHashes, relPath) ? baselineKitHashes[relPath] : null
+    if (
+      managed
+      && typeof expected === 'string'
+      && expected.trim()
+      && existsSync(abs)
+      && lstatSync(abs).isFile()
+      && sha256(readFileSync(abs, 'utf8')) === expected
+    ) {
+      writeFile(repoDir, relPath, content)
+      updated.push(relPath)
+    } else {
       preserved.push(relPath)
-      continue
-    }
-    writeFile(repoDir, relPath, content)
-    updated.push(relPath)
-  }
-  const localGuarantees = new Set()
-  for (const relPath of [...preserved, unmanagedPath]) {
-    const abs = join(repoDir, relPath)
-    for (const g of parseSkillFrontmatter(readFileSync(abs, 'utf8'), abs).guarantees) {
-      localGuarantees.add(g)
     }
   }
-  const covered = localGuarantees.has(newGuarantee)
-  return { updated, preserved, supplement: covered ? null : newGuarantee, heldValidation: covered ? null : newGuarantee }
+
+  // Credit ONLY applicable, currently resolved providers (never raw declarations
+  // from unavailable, colliding, or refused skills).
+  const index = buildSkillIndex(repoDir, { availableTools })
+  const covered = Object.values(index.resolutions).some(
+    (res) => res.status === 'resolved' && res.winner?.guarantees?.includes(newGuarantee)
+  )
+  return {
+    updated,
+    preserved,
+    supplement: covered ? null : newGuarantee,
+    heldValidation: covered ? null : newGuarantee
+  }
 }
 
 test('D05: complementary checks deduplicate only identical result and conditions while retaining keyboard', () => {
@@ -1351,30 +1371,80 @@ test('D08-D09: disposable update updates pristine kit, preserves customized and 
 
     // D08: pristine kit file updates; customized kit copy and unmanaged project skill stay byte-identical.
     const coveredResult = applyExperimentalUpdate(dir, {
-      incomingKitFiles: { [pristineRel]: incomingPristine, [customRel]: incomingCustom },
+      incomingKitFiles: {
+        [pristineRel]: incomingPristine,
+        [customRel]: incomingCustom,
+        [unmanagedRel]: incomingCustom
+      },
       baselineKitHashes,
-      unmanagedPath: unmanagedRel,
       newGuarantee: 'keyboard-check'
     })
     assert.deepEqual(coveredResult.updated, [pristineRel])
-    assert.deepEqual(coveredResult.preserved, [customRel])
+    assert.deepEqual(coveredResult.preserved, [customRel, unmanagedRel])
     assert.equal(coveredResult.supplement, null)
     assert.equal(coveredResult.heldValidation, null)
     assert.equal(readFileSync(join(dir, pristineRel), 'utf8'), incomingPristine)
     assert.equal(readFileSync(join(dir, customRel), 'utf8'), customBytes)
     assert.equal(readFileSync(join(dir, unmanagedRel), 'utf8'), unmanagedCovered)
 
+    // D08 (unknown baseline): empty baselineKitHashes NEVER authorizes overwriting customized copy.
+    const unknownBase = applyExperimentalUpdate(dir, {
+      incomingKitFiles: { [customRel]: incomingCustom, [unmanagedRel]: incomingCustom },
+      baselineKitHashes: {},
+      newGuarantee: 'keyboard-check'
+    })
+    assert.deepEqual(unknownBase.updated, [])
+    assert.deepEqual(unknownBase.preserved, [customRel, unmanagedRel])
+    assert.equal(readFileSync(join(dir, customRel), 'utf8'), customBytes)
+    assert.equal(readFileSync(join(dir, unmanagedRel), 'utf8'), unmanagedCovered)
+
+    // D08 (traversal guard): skills/../project/skills/... stays protected.
+    const traversalRel = 'skills/../project/skills/team-a11y/SKILL.md'
+    const traversal = applyExperimentalUpdate(dir, {
+      incomingKitFiles: { [traversalRel]: incomingCustom },
+      baselineKitHashes: { [traversalRel]: sha256(unmanagedCovered) },
+      newGuarantee: 'keyboard-check'
+    })
+    assert.deepEqual(traversal.updated, [])
+    assert.deepEqual(traversal.preserved, [traversalRel])
+    assert.equal(readFileSync(join(dir, unmanagedRel), 'utf8'), unmanagedCovered)
+
+    // D08 (unavailable provider): guarantee declared on unavailable skill is NOT credited.
+    const unmanagedNeedsTool = '---\nname: team-a11y\ndescription: Team a11y checks.\nrequires: [browser-check]\nguarantees: [keyboard-check]\n---\n'
+    writeFile(dir, unmanagedRel, unmanagedNeedsTool)
+    commitAll(dir, 'require browser-check on team-a11y')
+    assert.equal(resolveMethod(dir, 'team-a11y', 'auto-discovery', { availableTools: [] }).status, 'unavailable')
+    const uncredited = applyExperimentalUpdate(dir, {
+      incomingKitFiles: { [customRel]: incomingCustom },
+      baselineKitHashes,
+      newGuarantee: 'keyboard-check',
+      availableTools: []
+    })
+    assert.equal(uncredited.supplement, 'keyboard-check')
+    assert.equal(uncredited.heldValidation, 'keyboard-check')
+    assert.equal(resolveMethod(dir, 'cairn-learn', 'auto-discovery', { availableTools: [] }).status, 'resolved')
+
+    // D08 positive restoration: making browser-check available resolves team-a11y and credits keyboard-check.
+    const restored = applyExperimentalUpdate(dir, {
+      incomingKitFiles: { [customRel]: incomingCustom },
+      baselineKitHashes,
+      newGuarantee: 'keyboard-check',
+      availableTools: ['browser-check']
+    })
+    assert.equal(restored.supplement, null)
+    assert.equal(restored.heldValidation, null)
+
     // D08: missing guarantee -> supplement & hold ONLY that validation; unrelated skill still resolves.
     const missingResult = applyExperimentalUpdate(dir, {
       incomingKitFiles: { [customRel]: incomingCustom },
       baselineKitHashes,
-      unmanagedPath: unmanagedRel,
-      newGuarantee: 'license-scan'
+      newGuarantee: 'license-scan',
+      availableTools: ['browser-check']
     })
     assert.equal(missingResult.supplement, 'license-scan')
     assert.equal(missingResult.heldValidation, 'license-scan')
     assert.equal(readFileSync(join(dir, customRel), 'utf8'), customBytes)
-    assert.equal(readFileSync(join(dir, unmanagedRel), 'utf8'), unmanagedCovered)
+    assert.equal(readFileSync(join(dir, unmanagedRel), 'utf8'), unmanagedNeedsTool)
     assert.equal(resolveMethod(dir, 'cairn-learn', 'auto-discovery').status, 'resolved')
 
     // D09: proposal written outside active skill directories never installs or activates.
