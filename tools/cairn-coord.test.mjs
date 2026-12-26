@@ -10,16 +10,20 @@
  */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import {
+  closeSync,
   cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  unlinkSync,
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1873,59 +1877,111 @@ test('S13: handoff compares exact causal review proof identities, not identical 
   })
 })
 
-function transferWriter({ current, incomingSession, cessation, transfer, expectedCessationDigest, expectedTransferDigest }) {
-  const refuse = (reason) => ({ status: 'refused', activeSession: current.activeSession, epoch: current.epoch, authoritySource: 'scripted-fixture', reason })
-  if (
-    typeof expectedCessationDigest !== 'string'
-    || !expectedCessationDigest.trim()
-    || !cessation
-    || cessation.sessionId !== current.activeSession
-    || cessation.state !== 'confirmed-stopped'
-    || cessation.evidenceDigest !== expectedCessationDigest
-  ) {
-    return refuse('cessation-not-confirmed')
-  }
-  if (
-    typeof incomingSession !== 'string'
-    || !incomingSession.trim()
-    || incomingSession === current.activeSession
-    || typeof expectedTransferDigest !== 'string'
-    || !expectedTransferDigest.trim()
-    || !transfer
-    || transfer.fromSession !== current.activeSession
-    || transfer.toSession !== incomingSession
-    || transfer.mission !== current.mission
-    || transfer.worktree !== current.worktree
-    || transfer.epoch !== current.epoch
-    || transfer.evidenceDigest !== expectedTransferDigest
-  ) {
-    return refuse('transfer-missing-or-invalid')
-  }
-  return {
-    status: 'transferred',
-    activeSession: incomingSession,
-    mission: current.mission,
-    worktree: current.worktree,
-    epoch: current.epoch + 1,
-    authoritySource: 'scripted-fixture'
+function withLeaseLock(repoDir, fn) {
+  const root = realpathSync(repoDir)
+  const lockPath = join(root, '.git', 'cairn-writer-lease.lock')
+  const leasePath = join(root, '.git', 'cairn-writer-lease.json')
+  const fd = openSync(lockPath, 'wx')
+  try {
+    return fn(root, leasePath)
+  } finally {
+    closeSync(fd)
+    unlinkSync(lockPath)
   }
 }
 
-function guardedWrite(repoDir, { lease, actorSession, mission, worktree, relPath, content }) {
-  if (
-    !lease
-    || lease.status === 'refused'
-    || !lease.activeSession
-    || !lease.mission
-    || !lease.worktree
-    || actorSession !== lease.activeSession
-    || mission !== lease.mission
-    || worktree !== lease.worktree
-  ) {
-    return { status: 'refused', wrote: false, reason: 'not-active-writer' }
+function readSharedLease(leasePath) {
+  if (!existsSync(leasePath)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(leasePath, 'utf8'))
+    if (!parsed || typeof parsed !== 'object') return null
+    if (typeof parsed.activeSession !== 'string' || !parsed.activeSession.trim()) return null
+    if (typeof parsed.mission !== 'string' || !parsed.mission.trim()) return null
+    if (typeof parsed.worktree !== 'string' || !parsed.worktree.trim()) return null
+    if (!Number.isInteger(parsed.epoch) || parsed.epoch < 1) return null
+    return parsed
+  } catch {
+    return null
   }
-  writeFile(repoDir, relPath, content)
-  return { status: 'written', wrote: true }
+}
+
+function initWriterLease(repoDir, { activeSession, mission, epoch = 1 }) {
+  return withLeaseLock(repoDir, (root, leasePath) => {
+    const lease = { activeSession, mission, worktree: root, epoch }
+    writeFileSync(leasePath, JSON.stringify(lease))
+    return lease
+  })
+}
+
+function transferWriter(repoDir, { incomingSession, cessation, transfer, expectedCessationDigest, expectedTransferDigest }) {
+  return withLeaseLock(repoDir, (root, leasePath) => {
+    const current = readSharedLease(leasePath)
+    const refuse = (reason) => ({
+      status: 'refused',
+      activeSession: current?.activeSession ?? null,
+      epoch: current?.epoch ?? null,
+      authoritySource: 'scripted-fixture',
+      reason
+    })
+    if (!current || current.worktree !== root) return refuse('missing-or-mismatched-shared-lease')
+    if (
+      typeof expectedCessationDigest !== 'string'
+      || !expectedCessationDigest.trim()
+      || !cessation
+      || cessation.sessionId !== current.activeSession
+      || cessation.state !== 'confirmed-stopped'
+      || cessation.evidenceDigest !== expectedCessationDigest
+    ) {
+      return refuse('cessation-not-confirmed')
+    }
+    if (
+      typeof incomingSession !== 'string'
+      || !incomingSession.trim()
+      || incomingSession === current.activeSession
+      || typeof expectedTransferDigest !== 'string'
+      || !expectedTransferDigest.trim()
+      || !transfer
+      || transfer.fromSession !== current.activeSession
+      || transfer.toSession !== incomingSession
+      || transfer.mission !== current.mission
+      || transfer.worktree !== root
+      || transfer.epoch !== current.epoch
+      || transfer.evidenceDigest !== expectedTransferDigest
+    ) {
+      return refuse('transfer-missing-or-invalid')
+    }
+    const next = {
+      activeSession: incomingSession,
+      mission: current.mission,
+      worktree: root,
+      epoch: current.epoch + 1
+    }
+    writeFileSync(leasePath, JSON.stringify(next))
+    return { status: 'transferred', ...next, authoritySource: 'scripted-fixture' }
+  })
+}
+
+function guardedWrite(repoDir, { lease, actorSession, mission, worktree, relPath, content }) {
+  return withLeaseLock(repoDir, (root, leasePath) => {
+    const shared = readSharedLease(leasePath)
+    if (
+      !shared
+      || shared.worktree !== root
+      || !lease
+      || lease.status === 'refused'
+      || lease.worktree !== root
+      || worktree !== root
+      || lease.mission !== shared.mission
+      || mission !== shared.mission
+      || lease.activeSession !== shared.activeSession
+      || actorSession !== shared.activeSession
+      || lease.epoch !== shared.epoch
+    ) {
+      return { status: 'refused', wrote: false, reason: 'not-active-writer' }
+    }
+    writeFile(root, relPath, content)
+    return { status: 'written', wrote: true }
+  })
 }
 
 test('S14: single-writer transfer requires confirmed cessation and explicit scoped transfer (C04/R05)', () => {
@@ -1935,6 +1991,7 @@ test('S14: single-writer transfer requires confirmed cessation and explicit scop
     try {
       git(bareDir, 'init', '--bare', '-b', 'main')
       git(dir, 'remote', 'add', 'origin', bareDir)
+      const root = realpathSync(dir)
       const publishedContent = 'export const add = (a, b) => a + b\n'
       const draftContent = '// unpublished local draft from W1\n'
       writeFile(dir, 'src/calc.js', publishedContent)
@@ -1954,12 +2011,12 @@ test('S14: single-writer transfer requires confirmed cessation and explicit scop
       assert.equal(readFileSync(join(recipientDir, 'src/calc.js'), 'utf8'), publishedContent)
       assert.equal(existsSync(join(recipientDir, 'src/draft.js')), false)
 
-      const lease = { activeSession: 'W1', mission: 'CP-DEMO-001', worktree: 'wt-1', epoch: 1 }
+      const lease = initWriterLease(dir, { activeSession: 'W1', mission: 'CP-DEMO-001' })
       const preTransferWrite = guardedWrite(dir, {
         lease,
         actorSession: 'W2',
         mission: 'CP-DEMO-001',
-        worktree: 'wt-1',
+        worktree: root,
         relPath: 'src/calc.js',
         content: 'export const add = () => 0\n'
       })
@@ -1969,9 +2026,8 @@ test('S14: single-writer transfer requires confirmed cessation and explicit scop
       const stopDigest = sha256('W1-stopped-epoch-1')
       const transferDigest = sha256('W1-to-W2-epoch-1')
       const validCessation = { sessionId: 'W1', state: 'confirmed-stopped', evidenceDigest: stopDigest }
-      const validTransfer = { fromSession: 'W1', toSession: 'W2', mission: 'CP-DEMO-001', worktree: 'wt-1', epoch: 1, evidenceDigest: transferDigest }
+      const validTransfer = { fromSession: 'W1', toSession: 'W2', mission: 'CP-DEMO-001', worktree: root, epoch: 1, evidenceDigest: transferDigest }
       const baseArgs = {
-        current: lease,
         incomingSession: 'W2',
         cessation: validCessation,
         transfer: validTransfer,
@@ -1998,17 +2054,17 @@ test('S14: single-writer transfer requires confirmed cessation and explicit scop
         { incomingSession: '', transfer: { ...validTransfer, toSession: '' } },
         { incomingSession: 'W1', transfer: { ...validTransfer, toSession: 'W1' } }
       ]) {
-        const res = transferWriter({ ...baseArgs, ...patch })
+        const res = transferWriter(dir, { ...baseArgs, ...patch })
         assert.equal(res.status, 'refused')
         assert.equal(res.activeSession, 'W1')
       }
 
       // A refused transfer result can never authorize guardedWrite even with omitted scope.
-      const refusedLease = transferWriter({ ...baseArgs, cessation: null })
+      const refusedLease = transferWriter(dir, { ...baseArgs, cessation: null })
       assert.equal(guardedWrite(dir, { lease: refusedLease, actorSession: 'W1', relPath: 'src/calc.js', content: 'bad\n' }).wrote, false)
 
       // Valid transition admits successor W2 only.
-      const nextLease = transferWriter(baseArgs)
+      const nextLease = transferWriter(dir, baseArgs)
       assert.equal(nextLease.status, 'transferred')
       assert.equal(nextLease.activeSession, 'W2')
       assert.equal(nextLease.epoch, 2)
@@ -2019,7 +2075,7 @@ test('S14: single-writer transfer requires confirmed cessation and explicit scop
         lease: nextLease,
         actorSession: 'W2',
         mission: 'CP-DEMO-001',
-        worktree: 'wt-1',
+        worktree: root,
         relPath: 'src/calc.js',
         content: updatedContent
       })
@@ -2028,12 +2084,13 @@ test('S14: single-writer transfer requires confirmed cessation and explicit scop
 
       // Old writer W1, uninvolved W3, and wrong mission/worktree are refused; bytes and draft preserved.
       for (const badWrite of [
-        { actorSession: 'W1', mission: 'CP-DEMO-001', worktree: 'wt-1' },
-        { actorSession: 'W3', mission: 'CP-DEMO-001', worktree: 'wt-1' },
-        { actorSession: 'W2', mission: 'CP-OTHER-002', worktree: 'wt-1' },
-        { actorSession: 'W2', mission: 'CP-DEMO-001', worktree: 'wt-2' }
+        { lease, actorSession: 'W1', mission: 'CP-DEMO-001', worktree: root },
+        { lease: nextLease, actorSession: 'W1', mission: 'CP-DEMO-001', worktree: root },
+        { lease: nextLease, actorSession: 'W3', mission: 'CP-DEMO-001', worktree: root },
+        { lease: nextLease, actorSession: 'W2', mission: 'CP-OTHER-002', worktree: root },
+        { lease: nextLease, actorSession: 'W2', mission: 'CP-DEMO-001', worktree: 'wt-2' }
       ]) {
-        const denied = guardedWrite(dir, { lease: nextLease, ...badWrite, relPath: 'src/calc.js', content: 'export const add = () => -1\n' })
+        const denied = guardedWrite(dir, { ...badWrite, relPath: 'src/calc.js', content: 'export const add = () => -1\n' })
         assert.equal(denied.wrote, false)
       }
       assert.equal(readFileSync(join(dir, 'src/calc.js'), 'utf8'), updatedContent)
@@ -2043,4 +2100,107 @@ test('S14: single-writer transfer requires confirmed cessation and explicit scop
       rmSync(bareDir, { recursive: true, force: true })
     }
   })
+})
+
+function spawnBarrierWorker(code) {
+  const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc']
+  })
+  const nextMessage = () => new Promise((resolve, reject) => {
+    const onMsg = (msg) => { cleanup(); resolve(msg) }
+    const onExit = (status) => { cleanup(); reject(new Error(`worker exited (${status})`)) }
+    const cleanup = () => { child.off('message', onMsg); child.off('exit', onExit) }
+    child.once('message', onMsg)
+    child.once('exit', onExit)
+  })
+  const done = new Promise((resolve) => child.once('exit', resolve))
+  return { child, nextMessage, done }
+}
+
+test('S15: two real processes sharing canonical worktree reject stale lease and unrelated repo', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-coord-s15-main-'))
+  const otherDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s15-other-'))
+  try {
+    git(dir, 'init', '-b', 'main')
+    git(otherDir, 'init', '-b', 'main')
+    const root = realpathSync(dir)
+    const initialLease = initWriterLease(dir, { activeSession: 'W1', mission: 'CP-DEMO-001' })
+    const staleClone = structuredClone(initialLease)
+    const initialContent = 'export const v = 0\n'
+    const draftContent = '// W1 unpublished draft\n'
+    const w2Content = 'export const v = 2\n'
+    writeFile(dir, 'src/calc.js', initialContent)
+    commitAll(dir, 'seed worktree')
+
+    const workerScript = `
+      import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+      import { dirname, join } from 'node:path';
+      ${writeFile}
+      ${withLeaseLock}
+      ${readSharedLease}
+      ${guardedWrite}
+      process.on('message', (msg) => {
+        const res = guardedWrite(msg.repoDir, msg);
+        process.send({ step: msg.step, ...res });
+      });
+    `
+
+    const p1 = spawnBarrierWorker(workerScript)
+    const p2 = spawnBarrierWorker(workerScript)
+    try {
+      // Barrier 1: P1 (W1) writes its draft and relinquishes.
+      p1.child.send({ step: 'draft', repoDir: root, lease: staleClone, actorSession: 'W1', mission: 'CP-DEMO-001', worktree: root, relPath: 'src/draft.js', content: draftContent })
+      assert.equal((await p1.nextMessage()).wrote, true)
+
+      // Transfer on shared canonical worktree state: epoch 1 -> 2, W1 -> W2.
+      const stopDigest = sha256('W1-stopped-s15')
+      const transferDigest = sha256('W1-to-W2-s15')
+      const nextLease = transferWriter(dir, {
+        incomingSession: 'W2',
+        cessation: { sessionId: 'W1', state: 'confirmed-stopped', evidenceDigest: stopDigest },
+        transfer: { fromSession: 'W1', toSession: 'W2', mission: 'CP-DEMO-001', worktree: root, epoch: 1, evidenceDigest: transferDigest },
+        expectedCessationDigest: stopDigest,
+        expectedTransferDigest: transferDigest
+      })
+      assert.equal(nextLease.status, 'transferred')
+      assert.equal(nextLease.epoch, 2)
+
+      // Barrier 2: P2 (W2) writes src/calc.js successfully.
+      p2.child.send({ step: 'w2-write', repoDir: root, lease: nextLease, actorSession: 'W2', mission: 'CP-DEMO-001', worktree: root, relPath: 'src/calc.js', content: w2Content })
+      assert.equal((await p2.nextMessage()).wrote, true)
+      p2.child.disconnect()
+      await p2.done
+
+      // Barrier 3: P1 wakes and retries using structuredClone(originalLease) -> REFUSED.
+      p1.child.send({ step: 'w1-stale', repoDir: root, lease: staleClone, actorSession: 'W1', mission: 'CP-DEMO-001', worktree: root, relPath: 'src/calc.js', content: 'export const v = -999\n' })
+      const staleRes = await p1.nextMessage()
+      assert.equal(staleRes.wrote, false)
+      assert.equal(staleRes.reason, 'not-active-writer')
+      p1.child.disconnect()
+      await p1.done
+    } finally {
+      p1.child.kill()
+      p2.child.kill()
+    }
+
+    // W2 using nextLease against an unrelated repo with its own valid lease (canonical root mismatch) is refused.
+    initWriterLease(otherDir, { activeSession: 'W2', mission: 'CP-DEMO-001', epoch: 2 })
+    const wrongRepo = guardedWrite(otherDir, {
+      lease: { activeSession: 'W2', mission: 'CP-DEMO-001', worktree: root, epoch: 2 },
+      actorSession: 'W2',
+      mission: 'CP-DEMO-001',
+      worktree: root,
+      relPath: 'src/calc.js',
+      content: 'export const v = 999\n'
+    })
+    assert.equal(wrongRepo.wrote, false)
+    assert.equal(existsSync(join(otherDir, 'src/calc.js')), false)
+
+    // Final bytes preserve W2's write and W1's unpublished draft.
+    assert.equal(readFileSync(join(dir, 'src/calc.js'), 'utf8'), w2Content)
+    assert.equal(readFileSync(join(dir, 'src/draft.js'), 'utf8'), draftContent)
+  } finally {
+    rmSync(otherDir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
