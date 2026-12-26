@@ -490,7 +490,15 @@ function readReviewGate(repoDir) {
     return { action: 'hold-unresolved-review-request', resultDigest: currentDigest }
   }
   if (isShallow) return { action: 'hold-incomplete-review-history', resultDigest: currentDigest }
-  return { action: null, clearanceSource: anyCleared ? 'committed-local' : 'none' }
+  const proof = []
+  for (const [key, shas] of requestedCommits.entries()) {
+    for (const sha of shas) proof.push(`requested:${key}\0${sha}`)
+  }
+  for (const [key, shas] of clearedCommits.entries()) {
+    for (const sha of shas) proof.push(`cleared:${key}\0${sha}`)
+  }
+  proof.sort()
+  return { action: null, clearanceSource: anyCleared ? 'committed-local' : 'none', proof }
 }
 
 /**
@@ -540,6 +548,7 @@ function verifyHandoff(repoDir, { remote = 'origin', missionRef = 'refs/heads/ma
     const recipientGate = readReviewGate(recipientDir)
     if (recipientGate.action !== null) return refuse(recipientGate.action, { remoteTip })
     if (candidateResultDigest(recipientDir) !== localDigest) return refuse('candidate-digest-mismatch', { remoteTip })
+    if (!isDeepStrictEqual(localGate.proof, recipientGate.proof)) return refuse('review-proof-mismatch', { remoteTip })
     return {
       status: 'verified-shared',
       authorizesHandoff: true,
@@ -1792,6 +1801,73 @@ test('S12: handoff verifies designated remote and exact mission ref live without
       }
       assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' }).reason, 'await-review')
     } finally {
+      rmSync(bareDir, { recursive: true, force: true })
+    }
+  })
+})
+
+test('S13: handoff compares exact causal review proof identities, not identical HEAD', () => {
+  const mandate = JSON.stringify({ scope: DEFAULT_PROJECT_SCOPE, allowsDocEdits: true, allowsProductEdits: true })
+  withDisposableRepo(({ dir }) => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s13-bare-'))
+    const peerDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s13-peer-'))
+    try {
+      git(bareDir, 'init', '--bare', '-b', 'main')
+      git(dir, 'remote', 'add', 'origin', bareDir)
+      writeFile(dir, 'src/calc.js', 'export const add = (a, b) => a + b\n')
+      writeFile(dir, 'project/mandate.json', mandate)
+      commitAll(dir, 'seed product and mandate')
+      const digest = candidateResultDigest(dir)
+      git(dir, 'push', '-u', 'origin', 'main')
+
+      // Positive control: both never reviewed -> verified-shared with clearanceSource: 'none' (no implied clearance).
+      const bothNone = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
+      assert.equal(bothNone.status, 'verified-shared')
+      assert.equal(bothNone.clearanceSource, 'none')
+      assert.equal(bothNone.authorizesWrites, false)
+
+      // Scenario 1: local R1 requested -> cleared while remote has NO review -> refused (review-proof-mismatch).
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', requestId: 'R1', resultDigest: digest }))
+      commitAll(dir, 'local R1 request')
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', requestId: 'R1', resultDigest: digest }))
+      commitAll(dir, 'local R1 clearance')
+      const localR1Only = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
+      assert.equal(localR1Only.status, 'refused')
+      assert.equal(localR1Only.reason, 'review-proof-mismatch')
+
+      // Push R1 to main -> verified-shared/proven-shared.
+      git(dir, 'push', 'origin', 'main')
+      const r1Shared = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
+      assert.equal(r1Shared.status, 'verified-shared')
+      assert.equal(r1Shared.clearanceSource, 'proven-shared')
+
+      // Scenario 2: local R2 requested -> cleared on SAME result, pushed only to 'other' then deleted remotely.
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', requestId: 'R2', resultDigest: digest }))
+      commitAll(dir, 'local R2 request on same result')
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', requestId: 'R2', resultDigest: digest }))
+      commitAll(dir, 'local R2 clearance on same result')
+      git(dir, 'push', 'origin', 'HEAD:refs/heads/other')
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' }).reason, 'review-proof-mismatch')
+      git(bareDir, 'branch', '-D', 'other')
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' }).reason, 'review-proof-mismatch')
+
+      // Push true R2 to main -> verified-shared/proven-shared.
+      git(dir, 'push', 'origin', 'main')
+      const r2Shared = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
+      assert.equal(r2Shared.status, 'verified-shared')
+      assert.equal(r2Shared.clearanceSource, 'proven-shared')
+
+      // Positive control: recipient advances with metadata-only commit (different HEAD, same proof & result).
+      git(bareDir, 'clone', '--single-branch', '--branch', 'main', bareDir, peerDir)
+      writeFile(peerDir, 'project/review-receipt.json', JSON.stringify({ received: true, requestId: 'R2', resultDigest: digest }))
+      commitAll(peerDir, 'peer metadata-only receipt advance')
+      git(peerDir, 'push', 'origin', 'main')
+      const metaAdvance = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
+      assert.equal(metaAdvance.status, 'verified-shared')
+      assert.equal(metaAdvance.clearanceSource, 'proven-shared')
+      assert.notEqual(metaAdvance.remoteTip, git(dir, 'rev-parse', 'HEAD'))
+    } finally {
+      rmSync(peerDir, { recursive: true, force: true })
       rmSync(bareDir, { recursive: true, force: true })
     }
   })

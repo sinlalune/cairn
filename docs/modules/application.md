@@ -540,10 +540,13 @@ preparation, never release a pending review; offline `readReviewGate` returns
 only `'none'` or `'committed-local'` with no `refs/remotes/*` cache authority).
 At handoff, `verifyHandoff` checks the designated remote and exact mission ref
 live via `git ls-remote` and clones a fresh single-branch recipient to recover
-the causal decision for the exact candidate digest (`'proven-shared'`,
-`authorizesWrites: false`, refusing missing/wrong/stale/unreachable refs,
-renewed pending review, or changed results while leaving local offline work
-unblocked on `unknown-remote`). Reusing a `requestId`
+the exact causal decision (`proof` identities of `requested` and originated
+`cleared` commits via `isDeepStrictEqual`, not labels, status, digest, or
+identical `HEAD` alone) and exact candidate digest (`'proven-shared'`,
+`'none'` when both never reviewed, `authorizesWrites: false`, refusing
+missing/wrong/stale/unreachable refs, proof mismatch, renewed pending review,
+or changed results while leaving local offline work unblocked on
+`unknown-remote`). Reusing a `requestId`
 across different digests returns `hold-ambiguous-review-request`; prior or
 sibling-branch clearances (even merged in), reused `requestId`s after prior
 clearance, orphan `project/review-receipt.json`, unresolved published
