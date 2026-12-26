@@ -521,7 +521,7 @@ all automated actors are `scripted`/`simulated`.
 
 ## Experimental coordination fixture (`tools/cairn-coord.test.mjs`)
 
-[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `26` automated
+[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `27` automated
 tests on disposable Git repositories outside `package.json`'s `"files"` delivery
 list. Active kit tools (`tools/cairn-check.mjs`, `tools/cairn.mjs`), installed
 skills, workflows, ADRs, and specification remain untouched.
@@ -670,6 +670,18 @@ skills, workflows, ADRs, and specification remain untouched.
   composition (`composedBy`) when a project override omits (never drops) a
   required guarantee; capability composition never substitutes for an
   independent verdict.
+- **Persistent validation obligations & non-replayable observed checks (`S33`, `D08`):**
+  `evaluateAffectedValidation` unions `project/validation-holds.json` across
+  full Git history (`git log --full-history`) plus the working tree so
+  committed deletion or empty replacement (`held: []`) never clears an
+  obligation. `runObservedValidationCheck` executes a real deterministic local
+  subprocess (`spawnSync`), recording `exitCode`, `outputSha256`, unique
+  `runId`, `supersedesFailureSha`, and
+  `provenance: 'cooperative-local-subprocess'` (explicitly distinct from
+  cryptographic authentication). Bare scripted `{ observed: true }` blobs,
+  replayed `runId`s, and restored prior `passed` blobs after a failure are
+  refused until a genuinely newer observed passing run links to the failure
+  commit.
 - **Open findings retained for later:** `D09`, `D10`, `M02`, and
   documentation duplication findings remain open.
 
@@ -701,8 +713,8 @@ skills, workflows, ADRs, and specification remain untouched.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `31`
-  (`S02`–`S32`; observed user turns in this runtime, not proven universal
+- Observed owner choices of sequencing / design / policy (between-unit): `32`
+  (`S02`–`S33`; observed user turns in this runtime, not proven universal
   necessity).
 - **Declared vs proven guarantees:** Safeguards above are **prototype-only**
   inside `tools/cairn-coord.test.mjs`; active `tools/cairn.mjs`,

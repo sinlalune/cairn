@@ -9,7 +9,7 @@
  * independent blind discovery is deferred to a later unit with fresh sessions.
  */
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import {
   closeSync,
@@ -579,23 +579,76 @@ function readReviewGate(repoDir) {
 }
 
 /**
+ * Execute a real deterministic local validation subprocess in `repoDir` and
+ * record its observed exit/output metadata in `project/validation-checks.json`.
+ * Note: records `provenance: 'cooperative-local-subprocess'` — this is NOT
+ * cryptographic execution or actor authentication.
+ */
+function runObservedValidationCheck(repoDir, {
+  guarantee,
+  provider,
+  command,
+  args = [],
+  supersedesFailureSha = null
+}) {
+  const resultDigest = candidateResultDigest(repoDir)
+  const res = spawnSync(command, args, { cwd: repoDir, encoding: 'utf8' })
+  const stdout = res.stdout ?? ''
+  const stderr = res.stderr ?? ''
+  const exitCode = typeof res.status === 'number' ? res.status : -1
+  const outputSha256 = sha256(`${stdout}${stderr}`)
+  const checksPath = join(repoDir, VALIDATION_CHECKS_REL)
+  const existing = existsSync(checksPath) ? JSON.parse(readFileSync(checksPath, 'utf8')) : []
+  const list = Array.isArray(existing) ? [...existing] : []
+  const runId = randomUUID()
+  const record = {
+    runId,
+    guarantee,
+    provider,
+    resultDigest,
+    status: exitCode === 0 ? 'passed' : 'failed',
+    observed: true,
+    exitCode,
+    outputSha256,
+    provenance: 'cooperative-local-subprocess',
+    ...(supersedesFailureSha ? { supersedesFailureSha } : {})
+  }
+  list.push(record)
+  writeFile(repoDir, VALIDATION_CHECKS_REL, JSON.stringify(list))
+  return { record, exitCode, stdout, stderr }
+}
+
+/**
  * Single affected-validation boundary: availability alone never clears a held
- * validation. Requires a live authorized provider AND a committed observed
- * `passed` check proof matching the exact current candidate digest.
+ * validation. Preserves obligations across Git history (committed deletion or
+ * empty replacement never satisfies a hold), and requires a causally newer,
+ * non-replayed observed subprocess `passed` proof linked to any prior failure
+ * on the exact current candidate digest.
  */
 function evaluateAffectedValidation(repoDir, { availableTools = [], projectScope = DEFAULT_PROJECT_SCOPE, intent = null } = {}) {
-  const headShown = spawnSync('git', ['show', `HEAD:${VALIDATION_HOLDS_REL}`], { cwd: repoDir, encoding: 'utf8' })
+  if (git(repoDir, 'rev-parse', '--is-shallow-repository') === 'true') {
+    return { ok: false, reason: 'incomplete-validation-history', missingGuarantees: [], checksPerformed: [] }
+  }
+  const holdSources = []
+  const holdCommits = git(repoDir, 'log', '--full-history', '--format=%H', '--', VALIDATION_HOLDS_REL)
+    .split('\n').filter(Boolean)
+  for (const sha of holdCommits) {
+    const shown = spawnSync('git', ['show', `${sha}:${VALIDATION_HOLDS_REL}`], { cwd: repoDir, encoding: 'utf8' })
+    if (shown.status === 0) holdSources.push(shown.stdout)
+  }
   const workingHoldsPath = join(repoDir, VALIDATION_HOLDS_REL)
-  const sources = [
-    headShown.status === 0 ? headShown.stdout : null,
-    existsSync(workingHoldsPath) ? readFileSync(workingHoldsPath, 'utf8') : null
-  ].filter(Boolean)
-  if (sources.length === 0) return { ok: true, reason: null, missingGuarantees: [], checksPerformed: [] }
+  if (existsSync(workingHoldsPath)) holdSources.push(readFileSync(workingHoldsPath, 'utf8'))
+  if (holdSources.length === 0) return { ok: true, reason: null, missingGuarantees: [], checksPerformed: [] }
 
-  // Union HEAD and working-tree holds so uncommitted edits/deletions can only add holds, never clear them.
+  // Union historical and working-tree holds so deletions/empty replacements can never clear an obligation.
   const active = new Set()
-  for (const raw of sources) {
-    const holdDoc = JSON.parse(raw)
+  for (const raw of holdSources) {
+    let holdDoc
+    try {
+      holdDoc = JSON.parse(raw)
+    } catch {
+      return { ok: false, reason: 'invalid-validation-holds', missingGuarantees: [], checksPerformed: [] }
+    }
     if (holdDoc?.scope !== projectScope || !Array.isArray(holdDoc.held)) continue
     for (const h of holdDoc.held) {
       if (!h?.guarantee) continue
@@ -608,9 +661,58 @@ function evaluateAffectedValidation(repoDir, { availableTools = [], projectScope
   const currentDigest = candidateResultDigest(repoDir)
   const index = buildSkillIndex(repoDir, { availableTools, projectScope })
   const decisions = loadRepoPrecedenceDecisions(repoDir)
-  const checksRaw = readCleanHeadFile(repoDir, VALIDATION_CHECKS_REL)
-  const checks = checksRaw ? JSON.parse(checksRaw) : []
-  const proofList = Array.isArray(checks) ? checks : []
+  if (git(repoDir, 'status', '--porcelain', '--', VALIDATION_CHECKS_REL)) {
+    return { ok: false, reason: 'uncommitted-validation-checks', missingGuarantees: [...active], checksPerformed: [] }
+  }
+
+  // Collect all originating check-record entries from full Git history (oldest -> newest order not assumed).
+  const checkCommits = git(repoDir, 'log', '--full-history', '--format=%H %P', '--', VALIDATION_CHECKS_REL)
+    .split('\n').filter(Boolean)
+  const observedEntries = []
+  const seenRunIds = new Map()
+  for (const line of checkCommits) {
+    const [sha, ...parents] = line.split(' ')
+    const oid = git(repoDir, 'ls-tree', '--format=%(objectname)', sha, '--', VALIDATION_CHECKS_REL)
+    if (!oid) continue
+    const inherited = parents.some((p) =>
+      git(repoDir, 'ls-tree', '--format=%(objectname)', p, '--', VALIDATION_CHECKS_REL) === oid
+    )
+    if (inherited) continue
+    const parentRunIds = new Set()
+    for (const p of parents) {
+      const pOid = git(repoDir, 'ls-tree', '--format=%(objectname)', p, '--', VALIDATION_CHECKS_REL)
+      if (!pOid) continue
+      try {
+        const pParsed = JSON.parse(git(repoDir, 'cat-file', '-p', pOid))
+        if (Array.isArray(pParsed)) {
+          for (const r of pParsed) if (typeof r?.runId === 'string' && r.runId) parentRunIds.add(r.runId)
+        }
+      } catch { /* ignore malformed parent blob */ }
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(git(repoDir, 'cat-file', '-p', oid))
+    } catch {
+      continue
+    }
+    if (!Array.isArray(parsed)) continue
+    for (const rec of parsed) {
+      if (!rec || typeof rec !== 'object') continue
+      if (typeof rec.runId === 'string' && rec.runId && parentRunIds.has(rec.runId)) continue
+      if (typeof rec.runId === 'string' && rec.runId) {
+        seenRunIds.set(rec.runId, (seenRunIds.get(rec.runId) ?? 0) + 1)
+      }
+      observedEntries.push({ sha, rec })
+    }
+  }
+
+  const isRealObservedRecord = (r) => (
+    r?.observed === true
+    && r?.provenance === 'cooperative-local-subprocess'
+    && typeof r?.runId === 'string' && r.runId.length > 0
+    && typeof r?.exitCode === 'number'
+    && typeof r?.outputSha256 === 'string' && /^sha256:[0-9a-f]{64}$/.test(r.outputSha256)
+  )
 
   const missingGuarantees = []
   const checksPerformed = []
@@ -622,19 +724,45 @@ function evaluateAffectedValidation(repoDir, { availableTools = [], projectScope
       if (!firstReason) firstReason = 'missing-validation-provider'
       continue
     }
-    const matching = proofList.filter((p) => p?.guarantee === g && p?.provider === provider.name)
-    const exact = matching.filter((p) => p.resultDigest === currentDigest).at(-1)
-    if (!exact || exact.observed !== true) {
+    const matching = observedEntries.filter(({ rec }) => rec.guarantee === g && rec.provider === provider.name && isRealObservedRecord(rec))
+    const exact = matching.filter(({ rec }) => rec.resultDigest === currentDigest)
+    const exactFailures = exact.filter(({ rec }) => rec.status === 'failed' || rec.exitCode !== 0)
+    const exactPasses = exact.filter(({ rec }) => rec.status === 'passed' && rec.exitCode === 0)
+
+    if (exactPasses.length === 0) {
       missingGuarantees.push(g)
-      if (!firstReason) firstReason = matching.some((p) => p?.observed === true) ? 'stale-validation-proof' : 'missing-validation-proof'
+      if (!firstReason) {
+        firstReason = exactFailures.length > 0
+          ? 'failed-validation-proof'
+          : (matching.length > 0 ? 'stale-validation-proof' : 'missing-validation-proof')
+      }
       continue
     }
-    if (exact.status !== 'passed') {
+
+    // Reject replayed/duplicated runIds (within a commit or across originating commits)
+    // and require any pass after failures to be strictly newer AND link every leaf failure.
+    const leafFailures = exactFailures.filter((f) => !exactFailures.some((other) => isStrictAncestor(repoDir, f.sha, other.sha)))
+    const validPass = exactPasses.find(({ sha, rec }) => {
+      if ((seenRunIds.get(rec.runId) ?? 0) !== 1) return false
+      if (exactFailures.length === 0) return true
+      return exactFailures.every((f) => isStrictAncestor(repoDir, f.sha, sha))
+        && leafFailures.every((f) => rec.supersedesFailureSha === f.sha)
+    })
+    if (!validPass) {
       missingGuarantees.push(g)
-      if (!firstReason) firstReason = 'failed-validation-proof'
+      if (!firstReason) firstReason = exactFailures.length > 0 ? 'failed-validation-proof' : 'replayed-validation-proof'
       continue
     }
-    checksPerformed.push({ guarantee: g, provider: provider.name, resultDigest: currentDigest, status: 'passed' })
+    checksPerformed.push({
+      guarantee: g,
+      provider: provider.name,
+      resultDigest: currentDigest,
+      status: 'passed',
+      runId: validPass.rec.runId,
+      exitCode: validPass.rec.exitCode,
+      outputSha256: validPass.rec.outputSha256,
+      provenance: validPass.rec.provenance
+    })
   }
   return missingGuarantees.length === 0
     ? { ok: true, reason: null, missingGuarantees: [], checksPerformed }
@@ -4591,11 +4719,17 @@ test('S32: affected validation proof boundary, non-self-mutating evidence, and a
       assert.equal(authorizeAction(dir, { request: 'Fix typo.', interpretation: { intent: 'guide-correction' }, availableTools: ['scanner-cli'] }).validationStatus, 'clear')
 
       // Uncommitted passing proof cannot clear validation.
-      writeFile(dir, VALIDATION_CHECKS_REL, JSON.stringify([{ guarantee: 'license-scan', provider: 'team-license', resultDigest: d2, status: 'passed', observed: true }]))
-      assert.equal(evaluateAffectedValidation(dir, { availableTools: ['scanner-cli'] }).reason, 'missing-validation-proof')
+      const uncomm = runObservedValidationCheck(dir, {
+        guarantee: 'license-scan',
+        provider: 'team-license',
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write("ok")']
+      })
+      assert.equal(uncomm.exitCode, 0)
+      assert.equal(evaluateAffectedValidation(dir, { availableTools: ['scanner-cli'] }).reason, 'uncommitted-validation-checks')
       rmSync(join(dir, VALIDATION_CHECKS_REL), { force: true })
 
-      // Committed observed:false proof cannot clear validation.
+      // Committed observed:false bare scripted proof cannot clear validation.
       writeFile(dir, VALIDATION_CHECKS_REL, JSON.stringify([{ guarantee: 'license-scan', provider: 'team-license', resultDigest: d2, status: 'passed', observed: false }]))
       git(dir, 'add', VALIDATION_CHECKS_REL)
       git(dir, 'commit', '-m', 'record unobserved license-scan\n\nCairn-Session: S-writer-1')
@@ -4608,33 +4742,49 @@ test('S32: affected validation proof boundary, non-self-mutating evidence, and a
       assert.equal(evaluateAffectedValidation(dir, { availableTools: ['scanner-cli'] }).reason, 'missing-validation-proof')
       writeFile(dir, VALIDATION_HOLDS_REL, savedHolds)
 
-      // Later failed entry overrides earlier passed entry on the same digest.
-      writeFile(dir, VALIDATION_CHECKS_REL, JSON.stringify([
-        { guarantee: 'license-scan', provider: 'team-license', resultDigest: d2, status: 'passed', observed: true },
-        { guarantee: 'license-scan', provider: 'team-license', resultDigest: d2, status: 'failed', observed: true }
-      ]))
+      // Real subprocess failure holds validation (non-zero exitCode).
+      const failRun = runObservedValidationCheck(dir, {
+        guarantee: 'license-scan',
+        provider: 'team-license',
+        command: process.execPath,
+        args: ['-e', 'process.stderr.write("license violation"); process.exit(1)']
+      })
+      assert.equal(failRun.exitCode, 1)
       git(dir, 'add', VALIDATION_CHECKS_REL)
-      git(dir, 'commit', '-m', 'record failed license-scan\n\nCairn-Session: S-writer-1')
+      git(dir, 'commit', '-m', 'record failed license-scan subprocess\n\nCairn-Session: S-writer-1')
+      const failSha = git(dir, 'rev-parse', 'HEAD')
       git(dir, 'push', 'origin', 'main')
       assert.equal(candidateResultDigest(dir), d2)
       assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] }).holdReason, 'failed-validation-proof')
 
-      writeFile(dir, VALIDATION_CHECKS_REL, JSON.stringify([{ guarantee: 'license-scan', provider: 'team-license', resultDigest: digestBefore, status: 'passed', observed: true }]))
-      git(dir, 'add', VALIDATION_CHECKS_REL)
-      git(dir, 'commit', '-m', 'record stale license-scan\n\nCairn-Session: S-writer-1')
-      git(dir, 'push', 'origin', 'main')
-      assert.equal(candidateResultDigest(dir), d2)
-      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] }).holdReason, 'stale-validation-proof')
-
-      // Committed observed passed proof on exact d2 does NOT change d2 and clears both local AND fresh clone!
+      // Bare scripted pass (missing real subprocess fields) never clears a real failure.
       writeFile(dir, VALIDATION_CHECKS_REL, JSON.stringify([{ guarantee: 'license-scan', provider: 'team-license', resultDigest: d2, status: 'passed', observed: true }]))
       git(dir, 'add', VALIDATION_CHECKS_REL)
-      git(dir, 'commit', '-m', 'record passing license-scan on d2\n\nCairn-Session: S-writer-1')
+      git(dir, 'commit', '-m', 'record bare scripted pass\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+      assert.equal(candidateResultDigest(dir), d2)
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] }).holdReason, 'failed-validation-proof')
+
+      // Real deterministic subprocess pass linked to failSha clears BOTH local AND fresh clone without mutating d2!
+      const passRun = runObservedValidationCheck(dir, {
+        guarantee: 'license-scan',
+        provider: 'team-license',
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write("licenses-ok")'],
+        supersedesFailureSha: failSha
+      })
+      assert.equal(passRun.exitCode, 0)
+      git(dir, 'add', VALIDATION_CHECKS_REL)
+      git(dir, 'commit', '-m', 'record passing license-scan subprocess on d2\n\nCairn-Session: S-writer-1')
       git(dir, 'push', 'origin', 'main')
       assert.equal(candidateResultDigest(dir), d2)
       const clearedHandoff = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] })
       assert.equal(clearedHandoff.status, 'verified-shared')
-      assert.deepEqual(clearedHandoff.checksPerformed, [{ guarantee: 'license-scan', provider: 'team-license', resultDigest: d2, status: 'passed' }])
+      assert.equal(clearedHandoff.checksPerformed.length, 1)
+      assert.equal(clearedHandoff.checksPerformed[0].guarantee, 'license-scan')
+      assert.equal(clearedHandoff.checksPerformed[0].resultDigest, d2)
+      assert.equal(clearedHandoff.checksPerformed[0].exitCode, 0)
+      assert.equal(clearedHandoff.checksPerformed[0].provenance, 'cooperative-local-subprocess')
       git(bareDir, 'clone', '--single-branch', '--branch', 'main', bareDir, cloneDir)
       assert.equal(evaluateAffectedValidation(cloneDir, { availableTools: ['scanner-cli'] }).ok, true)
     } finally {
@@ -4686,5 +4836,148 @@ test('S32: affected validation proof boundary, non-self-mutating evidence, and a
     writeFile(dir, 'project/skills/cairn-unit/SKILL.md', '---\nname: cairn-unit\ndescription: Drops review.\ndrops_guarantees: [independent-review]\n---\n')
     commitAll(dir, 'drop independent-review explicitly')
     assert.equal(resolveMethod(dir, 'cairn-unit', 'auto-discovery', { availableTools: ['review-cli'] }).reason, 'weakens-common-guarantee')
+  })
+})
+
+test('S33: persistent obligations across deletion/empty replacement and non-replayable observed subprocess checks', () => {
+  const seedS33Repo = (dir, bareDir, missionId) => {
+    git(bareDir, 'init', '--bare', '-b', 'main')
+    git(dir, 'remote', 'add', 'origin', bareDir)
+    const baseCommit = git(dir, 'rev-parse', 'HEAD')
+    writeFile(dir, 'project/mission.json', JSON.stringify({ missionId, baseCommit }))
+    writeFile(dir, 'project/mandate.json', JSON.stringify({ scope: DEFAULT_PROJECT_SCOPE, allowsProductEdits: true, allowsDocEdits: true }))
+    writeFile(dir, 'src/app.js', 'export const ok = 2\n')
+    writeFile(dir, 'project/skills/team-license/SKILL.md', '---\nname: team-license\ndescription: License scanner.\nrequires: [scanner-cli]\nguarantees: [license-scan]\n---\n')
+    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([
+      { method: 'team-license', winner: 'project', scope: DEFAULT_PROJECT_SCOPE, authorizesGuarantees: ['license-scan'] }
+    ]))
+    writeFile(dir, VALIDATION_HOLDS_REL, JSON.stringify({
+      scope: DEFAULT_PROJECT_SCOPE,
+      held: [{ guarantee: 'license-scan', affectedIntent: 'product-edit' }]
+    }))
+    git(dir, 'add', '.')
+    git(dir, 'commit', '-m', `seed ${missionId}\n\nCairn-Session: S-writer-1`)
+    git(dir, 'push', '-u', 'origin', 'main')
+    return candidateResultDigest(dir)
+  }
+
+  // Probe 1: committed deletion AND empty replacement of validation-holds.json NEVER satisfy the obligation.
+  withDisposableRepo(({ dir }) => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s33-del-'))
+    const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s33-del-clone-'))
+    try {
+      seedS33Repo(dir, bareDir, 'M-S33-DEL')
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] }).holdReason, 'missing-validation-proof')
+
+      // Committed deletion.
+      git(dir, 'rm', VALIDATION_HOLDS_REL)
+      git(dir, 'commit', '-m', 'delete validation-holds.json\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+      const afterDelete = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] })
+      assert.equal(afterDelete.status, 'shared-hold')
+      assert.equal(afterDelete.authorizesResumption, false)
+      assert.equal(afterDelete.holdReason, 'missing-validation-proof')
+
+      // Committed empty replacement.
+      writeFile(dir, VALIDATION_HOLDS_REL, JSON.stringify({ scope: DEFAULT_PROJECT_SCOPE, held: [] }))
+      git(dir, 'add', VALIDATION_HOLDS_REL)
+      git(dir, 'commit', '-m', 'empty validation-holds.json\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+      const afterEmpty = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] })
+      assert.equal(afterEmpty.status, 'shared-hold')
+      assert.equal(afterEmpty.authorizesResumption, false)
+
+      // Fresh clone sees the exact same obligation hold.
+      git(bareDir, 'clone', '--single-branch', '--branch', 'main', bareDir, cloneDir)
+      assert.equal(evaluateAffectedValidation(cloneDir, { availableTools: ['scanner-cli'] }).reason, 'missing-validation-proof')
+    } finally {
+      rmSync(cloneDir, { recursive: true, force: true })
+      rmSync(bareDir, { recursive: true, force: true })
+    }
+  })
+
+  // Probe 2: real subprocess pass -> fail -> restore prior pass blob without rerun stays HELD;
+  // only a genuinely newer observed passing subprocess linked to the failure clears local & fresh clone.
+  withDisposableRepo(({ dir }) => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s33-replay-'))
+    const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s33-replay-clone-'))
+    try {
+      const d2 = seedS33Repo(dir, bareDir, 'M-S33-REPLAY')
+
+      // Duplicate runId inside a single commit fails closed with replayed-validation-proof.
+      const dupRunId = randomUUID()
+      const baseRec = { runId: dupRunId, guarantee: 'license-scan', provider: 'team-license', resultDigest: d2, status: 'passed', observed: true, exitCode: 0, outputSha256: sha256('ok'), provenance: 'cooperative-local-subprocess' }
+      writeFile(dir, VALIDATION_CHECKS_REL, JSON.stringify([baseRec, { ...baseRec }]))
+      git(dir, 'add', VALIDATION_CHECKS_REL)
+      git(dir, 'commit', '-m', 'record duplicate runId in single commit\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+      assert.equal(evaluateAffectedValidation(dir, { availableTools: ['scanner-cli'] }).reason, 'replayed-validation-proof')
+
+      // 1. Initial real subprocess pass -> verified-shared.
+      const pass1 = runObservedValidationCheck(dir, {
+        guarantee: 'license-scan',
+        provider: 'team-license',
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write("scan-pass-1")']
+      })
+      assert.equal(pass1.exitCode, 0)
+      git(dir, 'add', VALIDATION_CHECKS_REL)
+      git(dir, 'commit', '-m', 'real check pass 1\n\nCairn-Session: S-writer-1')
+      const pass1Sha = git(dir, 'rev-parse', 'HEAD')
+      git(dir, 'push', 'origin', 'main')
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] }).status, 'verified-shared')
+
+      // 2. Real subprocess failure -> shared-hold.
+      const fail1 = runObservedValidationCheck(dir, {
+        guarantee: 'license-scan',
+        provider: 'team-license',
+        command: process.execPath,
+        args: ['-e', 'process.stderr.write("scan-fail-1"); process.exit(1)']
+      })
+      assert.equal(fail1.exitCode, 1)
+      git(dir, 'add', VALIDATION_CHECKS_REL)
+      git(dir, 'commit', '-m', 'real check fail 1\n\nCairn-Session: S-writer-1')
+      const fail1Sha = git(dir, 'rev-parse', 'HEAD')
+      git(dir, 'push', 'origin', 'main')
+      const heldFail = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] })
+      assert.equal(heldFail.status, 'shared-hold')
+      assert.equal(heldFail.holdReason, 'failed-validation-proof')
+
+      // 3. Restoring prior pass1 blob WITHOUT rerunning stays HELD (no replay bypass).
+      const pass1Blob = git(dir, 'show', `${pass1Sha}:${VALIDATION_CHECKS_REL}`)
+      writeFile(dir, VALIDATION_CHECKS_REL, pass1Blob)
+      git(dir, 'add', VALIDATION_CHECKS_REL)
+      git(dir, 'commit', '-m', 'restore old pass1 without rerun\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+      const heldReplay = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] })
+      assert.equal(heldReplay.status, 'shared-hold')
+      assert.equal(heldReplay.authorizesResumption, false)
+      assert.equal(heldReplay.holdReason, 'failed-validation-proof')
+
+      // 4. Genuine new observed subprocess pass linked to fail1Sha clears local AND fresh clone.
+      const pass2 = runObservedValidationCheck(dir, {
+        guarantee: 'license-scan',
+        provider: 'team-license',
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write("scan-pass-2")'],
+        supersedesFailureSha: fail1Sha
+      })
+      assert.equal(pass2.exitCode, 0)
+      assert.notEqual(pass2.record.runId, pass1.record.runId)
+      assert.notEqual(pass2.record.outputSha256, pass1.record.outputSha256)
+      git(dir, 'add', VALIDATION_CHECKS_REL)
+      git(dir, 'commit', '-m', 'real check pass 2 after failure\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+      assert.equal(candidateResultDigest(dir), d2)
+      const recovered = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] })
+      assert.equal(recovered.status, 'verified-shared')
+      assert.equal(recovered.checksPerformed[0].runId, pass2.record.runId)
+      assert.equal(recovered.checksPerformed[0].provenance, 'cooperative-local-subprocess')
+      git(bareDir, 'clone', '--single-branch', '--branch', 'main', bareDir, cloneDir)
+      assert.equal(evaluateAffectedValidation(cloneDir, { availableTools: ['scanner-cli'] }).ok, true)
+    } finally {
+      rmSync(cloneDir, { recursive: true, force: true })
+      rmSync(bareDir, { recursive: true, force: true })
+    }
   })
 })
