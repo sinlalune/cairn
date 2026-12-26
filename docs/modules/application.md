@@ -521,7 +521,7 @@ all automated actors are `scripted`/`simulated`.
 
 ## Experimental coordination fixture (`tools/cairn-coord.test.mjs`)
 
-[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `28` automated
+[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `29` automated
 tests on disposable Git repositories outside `package.json`'s `"files"` delivery
 list. Active kit tools (`tools/cairn-check.mjs`, `tools/cairn.mjs`), installed
 skills, workflows, ADRs, and specification remain untouched.
@@ -692,7 +692,17 @@ skills, workflows, ADRs, and specification remain untouched.
   (`-X ours`), using a real Node subprocess comparing `src/app.js` against an
   external disposable rule JSON with boundary execution counting across local
   and fresh clones. Cooperative provenance limits remain unchanged.
-- **Open findings retained for later:** `D09`, `D10`, `M02`, and
+- **Explicit owner-reported recurrence suggestions (`S35`, `D09`):**
+  `suggestFromOwnerRecurrence` reacts only to `signal.explicitRecurrence === true`
+  (no mining, no threshold, no new registry), separates
+  `interpretationSource: 'scripted-reader'` from live `sourceLookup: 'live-project-and-kit'`
+  via `buildSkillIndex` (never trusting `signal` or a stale
+  `project/skill-index.json`), suggests `improve-description` for an existing
+  missed method, `propose-local-skill` only when absent in both project and kit,
+  `resolve-ambiguity-first` on collision, and `fix-existing-method-access` on
+  unavailable/refused existing methods — never writing, activating, installing,
+  or authorizing edits even after tool recovery.
+- **Open findings retained for later:** `D10`, broader `M02`, and
   documentation duplication findings remain open.
 
 ### Observed fresh-session & runtime trials (distinct from scripted fixtures)
@@ -723,8 +733,8 @@ skills, workflows, ADRs, and specification remain untouched.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `33`
-  (`S02`–`S34`; observed user turns in this runtime, not proven universal
+- Observed owner choices of sequencing / design / policy (between-unit): `34`
+  (`S02`–`S35`; observed user turns in this runtime, not proven universal
   necessity).
 - **Declared vs proven guarantees:** Safeguards above are **prototype-only**
   inside `tools/cairn-coord.test.mjs`; active `tools/cairn.mjs`,

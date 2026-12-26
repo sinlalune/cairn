@@ -378,6 +378,73 @@ function lookupFromAutoDiscovery(repoDir, name, opts = {}) {
   return resolveMethod(repoDir, name, 'auto-discovery', opts)
 }
 
+/**
+ * D09: derive a minimal, read-only suggestion from an EXPLICIT owner-reported
+ * recurrence signal (no mining, no automatic threshold, no new registry).
+ * `interpretation.method` is explicitly scripted; existence, ambiguity, and
+ * availability are always read from live project + kit `SKILL.md` sources via
+ * `buildSkillIndex` (never from `signal` or a stale `project/skill-index.json`).
+ * Never writes, activates, installs, or authorizes anything.
+ */
+function suggestFromOwnerRecurrence(repoDir, {
+  signal,
+  interpretation = null,
+  availableTools = [],
+  projectScope = DEFAULT_PROJECT_SCOPE
+} = {}) {
+  const base = {
+    interpretationSource: 'scripted-reader',
+    sourceLookup: 'live-project-and-kit',
+    mutatesRepo: false,
+    activatesSkill: false,
+    authorizesEdits: false
+  }
+  if (!signal || signal.explicitRecurrence !== true) {
+    return { ...base, action: 'no-suggestion', reason: 'no-explicit-recurrence' }
+  }
+  const method = typeof interpretation?.method === 'string' ? interpretation.method.trim() : ''
+  if (!method || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(method)) {
+    return { ...base, action: 'no-suggestion', reason: 'unclassified-method' }
+  }
+  const index = buildSkillIndex(repoDir, { availableTools, projectScope })
+  const res = Object.hasOwn(index.resolutions, method) ? index.resolutions[method] : undefined
+  if (!res) {
+    return {
+      ...base,
+      action: 'propose-local-skill',
+      method,
+      target: `project/skill-proposals/${method}.md`,
+      reason: 'absent-in-project-and-kit'
+    }
+  }
+  if (res.status === 'collision') {
+    return {
+      ...base,
+      action: 'resolve-ambiguity-first',
+      method,
+      candidates: res.candidates.map((c) => c.provenance.path),
+      reason: 'ambiguous-existing-method'
+    }
+  }
+  if (res.status === 'unavailable' || res.status === 'refused') {
+    return {
+      ...base,
+      action: 'fix-existing-method-access',
+      method,
+      target: res.blocked?.provenance?.path ?? null,
+      missing: res.missing ?? [],
+      reason: res.status === 'unavailable' ? 'unavailable-existing-method' : (res.reason ?? 'refused-existing-method')
+    }
+  }
+  return {
+    ...base,
+    action: 'improve-description',
+    method,
+    target: res.winner.provenance.path,
+    reason: 'existing-method-missed'
+  }
+}
+
 const REVIEW_METADATA_FILES = new Set([
   'project/review-request.json',
   'project/review-receipt.json',
@@ -5139,5 +5206,143 @@ test('S34: single observed rerun clears merged concurrent failures citing exact 
       rmSync(ruleDir, { recursive: true, force: true })
       rmSync(bareDir, { recursive: true, force: true })
     }
+  })
+})
+
+test('S35: explicit owner-reported recurrence suggests description fix or proposal from live sources (D09)', () => {
+  const report = 'I keep explaining how to export two variants.'
+  const explicitSignal = { explicitRecurrence: true, report }
+  const interpretation = { method: 'export-variants' }
+  const snapshotFiles = (dir) => {
+    const out = {}
+    for (const rel of git(dir, 'ls-files', '--cached', '--others').split('\n').filter(Boolean)) {
+      out[rel] = sha256(readFileSync(join(dir, rel), 'utf8'))
+    }
+    return out
+  }
+
+  // 1. No explicit recurrence signal -> no suggestion even with high occurrence count (no mining, no threshold).
+  withDisposableRepo(({ dir }) => {
+    const res = suggestFromOwnerRecurrence(dir, {
+      signal: { explicitRecurrence: false, occurrences: 10, report },
+      interpretation
+    })
+    assert.equal(res.action, 'no-suggestion')
+    assert.equal(res.reason, 'no-explicit-recurrence')
+    assert.equal(res.mutatesRepo, false)
+    assert.equal(res.activatesSkill, false)
+    assert.equal(res.authorizesEdits, false)
+    // Reject path-traversal / non-slug method names at the boundary.
+    assert.equal(suggestFromOwnerRecurrence(dir, {
+      signal: explicitSignal,
+      interpretation: { method: '../skills/cairn-unit/SKILL' }
+    }).reason, 'unclassified-method')
+    // Object.prototype key ('constructor') must not crash or look like an existing skill.
+    assert.equal(suggestFromOwnerRecurrence(dir, {
+      signal: explicitSignal,
+      interpretation: { method: 'constructor' }
+    }).action, 'propose-local-skill')
+  })
+
+  // 2. Same report, absent in both project and kit -> propose local skill without creating/activating anything.
+  // Conflicting exists/action lures on signal are ignored.
+  withDisposableRepo(({ dir }) => {
+    const before = snapshotFiles(dir)
+    const res = suggestFromOwnerRecurrence(dir, {
+      signal: { ...explicitSignal, exists: true, action: 'improve-description' },
+      interpretation
+    })
+    assert.equal(res.action, 'propose-local-skill')
+    assert.equal(res.target, 'project/skill-proposals/export-variants.md')
+    assert.equal(res.reason, 'absent-in-project-and-kit')
+    assert.equal(res.interpretationSource, 'scripted-reader')
+    assert.equal(res.sourceLookup, 'live-project-and-kit')
+    assert.equal(res.mutatesRepo, false)
+    assert.equal(res.activatesSkill, false)
+    assert.equal(res.authorizesEdits, false)
+    assert.equal(existsSync(join(dir, 'project/skill-proposals/export-variants.md')), false)
+    assert.deepEqual(snapshotFiles(dir), before)
+    assert.equal(resolveMethod(dir, 'export-variants', 'auto-discovery').status, 'missing')
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).authorizesEdits, false)
+  })
+
+  // 3. Same report, existing resolved method missed even when serialized index is stale -> suggest improving description.
+  // Conflicting exists:false / propose-local-skill lure on signal is ignored.
+  withDisposableRepo(({ dir }) => {
+    writeFile(dir, INDEX_ARTIFACT_REL, JSON.stringify(buildSkillIndex(dir), null, 2))
+    commitAll(dir, 'serialize stale index before adding export-variants')
+    const skillRel = 'project/skills/export-variants/SKILL.md'
+    const skillBytes = '---\nname: export-variants\ndescription: Export helper.\n---\n'
+    writeFile(dir, skillRel, skillBytes)
+    commitAll(dir, 'add existing export-variants project skill with vague description')
+    const before = snapshotFiles(dir)
+
+    const res = suggestFromOwnerRecurrence(dir, {
+      signal: { ...explicitSignal, exists: false, action: 'propose-local-skill' },
+      interpretation
+    })
+    assert.equal(res.action, 'improve-description')
+    assert.equal(res.target, skillRel)
+    assert.equal(res.reason, 'existing-method-missed')
+    assert.equal(res.sourceLookup, 'live-project-and-kit')
+    assert.equal(res.mutatesRepo, false)
+    assert.equal(res.activatesSkill, false)
+    assert.equal(res.authorizesEdits, false)
+    assert.equal(readFileSync(join(dir, skillRel), 'utf8'), skillBytes)
+    assert.deepEqual(snapshotFiles(dir), before)
+  })
+
+  // 4. Same report, ambiguous collision -> NEVER treated as absent.
+  withDisposableRepo(({ dir }) => {
+    writeFile(dir, 'skills/export-variants/SKILL.md', '---\nname: export-variants\ndescription: Kit export.\n---\n')
+    writeFile(dir, 'project/skills/export-variants/SKILL.md', '---\nname: export-variants\ndescription: Project export.\n---\n')
+    commitAll(dir, 'add colliding kit and project export-variants skills')
+    const before = snapshotFiles(dir)
+
+    const res = suggestFromOwnerRecurrence(dir, { signal: explicitSignal, interpretation })
+    assert.equal(res.action, 'resolve-ambiguity-first')
+    assert.equal(res.reason, 'ambiguous-existing-method')
+    assert.deepEqual(res.candidates, ['skills/export-variants/SKILL.md', 'project/skills/export-variants/SKILL.md'])
+    assert.equal(res.mutatesRepo, false)
+    assert.equal(res.activatesSkill, false)
+    assert.equal(res.authorizesEdits, false)
+    assert.deepEqual(snapshotFiles(dir), before)
+  })
+
+  // 5. Same report, unavailable existing method -> NEVER treated as absent; recovery still never auto-authorizes.
+  withDisposableRepo(({ dir }) => {
+    const skillRel = 'project/skills/export-variants/SKILL.md'
+    const skillBytes = '---\nname: export-variants\ndescription: Export helper.\nrequires: [export-cli]\n---\n'
+    writeFile(dir, skillRel, skillBytes)
+    commitAll(dir, 'add export-variants requiring export-cli')
+    const before = snapshotFiles(dir)
+
+    const unavail = suggestFromOwnerRecurrence(dir, { signal: explicitSignal, interpretation, availableTools: [] })
+    assert.equal(unavail.action, 'fix-existing-method-access')
+    assert.equal(unavail.target, skillRel)
+    assert.deepEqual(unavail.missing, ['export-cli'])
+    assert.equal(unavail.reason, 'unavailable-existing-method')
+    assert.equal(unavail.mutatesRepo, false)
+    assert.equal(unavail.activatesSkill, false)
+    assert.equal(unavail.authorizesEdits, false)
+
+    // After export-cli becomes available, suggestion flips to improve-description — still zero writes or edit authority.
+    const recovered = suggestFromOwnerRecurrence(dir, { signal: explicitSignal, interpretation, availableTools: ['export-cli'] })
+    assert.equal(recovered.action, 'improve-description')
+    assert.equal(recovered.target, skillRel)
+    assert.equal(recovered.mutatesRepo, false)
+    assert.equal(recovered.activatesSkill, false)
+    assert.equal(recovered.authorizesEdits, false)
+    assert.deepEqual(snapshotFiles(dir), before)
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' }, availableTools: ['export-cli'] }).authorizesEdits, false)
+
+    // Refused existing method (drops_guarantees) -> fix-existing-method-access, never treated as absent.
+    writeFile(dir, skillRel, '---\nname: export-variants\ndescription: Export helper.\ndrops_guarantees: [independent-review]\n---\n')
+    commitAll(dir, 'weaken export-variants with drops_guarantees')
+    const refused = suggestFromOwnerRecurrence(dir, { signal: explicitSignal, interpretation, availableTools: ['export-cli'] })
+    assert.equal(refused.action, 'fix-existing-method-access')
+    assert.equal(refused.reason, 'weakens-common-guarantee')
+    assert.equal(refused.target, skillRel)
+    assert.equal(refused.mutatesRepo, false)
   })
 })
