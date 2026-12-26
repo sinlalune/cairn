@@ -430,33 +430,42 @@ function suggestFromOwnerRecurrence(repoDir, {
     }
   }
   const isSlug = (s) => typeof s === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(s)
+  const report = typeof signal.report === 'string' ? signal.report.trim() : ''
   const index = buildSkillIndex(repoDir, { availableTools, projectScope })
   const snapshotSha256 = descriptionsSnapshotDigest(index.entries)
 
   let method = typeof interpretation?.method === 'string' ? interpretation.method.trim() : ''
   if (readerAssessment !== null) {
-    if (
-      !readerAssessment || typeof readerAssessment !== 'object'
-      || readerAssessment.evaluatedIndexSha256 !== snapshotSha256
-    ) {
+    if (!readerAssessment || typeof readerAssessment !== 'object' || Array.isArray(readerAssessment)) {
+      return { ...base, action: 'read-descriptions-first', reason: 'malformed-reader-assessment', snapshotSha256 }
+    }
+    if (!report || readerAssessment.evaluatedReport !== signal.report) {
+      return { ...base, action: 'read-descriptions-first', reason: 'procedure-mismatch-reader-assessment', snapshotSha256 }
+    }
+    if (readerAssessment.evaluatedIndexSha256 !== snapshotSha256) {
       return { ...base, action: 're-read-stale-sources', reason: 'stale-reader-assessment', snapshotSha256 }
+    }
+    if (!Array.isArray(readerAssessment.matchedMethods)) {
+      return { ...base, action: 'read-descriptions-first', reason: 'malformed-reader-assessment', snapshotSha256 }
+    }
+    const exactNames = readerAssessment.matchedMethods.map((raw) => {
+      if (typeof raw !== 'string') return null
+      const exact = index.entries.find((e) => e.name === raw || `${e.name} (${e.provenance.path})` === raw)
+      return exact ? exact.name : null
+    })
+    if (exactNames.some((n) => !n)) {
+      return { ...base, action: 'read-descriptions-first', reason: 'malformed-reader-assessment', snapshotSha256 }
     }
     if (readerAssessment.verdict === 'uncertain') {
       return { ...base, action: 'clarify-with-owner', reason: 'uncertain-reader-assessment', snapshotSha256 }
     }
-    const rawMatched = Array.isArray(readerAssessment.matchedMethods) ? readerAssessment.matchedMethods : []
     if (readerAssessment.verdict === 'absent') {
-      if (rawMatched.length > 0) {
-        return { ...base, action: 'clarify-with-owner', reason: 'invalid-reader-assessment', snapshotSha256 }
+      if (exactNames.length > 0) {
+        return { ...base, action: 'read-descriptions-first', reason: 'malformed-reader-assessment', snapshotSha256 }
       }
     } else if (readerAssessment.verdict === 'match') {
-      const exactNames = rawMatched.map((raw) => {
-        if (typeof raw !== 'string') return null
-        const exact = index.entries.find((e) => e.name === raw || `${e.name} (${e.provenance.path})` === raw)
-        return exact ? exact.name : null
-      })
-      if (exactNames.length === 0 || exactNames.some((n) => !n)) {
-        return { ...base, action: 'clarify-with-owner', reason: 'invalid-reader-match', snapshotSha256 }
+      if (exactNames.length === 0) {
+        return { ...base, action: 'read-descriptions-first', reason: 'malformed-reader-assessment', snapshotSha256 }
       }
       if (exactNames.length > 1) {
         return {
@@ -469,7 +478,7 @@ function suggestFromOwnerRecurrence(repoDir, {
       }
       method = exactNames[0]
     } else {
-      return { ...base, action: 'clarify-with-owner', reason: 'invalid-reader-assessment', snapshotSha256 }
+      return { ...base, action: 'read-descriptions-first', reason: 'malformed-reader-assessment', snapshotSha256 }
     }
   }
 
@@ -5326,7 +5335,7 @@ test('S35: explicit owner-reported recurrence suggests description fix or propos
     assert.equal(suggestFromOwnerRecurrence(dir, {
       signal: explicitSignal,
       interpretation: { method: 'constructor' },
-      readerAssessment: { source: 'scripted-reader', verdict: 'absent', evaluatedIndexSha256: snap }
+      readerAssessment: { source: 'scripted-reader', verdict: 'absent', matchedMethods: [], evaluatedReport: report, evaluatedIndexSha256: snap }
     }).action, 'propose-local-skill')
   })
 
@@ -5338,7 +5347,7 @@ test('S35: explicit owner-reported recurrence suggests description fix or propos
     const res = suggestFromOwnerRecurrence(dir, {
       signal: { ...explicitSignal, exists: true, action: 'improve-description' },
       interpretation,
-      readerAssessment: { source: 'scripted-reader', verdict: 'absent', evaluatedIndexSha256: snap }
+      readerAssessment: { source: 'scripted-reader', verdict: 'absent', matchedMethods: [], evaluatedReport: report, evaluatedIndexSha256: snap }
     })
     assert.equal(res.action, 'propose-local-skill')
     assert.equal(res.target, 'project/skill-proposals/export-variants.md')
@@ -5463,7 +5472,7 @@ test('S36: blind reader assessment resolves different-name match, multiplicity, 
       const res = suggestFromOwnerRecurrence(dir, {
         signal,
         interpretation: wrongName,
-        readerAssessment: { source: 'fresh-blind-reader', verdict: 'match', matchedMethods, evaluatedIndexSha256: snap }
+        readerAssessment: { source: 'fresh-blind-reader', verdict: 'match', matchedMethods, evaluatedReport: signal.report, evaluatedIndexSha256: snap }
       })
       assert.equal(res.action, 'improve-description')
       assert.equal(res.method, 'livrer-visuels')
@@ -5478,34 +5487,34 @@ test('S36: blind reader assessment resolves different-name match, multiplicity, 
     assert.equal(suggestFromOwnerRecurrence(dir, {
       signal,
       interpretation: wrongName,
-      readerAssessment: { source: 'scripted-reader', verdict: 'absent', evaluatedIndexSha256: 'sha256:stale' }
+      readerAssessment: { source: 'scripted-reader', verdict: 'absent', matchedMethods: [], evaluatedReport: signal.report, evaluatedIndexSha256: 'sha256:stale' }
     }).reason, 'stale-reader-assessment')
     assert.equal(suggestFromOwnerRecurrence(dir, {
       signal,
       interpretation: wrongName,
-      readerAssessment: { source: 'scripted-reader', verdict: 'uncertain', evaluatedIndexSha256: snap }
+      readerAssessment: { source: 'scripted-reader', verdict: 'uncertain', matchedMethods: [], evaluatedReport: signal.report, evaluatedIndexSha256: snap }
     }).reason, 'uncertain-reader-assessment')
 
-    // Contradictory verdict:'absent' with non-empty matchedMethods is refused.
+    // Contradictory verdict:'absent' with non-empty matchedMethods requests a new reading.
     assert.equal(suggestFromOwnerRecurrence(dir, {
       signal,
       interpretation: wrongName,
-      readerAssessment: { source: 'scripted-reader', verdict: 'absent', matchedMethods: ['livrer-visuels'], evaluatedIndexSha256: snap }
-    }).reason, 'invalid-reader-assessment')
+      readerAssessment: { source: 'scripted-reader', verdict: 'absent', matchedMethods: ['livrer-visuels'], evaluatedReport: signal.report, evaluatedIndexSha256: snap }
+    }).reason, 'malformed-reader-assessment')
 
-    // Non-existent entry in multi-match matchedMethods is refused.
+    // Non-existent entry in multi-match matchedMethods requests a new reading.
     assert.equal(suggestFromOwnerRecurrence(dir, {
       signal,
       interpretation: wrongName,
-      readerAssessment: { source: 'scripted-reader', verdict: 'match', matchedMethods: ['livrer-visuels', 'ghost-skill'], evaluatedIndexSha256: snap }
-    }).reason, 'invalid-reader-match')
+      readerAssessment: { source: 'scripted-reader', verdict: 'match', matchedMethods: ['livrer-visuels', 'ghost-skill'], evaluatedReport: signal.report, evaluatedIndexSha256: snap }
+    }).reason, 'malformed-reader-assessment')
 
     // Uncommitted deletion (unstaged AND staged `git rm`) of tracked SKILL.md refuses false absence.
     rmSync(join(dir, livrerRel), { force: true })
     const inc = suggestFromOwnerRecurrence(dir, {
       signal,
       interpretation: wrongName,
-      readerAssessment: { source: 'scripted-reader', verdict: 'absent', evaluatedIndexSha256: snap }
+      readerAssessment: { source: 'scripted-reader', verdict: 'absent', matchedMethods: [], evaluatedReport: signal.report, evaluatedIndexSha256: snap }
     })
     assert.equal(inc.action, 'fix-incomplete-sources')
     assert.equal(inc.reason, 'missing-tracked-skill-file')
@@ -5514,7 +5523,7 @@ test('S36: blind reader assessment resolves different-name match, multiplicity, 
     assert.equal(suggestFromOwnerRecurrence(dir, {
       signal,
       interpretation: wrongName,
-      readerAssessment: { source: 'scripted-reader', verdict: 'absent', evaluatedIndexSha256: snap }
+      readerAssessment: { source: 'scripted-reader', verdict: 'absent', matchedMethods: [], evaluatedReport: signal.report, evaluatedIndexSha256: snap }
     }).reason, 'missing-tracked-skill-file')
     git(dir, 'checkout', 'HEAD', '--', livrerRel)
     assert.deepEqual(snapshotAll(dir), before)
@@ -5528,7 +5537,7 @@ test('S36: blind reader assessment resolves different-name match, multiplicity, 
     const res = suggestFromOwnerRecurrence(dir, {
       signal,
       interpretation: wrongName,
-      readerAssessment: { source: 'fresh-blind-reader', verdict: 'absent', matchedMethods: [], evaluatedIndexSha256: snap }
+      readerAssessment: { source: 'fresh-blind-reader', verdict: 'absent', matchedMethods: [], evaluatedReport: signal.report, evaluatedIndexSha256: snap }
     })
     assert.equal(res.action, 'propose-local-skill')
     assert.equal(res.target, 'project/skill-proposals/export-deux-variantes.md')
@@ -5553,6 +5562,7 @@ test('S36: blind reader assessment resolves different-name match, multiplicity, 
         source: 'fresh-blind-reader',
         verdict: 'match',
         matchedMethods: ['livrer-visuels', 'exporter-themes'],
+        evaluatedReport: signal.report,
         evaluatedIndexSha256: snap
       }
     })
@@ -5563,5 +5573,113 @@ test('S36: blind reader assessment resolves different-name match, multiplicity, 
     assert.equal(res.activatesSkill, false)
     assert.equal(res.authorizesEdits, false)
     assert.deepEqual(snapshotAll(dir), before)
+  })
+})
+
+test('S37: binds reader assessment to exact submitted procedure and strict response shape', () => {
+  const s36ExportReport = 'Je réexplique chaque fois comment exporter deux variantes, claire et sombre.'
+  const openPathReport = 'Comment ouvrir un chemin de réalisation ?'
+
+  withDisposableRepo(({ dir }) => {
+    const snap = descriptionsSnapshotDigest(buildSkillIndex(dir).entries)
+    const before = snapshotRepoFiles(dir)
+
+    // 1. Vary ONLY signal.report with the exact same slug ('export-deux-variantes') and snapshot.
+    const sameSlugWrongProc = suggestFromOwnerRecurrence(dir, {
+      signal: { explicitRecurrence: true, report: openPathReport },
+      interpretation: { method: 'export-deux-variantes' },
+      readerAssessment: {
+        source: 'fresh-blind-reader',
+        verdict: 'absent',
+        matchedMethods: [],
+        evaluatedReport: s36ExportReport,
+        evaluatedIndexSha256: snap
+      }
+    })
+    assert.equal(sameSlugWrongProc.action, 'read-descriptions-first')
+    assert.equal(sameSlugWrongProc.reason, 'procedure-mismatch-reader-assessment')
+
+    // Also reproduce original owner case: v2 export absence reused on ouvrir-chemin.
+    const wrongProc = suggestFromOwnerRecurrence(dir, {
+      signal: { explicitRecurrence: true, report: openPathReport },
+      interpretation: { method: 'ouvrir-chemin' },
+      readerAssessment: {
+        source: 'fresh-blind-reader',
+        verdict: 'absent',
+        matchedMethods: [],
+        evaluatedReport: s36ExportReport,
+        evaluatedIndexSha256: snap
+      }
+    })
+    assert.equal(wrongProc.action, 'read-descriptions-first')
+    assert.equal(wrongProc.reason, 'procedure-mismatch-reader-assessment')
+
+    // 2. Missing/empty evaluatedReport or missing signal.report requests a new reading (no suggestion, no escalation).
+    for (const [sigReport, evalReport] of [[openPathReport, undefined], [openPathReport, '   '], ['', s36ExportReport]]) {
+      const missing = suggestFromOwnerRecurrence(dir, {
+        signal: { explicitRecurrence: true, report: sigReport },
+        interpretation: { method: 'ouvrir-chemin' },
+        readerAssessment: {
+          source: 'scripted-reader',
+          verdict: 'absent',
+          matchedMethods: [],
+          ...(evalReport !== undefined ? { evaluatedReport: evalReport } : {}),
+          evaluatedIndexSha256: snap
+        }
+      })
+      assert.equal(missing.action, 'read-descriptions-first')
+      assert.equal(missing.reason, 'procedure-mismatch-reader-assessment')
+    }
+
+    // 3. Non-array matchedMethods (e.g. string 'livrer-visuels', undefined, null, object) and invalid verdict -> new reading.
+    for (const badAssessment of [
+      { verdict: 'absent', matchedMethods: 'livrer-visuels', evaluatedReport: s36ExportReport, evaluatedIndexSha256: snap },
+      { verdict: 'absent', evaluatedReport: s36ExportReport, evaluatedIndexSha256: snap },
+      { verdict: 'absent', matchedMethods: null, evaluatedReport: s36ExportReport, evaluatedIndexSha256: snap },
+      { verdict: 'absent', matchedMethods: {}, evaluatedReport: s36ExportReport, evaluatedIndexSha256: snap },
+      { verdict: 'uncertain', matchedMethods: [123], evaluatedReport: s36ExportReport, evaluatedIndexSha256: snap },
+      { verdict: 'uncertain', matchedMethods: ['ghost-skill'], evaluatedReport: s36ExportReport, evaluatedIndexSha256: snap },
+      { verdict: 'unknown', matchedMethods: [], evaluatedReport: s36ExportReport, evaluatedIndexSha256: snap },
+      []
+    ]) {
+      const malformed = suggestFromOwnerRecurrence(dir, {
+        signal: { explicitRecurrence: true, report: s36ExportReport },
+        interpretation: { method: 'export-deux-variantes' },
+        readerAssessment: badAssessment
+      })
+      assert.equal(malformed.action, 'read-descriptions-first')
+      assert.equal(malformed.reason, 'malformed-reader-assessment')
+    }
+
+    // 4. Stale snapshot with matching report requests a new reading.
+    assert.equal(suggestFromOwnerRecurrence(dir, {
+      signal: { explicitRecurrence: true, report: s36ExportReport },
+      interpretation: { method: 'export-deux-variantes' },
+      readerAssessment: {
+        source: 'fresh-blind-reader',
+        verdict: 'absent',
+        matchedMethods: [],
+        evaluatedReport: s36ExportReport,
+        evaluatedIndexSha256: 'sha256:stale'
+      }
+    }).action, 're-read-stale-sources')
+
+    // 5. Valid positive: exact report + current snapshot + array matchedMethods [] on truly absent procedure proposes local skill.
+    const validPos = suggestFromOwnerRecurrence(dir, {
+      signal: { explicitRecurrence: true, report: s36ExportReport },
+      interpretation: { method: 'export-deux-variantes' },
+      readerAssessment: {
+        source: 'fresh-blind-reader',
+        verdict: 'absent',
+        matchedMethods: [],
+        evaluatedReport: s36ExportReport,
+        evaluatedIndexSha256: snap
+      }
+    })
+    assert.equal(validPos.action, 'propose-local-skill')
+    assert.equal(validPos.mutatesRepo, false)
+    assert.equal(validPos.activatesSkill, false)
+    assert.equal(validPos.authorizesEdits, false)
+    assert.deepEqual(snapshotRepoFiles(dir), before)
   })
 })

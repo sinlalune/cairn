@@ -521,7 +521,7 @@ all automated actors are `scripted`/`simulated`.
 
 ## Experimental coordination fixture (`tools/cairn-coord.test.mjs`)
 
-[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `30` automated
+[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `31` automated
 tests on disposable Git repositories outside `package.json`'s `"files"` delivery
 list. Active kit tools (`tools/cairn-check.mjs`, `tools/cairn.mjs`), installed
 skills, workflows, ADRs, and specification remain untouched.
@@ -715,6 +715,15 @@ skills, workflows, ADRs, and specification remain untouched.
   (no fuzzy parsing), and maps multi-match `matchedMethods` to
   `resolve-ambiguity-first`. Deterministic controls remain distinct from the
   `6` fresh `gemini-helium` blind-reader observations below.
+- **Procedure binding & strict response shape (`S37`, `D09`/`M02`):**
+  `suggestFromOwnerRecurrence` binds `readerAssessment` to the exact nonempty
+  `signal.report` via external envelope metadata (`evaluatedReport`, alongside
+  `evaluatedIndexSha256` — no invented reader-returned fields and no new
+  reader sessions claimed) rather than the suggested slug, requires
+  `Array.isArray(readerAssessment.matchedMethods)` (never coercing non-arrays
+  to `[]`), and routes missing/mismatched procedure bindings or malformed
+  shapes to `read-descriptions-first` (new reading, no suggestion, no owner
+  escalation).
 - **Open findings retained for later:** `D10` and documentation duplication
   findings remain open.
 
@@ -757,8 +766,8 @@ skills, workflows, ADRs, and specification remain untouched.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `35`
-  (`S02`–`S36`; observed user turns in this runtime, not proven universal
+- Observed owner choices of sequencing / design / policy (between-unit): `36`
+  (`S02`–`S37`; observed user turns in this runtime, not proven universal
   necessity).
 - **Declared vs proven guarantees:** Safeguards above are **prototype-only**
   inside `tools/cairn-coord.test.mjs`; active `tools/cairn.mjs`,
