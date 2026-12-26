@@ -2102,12 +2102,13 @@ test('S14: single-writer transfer requires confirmed cessation and explicit scop
   })
 })
 
-function spawnBarrierWorker(code) {
-  const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+function spawnBarrierWorker(code, sessionId = null) {
+  const args = ['--input-type=module', '-e', code, ...(sessionId ? [sessionId] : [])]
+  const child = spawn(process.execPath, args, {
     stdio: ['ignore', 'pipe', 'pipe', 'ipc']
   })
   const nextMessage = () => new Promise((resolve, reject) => {
-    const onMsg = (msg) => { cleanup(); resolve(msg) }
+    const onMsg = (msg) => { cleanup(); resolve(sessionId ? { ...msg, channelId: sessionId } : msg) }
     const onExit = (status) => { cleanup(); reject(new Error(`worker exited (${status})`)) }
     const cleanup = () => { child.off('message', onMsg); child.off('exit', onExit) }
     child.once('message', onMsg)
@@ -2205,22 +2206,37 @@ test('S15: two real processes sharing canonical worktree reject stale lease and 
   }
 })
 
-function evaluateSuspension({ scope, targets, acks = [], inFlight = [] }) {
+function evaluateCascade({ scope, delegations, ops, stopGen, acks = [] }) {
+  // Derive required actors directly from recorded delegation events (never ad hoc subsets).
+  const required = new Set(
+    scope === 'global'
+      ? delegations.map((d) => d.actor)
+      : delegations.filter((d) => d.actor === 'primary').map((d) => d.actor)
+  )
+  if (scope === 'local') {
+    for (const actor of required) {
+      for (const d of delegations) {
+        if (d.parent === actor) required.add(d.actor)
+      }
+    }
+  }
   const perTarget = {}
-  let allTargetsConfirmed = targets.length > 0
-  for (const t of targets) {
-    const confirmed = acks.some((a) => a.target === t.id && a.epoch === t.epoch && a.state === 'confirmed-stopped')
-    const received = acks.some((a) => a.target === t.id && a.epoch === t.epoch && a.state === 'stop-received')
-    perTarget[t.id] = confirmed ? 'confirmed-stopped' : (received ? 'stop-received' : 'stop requested, outcome unknown')
+  let allTargetsConfirmed = required.size > 0
+  for (const actor of required) {
+    const confirmed = acks.some((a) => a.channelId === actor && a.sessionId === actor && a.generation === stopGen && a.type === 'confirmed-stopped')
+    const received = acks.some((a) => a.channelId === actor && a.sessionId === actor && a.generation === stopGen && a.type === 'stop-received')
+    perTarget[actor] = confirmed ? 'confirmed-stopped' : (received ? 'stop-received' : 'stop requested, outcome unknown')
     if (!confirmed) allTargetsConfirmed = false
   }
-  const pendingOps = inFlight
-    .filter((op) => op.state !== 'confirmed-stopped')
-    .map((op) => op.id)
+  // Derive outstanding ops from recorded start events (unknown ops never silently dropped).
+  const pendingOps = [...ops.entries()]
+    .filter(([, state]) => state !== 'confirmed-stopped')
+    .map(([id]) => id)
   const confirmed = allTargetsConfirmed && pendingOps.length === 0
   return {
     scope,
     status: confirmed ? 'confirmed-stopped' : 'stop requested, outcome unknown',
+    requiredActors: [...required].sort(),
     perTarget,
     pendingOps,
     allowsGlobalSuccess: scope === 'global' && confirmed,
@@ -2228,9 +2244,9 @@ function evaluateSuspension({ scope, targets, acks = [], inFlight = [] }) {
   }
 }
 
-test('S18: suspension cascade across three real processes preserves read-only third party and parallel halt (D13/C09/C05/R05)', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'cairn-coord-s18-main-'))
-  const parallelDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s18-par-'))
+test('S19: real IPC relay cascade derives targets/ops and binds acks to sender channel and generation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-coord-s19-main-'))
+  const parallelDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s19-par-'))
   try {
     git(dir, 'init', '-b', 'main')
     git(parallelDir, 'init', '-b', 'main')
@@ -2241,6 +2257,7 @@ test('S18: suspension cascade across three real processes preserves read-only th
     writeFile(dir, 'src/calc.js', 'export const v = 0\n')
     commitAll(dir, 'seed main worktree')
 
+    // Immutable SESSION_ID from argv[1]; worker tracks its own delegated children and ack states.
     const workerScript = `
       import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
       import { dirname, join } from 'node:path';
@@ -2248,146 +2265,181 @@ test('S18: suspension cascade across three real processes preserves read-only th
       ${withLeaseLock}
       ${readSharedLease}
       ${guardedWrite}
+      const SESSION_ID = process.argv[1];
+      const children = [];
       let opCount = 0;
       let stopped = false;
+      let currentGen = 0;
       process.on('message', (msg) => {
-        if (msg.cmd === 'read') {
-          process.send({ id: msg.id, content: readFileSync(join(msg.repoDir, msg.relPath), 'utf8') });
+        if (msg.cmd === 'delegate') {
+          children.push(msg.child);
+          process.send({ sessionId: SESSION_ID, type: 'delegated', actor: msg.child });
+        } else if (msg.cmd === 'read') {
+          process.send({ sessionId: SESSION_ID, content: readFileSync(join(msg.repoDir, msg.relPath), 'utf8') });
         } else if (msg.cmd === 'write') {
           if (stopped) {
-            process.send({ id: msg.id, wrote: false, reason: 'suspended' });
+            process.send({ sessionId: SESSION_ID, wrote: false, reason: 'suspended' });
           } else {
-            const res = guardedWrite(msg.repoDir, msg);
-            process.send({ id: msg.id, ...res });
+            process.send({ sessionId: SESSION_ID, ...guardedWrite(msg.repoDir, msg) });
           }
         } else if (msg.cmd === 'start-op') {
           if (stopped) {
-            process.send({ id: msg.id, refused: true, opCount });
+            process.send({ sessionId: SESSION_ID, type: 'op-refused', opCount });
           } else {
             opCount += 1;
-            process.send({ id: msg.id, refused: false, opCount });
+            process.send({ sessionId: SESSION_ID, type: 'op-started', opId: msg.opId, opCount });
           }
         } else if (msg.cmd === 'stop') {
+          if (msg.generation < currentGen) return;
+          currentGen = msg.generation;
           stopped = true;
-          process.send({ id: msg.id, target: msg.id, epoch: msg.epoch, state: msg.ackState, opCount });
+          process.send({ sessionId: SESSION_ID, type: 'stop-received', generation: currentGen, relayTo: [...children] });
+        } else if (msg.cmd === 'confirm-stopped') {
+          if (!stopped || msg.generation !== currentGen) return;
+          process.send({ sessionId: SESSION_ID, type: 'confirmed-stopped', generation: currentGen, opCount });
+        } else if (msg.cmd === 'spoof') {
+          process.send({ channelId: msg.fakeSessionId, sessionId: msg.fakeSessionId, type: 'confirmed-stopped', generation: msg.generation });
         }
       });
     `
 
-    const primary = spawnBarrierWorker(workerScript)
-    const third = spawnBarrierWorker(workerScript)
-    const parallel = spawnBarrierWorker(workerScript)
+    const workers = {
+      primary: spawnBarrierWorker(workerScript, 'primary'),
+      third: spawnBarrierWorker(workerScript, 'third'),
+      parallel: spawnBarrierWorker(workerScript, 'parallel')
+    }
+    const { primary, third, parallel } = workers
     try {
-      // Third party can read published state but is read-only absent explicit R05 transfer.
-      third.child.send({ cmd: 'read', id: 'third', repoDir: root, relPath: 'src/calc.js' })
+      // Recorded delegation graph & ops registry (cannot omit third or drop unknown ops).
+      const delegations = [
+        { actor: 'primary', parent: null },
+        { actor: 'parallel', parent: null }
+      ]
+      primary.child.send({ cmd: 'delegate', child: 'third' })
+      const delMsg = await primary.nextMessage()
+      assert.equal(delMsg.channelId, 'primary')
+      delegations.push({ actor: delMsg.actor, parent: delMsg.channelId })
+
+      const ops = new Map()
+      const acks = []
+      const stopGen = 1
+
+      // Empty delegations never vacuously confirm stopped.
+      assert.equal(evaluateCascade({ scope: 'global', delegations: [], ops, stopGen, acks }).status, 'stop requested, outcome unknown')
+
+      // Third party reads published state, but cannot write absent explicit R05 transfer.
+      third.child.send({ cmd: 'read', repoDir: root, relPath: 'src/calc.js' })
       assert.equal((await third.nextMessage()).content, 'export const v = 0\n')
-      third.child.send({ cmd: 'write', id: 'third', repoDir: root, lease: primaryLease, actorSession: 'third', mission: 'CP-DEMO-001', worktree: root, relPath: 'src/calc.js', content: 'export const v = -1\n' })
+      third.child.send({ cmd: 'write', repoDir: root, lease: primaryLease, actorSession: 'third', mission: 'CP-DEMO-001', worktree: root, relPath: 'src/calc.js', content: 'export const v = -1\n' })
       assert.equal((await third.nextMessage()).wrote, false)
       assert.equal(readFileSync(join(dir, 'src/calc.js'), 'utf8'), 'export const v = 0\n')
 
-      // Parallel work proceeds freely before suspension.
-      parallel.child.send({ cmd: 'write', id: 'parallel', repoDir: parRoot, lease: parallelLease, actorSession: 'parallel', mission: 'CP-PAR-002', worktree: parRoot, relPath: 'src/p1.js', content: 'ok1\n' })
+      // Parallel writes before suspension.
+      parallel.child.send({ cmd: 'write', repoDir: parRoot, lease: parallelLease, actorSession: 'parallel', mission: 'CP-PAR-002', worktree: parRoot, relPath: 'src/p1.js', content: 'ok1\n' })
       assert.equal((await parallel.nextMessage()).wrote, true)
       assert.equal(readFileSync(join(parallelDir, 'src/p1.js'), 'utf8'), 'ok1\n')
 
-      // Start one external in-flight op on third.
-      third.child.send({ cmd: 'start-op', id: 'third' })
-      assert.equal((await third.nextMessage()).opCount, 1)
+      // Record one in-flight operation from third's own IPC channel.
+      third.child.send({ cmd: 'start-op', opId: 'ext-op-1' })
+      const opStarted = await third.nextMessage()
+      assert.equal(opStarted.type, 'op-started')
+      assert.equal(opStarted.opCount, 1)
+      ops.set(opStarted.opId, 'unknown')
 
-      // Local suspension: coordinator -> primary -> third (parallel NOT suspended).
-      const localTargets = [{ id: 'primary', epoch: 1 }, { id: 'third', epoch: 1 }]
-      const inFlight = [{ id: 'ext-op-1', state: 'stop requested, outcome unknown' }]
-      const acks = [{ target: 'primary', epoch: 1, state: 'stop-requested' }]
+      // Coordinator sends stop ONLY to primary (no relayTo passed); primary emits relayTo from its own state.
+      primary.child.send({ cmd: 'stop', generation: stopGen })
+      const primRecv = await primary.nextMessage()
+      acks.push(primRecv)
+      assert.equal(primRecv.channelId, 'primary')
+      assert.equal(primRecv.type, 'stop-received')
+      assert.deepEqual(primRecv.relayTo, ['third'])
 
-      const sReq = evaluateSuspension({ scope: 'local', targets: localTargets, acks, inFlight: [] })
-      assert.equal(sReq.status, 'stop requested, outcome unknown')
-      assert.equal(sReq.allowsParallelWork, true)
+      // Spoofed ack on primary's channel attempting to overwrite channelId & sessionId MUST be rejected.
+      primary.child.send({ cmd: 'spoof', fakeSessionId: 'third', generation: stopGen })
+      const spoofed = await primary.nextMessage()
+      assert.equal(spoofed.channelId, 'primary')
+      acks.push(spoofed)
 
-      primary.child.send({ cmd: 'stop', id: 'primary', epoch: 1, ackState: 'stop-received' })
+      // Primary confirms stopped while third has NOT yet received relay.
+      primary.child.send({ cmd: 'confirm-stopped', generation: stopGen })
       acks.push(await primary.nextMessage())
-      const sRecv = evaluateSuspension({ scope: 'local', targets: localTargets, acks, inFlight })
-      assert.equal(sRecv.perTarget.primary, 'stop-received')
-      assert.equal(sRecv.status, 'stop requested, outcome unknown')
-      assert.equal(sRecv.allowsGlobalSuccess, false)
-      assert.equal(sRecv.allowsParallelWork, true)
-
-      // Primary-only confirmed-stopped never proves third stopped (isolated with inFlight: []).
-      primary.child.send({ cmd: 'stop', id: 'primary', epoch: 1, ackState: 'confirmed-stopped' })
-      acks.push(await primary.nextMessage())
-      const sPrimOnly = evaluateSuspension({ scope: 'local', targets: localTargets, acks, inFlight: [] })
+      const sPrimOnly = evaluateCascade({ scope: 'local', delegations, ops, stopGen, acks })
+      assert.deepEqual(sPrimOnly.requiredActors, ['primary', 'third'])
       assert.equal(sPrimOnly.perTarget.primary, 'confirmed-stopped')
       assert.equal(sPrimOnly.perTarget.third, 'stop requested, outcome unknown')
       assert.equal(sPrimOnly.status, 'stop requested, outcome unknown')
       assert.equal(sPrimOnly.allowsGlobalSuccess, false)
+      assert.equal(sPrimOnly.allowsParallelWork, true)
 
       // Independent parallel work proceeds during local suspension.
-      parallel.child.send({ cmd: 'write', id: 'parallel', repoDir: parRoot, lease: parallelLease, actorSession: 'parallel', mission: 'CP-PAR-002', worktree: parRoot, relPath: 'src/p2.js', content: 'ok2\n' })
+      parallel.child.send({ cmd: 'write', repoDir: parRoot, lease: parallelLease, actorSession: 'parallel', mission: 'CP-PAR-002', worktree: parRoot, relPath: 'src/p2.js', content: 'ok2\n' })
       assert.equal((await parallel.nextMessage()).wrote, true)
       assert.equal(readFileSync(join(parallelDir, 'src/p2.js'), 'utf8'), 'ok2\n')
 
-      // Stale epoch and wrong-target acks remain in accumulated ack stream and cannot confirm third.
-      acks.push(
-        { target: 'third', epoch: 0, state: 'confirmed-stopped' },
-        { target: 'other', epoch: 1, state: 'confirmed-stopped' }
-      )
-      const sStale = evaluateSuspension({ scope: 'local', targets: localTargets, acks, inFlight })
-      assert.equal(sStale.perTarget.third, 'stop requested, outcome unknown')
-      assert.equal(sStale.allowsGlobalSuccess, false)
+      // Route primary's emitted relayTo to the delegated child's own IPC channel; stale generation cannot confirm.
+      for (const childId of primRecv.relayTo) {
+        workers[childId].child.send({ cmd: 'stop', generation: stopGen })
+        acks.push(await workers[childId].nextMessage())
+      }
+      acks.push({ channelId: 'third', sessionId: 'third', generation: 0, type: 'confirmed-stopped' })
+      const sStale = evaluateCascade({ scope: 'local', delegations, ops, stopGen, acks })
+      assert.equal(sStale.perTarget.third, 'stop-received')
+      assert.equal(sStale.status, 'stop requested, outcome unknown')
 
-      // Late current ack confirms third stopped; retrigger attempt is actually refused (opCount stays 1).
-      third.child.send({ cmd: 'stop', id: 'third', epoch: 1, ackState: 'confirmed-stopped' })
-      acks.push(await third.nextMessage())
-      third.child.send({ cmd: 'start-op', id: 'third' })
+      // Retrigger attempt on stopped third is actually refused (opCount stays 1).
+      third.child.send({ cmd: 'start-op', opId: 'ext-op-2' })
       const retrigger = await third.nextMessage()
-      assert.equal(retrigger.refused, true)
+      assert.equal(retrigger.type, 'op-refused')
       assert.equal(retrigger.opCount, 1)
 
-      // Even with all local acks accumulated, unconfirmed in-flight op still blocks completion.
-      const sOpPending = evaluateSuspension({ scope: 'local', targets: localTargets, acks, inFlight })
+      // Late real confirmation from third's own channel; unconfirmed op still blocks completion.
+      third.child.send({ cmd: 'confirm-stopped', generation: stopGen })
+      acks.push(await third.nextMessage())
+      const sOpPending = evaluateCascade({ scope: 'local', delegations, ops, stopGen, acks })
       assert.equal(sOpPending.perTarget.third, 'confirmed-stopped')
       assert.deepEqual(sOpPending.pendingOps, ['ext-op-1'])
       assert.equal(sOpPending.status, 'stop requested, outcome unknown')
       assert.equal(sOpPending.allowsGlobalSuccess, false)
 
-      // Local completion still does NOT claim global success while parallel is running.
-      const sLocalDone = evaluateSuspension({
-        scope: 'local',
-        targets: localTargets,
-        acks,
-        inFlight: [{ id: 'ext-op-1', state: 'confirmed-stopped' }]
-      })
+      // Confirm op outcome: local cascade completes, global success STILL false while parallel runs.
+      ops.set('ext-op-1', 'confirmed-stopped')
+      const sLocalDone = evaluateCascade({ scope: 'local', delegations, ops, stopGen, acks })
       assert.equal(sLocalDone.status, 'confirmed-stopped')
       assert.equal(sLocalDone.allowsGlobalSuccess, false)
 
-      // Empty targets never vacuously confirm stopped.
-      assert.equal(evaluateSuspension({ scope: 'global', targets: [], acks, inFlight: [] }).status, 'stop requested, outcome unknown')
-
-      // Global suspension stops parallel worker; subsequent write attempt is actually refused.
-      const globalTargets = [...localTargets, { id: 'parallel', epoch: 1 }]
-      const sGlobalPending = evaluateSuspension({ scope: 'global', targets: globalTargets, acks, inFlight: [] })
+      // Global scope derives all three actors (including third AND parallel).
+      const sGlobalPending = evaluateCascade({ scope: 'global', delegations, ops, stopGen, acks })
+      assert.deepEqual(sGlobalPending.requiredActors, ['parallel', 'primary', 'third'])
       assert.equal(sGlobalPending.allowsParallelWork, false)
       assert.equal(sGlobalPending.allowsGlobalSuccess, false)
 
-      parallel.child.send({ cmd: 'stop', id: 'parallel', epoch: 1, ackState: 'confirmed-stopped' })
+      // Parallel stop-received alone (with pendingOps empty) MUST NOT confirm global success.
+      parallel.child.send({ cmd: 'stop', generation: stopGen })
       acks.push(await parallel.nextMessage())
-      parallel.child.send({ cmd: 'write', id: 'parallel', repoDir: parRoot, lease: parallelLease, actorSession: 'parallel', mission: 'CP-PAR-002', worktree: parRoot, relPath: 'src/p3.js', content: 'bad\n' })
+      const sParRecvOnly = evaluateCascade({ scope: 'global', delegations, ops, stopGen, acks })
+      assert.equal(sParRecvOnly.perTarget.parallel, 'stop-received')
+      assert.equal(sParRecvOnly.status, 'stop requested, outcome unknown')
+      assert.equal(sParRecvOnly.allowsGlobalSuccess, false)
+
+      // Subsequent write attempt on stopped parallel is actually refused (src/p3.js absent).
+      parallel.child.send({ cmd: 'write', repoDir: parRoot, lease: parallelLease, actorSession: 'parallel', mission: 'CP-PAR-002', worktree: parRoot, relPath: 'src/p3.js', content: 'bad\n' })
       const parRefused = await parallel.nextMessage()
       assert.equal(parRefused.wrote, false)
       assert.equal(parRefused.reason, 'suspended')
       assert.equal(existsSync(join(parallelDir, 'src/p3.js')), false)
 
-      const sGlobalDone = evaluateSuspension({ scope: 'global', targets: globalTargets, acks, inFlight: [] })
+      parallel.child.send({ cmd: 'confirm-stopped', generation: stopGen })
+      acks.push(await parallel.nextMessage())
+      const sGlobalDone = evaluateCascade({ scope: 'global', delegations, ops, stopGen, acks })
       assert.equal(sGlobalDone.status, 'confirmed-stopped')
       assert.equal(sGlobalDone.allowsGlobalSuccess, true)
 
-      for (const w of [primary, third, parallel]) {
+      for (const w of Object.values(workers)) {
         w.child.disconnect()
         await w.done
       }
     } finally {
-      primary.child.kill()
-      third.child.kill()
-      parallel.child.kill()
+      for (const w of Object.values(workers)) w.child.kill()
     }
   } finally {
     rmSync(parallelDir, { recursive: true, force: true })

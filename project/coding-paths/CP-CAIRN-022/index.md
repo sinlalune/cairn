@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-022
   route: full
   status: running
-  current_step: S18
+  current_step: S19
   base_commit: d059ec2df87389ee6521a162685bbe9ee27de998
   branch: path/cp-cairn-022
   assigned_writer: cairn-unit
@@ -118,22 +118,23 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-25 (*« Enregistrer 
 - **S15** — complete (`steps/S15.md`, immutable): reproduced `S14` stale-clone overwrite and unrelated-repo write on `6ed28b0`, then bound authority to shared canonical per-worktree state (`.git/cairn-writer-lease.json`) with atomic `openSync(..., 'wx')` lock (`withLeaseLock`) and added a real two-process IPC-barrier test (zero sleeps, reusing `guardedWrite` directly) refusing `structuredClone(staleLease)` and mismatched canonical roots while preserving bytes/drafts and all `S14` controls (18/18 pass, `npm test` 423/423 pass after last code change); recorded 1 additional owner design choice separately.
 - **S16** — complete (`steps/S16.md`, immutable): executed real multi-step continuity trial (`T0` `081ab75` failing → `T1` `ab4b558` passing → fresh `cairn-reviewer` 3 real findings → `T2` `953b57a` fix + boundary tests → fresh `cairn-reviewer` clean → `T3` self-scripted local stop; corrected in `S17`: `0` decision requests sent/received, `2` synchronous review tool results rather than unsolicited notifications).
 - **S17** — complete (`steps/S17.md`, immutable): corrected `S16` reporting in `docs/modules/application.md` and `## Resume`, and executed a real cross-actor scope-widening escalation on disposable `/home/toure/projects/cairn-022-s17-trial` (`18a30a5`): distinct read-only `cairn-reviewer` proposed editing forbidden shared `src/shared/currency.js`; writer stopped before editing and sent `1` actual `ask_orchestrator` request (`0` owner calls during trial); Orchestrator independently verified pre-state and refused expansion (`A`); read-only reproduction confirmed `{ input: 1.005, output: 1 }` with all four SHA-256 digests unchanged.
-- **S18** — complete (`steps/S18.md`): added `evaluateSuspension` and Test 19 (`D13`/`C09`/`C05`/`R05`) across 3 real Node child processes (`primary`, read-only `third`, independent `parallel`) with IPC barriers (zero sleeps) and cooperative `stopped` enforcement — verifying read-only `third`, local vs global suspension (`allowsGlobalSuccess` false on `local`), isolated primary-only confirmation, accumulated stale/wrong/late acks, refused retriggered `start-op` (`opCount === 1`), unconfirmed in-flight op hold, and refused `src/p3.js` write on global suspension (19/19 pass, `npm test` 424/424 pass after last code change); recorded 1 additional owner sequencing choice separately.
+- **S18** — complete (`steps/S18.md`, immutable): added `evaluateSuspension` and Test 19 (`D13`/`C09`/`C05`/`R05`) across 3 real Node child processes (`primary`, read-only `third`, independent `parallel`) with IPC barriers (zero sleeps) and cooperative `stopped` enforcement — verifying read-only `third`, local vs global suspension (`allowsGlobalSuccess` false on `local`), isolated primary-only confirmation, accumulated stale/wrong/late acks, refused retriggered `start-op` (`opCount === 1`), unconfirmed in-flight op hold, and refused `src/p3.js` write on global suspension (19/19 pass, `npm test` 424/424 pass after last code change); recorded 1 additional owner sequencing choice separately.
+- **S19** — complete (`steps/S19.md`): replaced redundant `S18` ad hoc `targets`/`ackState` scaffolding with `evaluateCascade`, unified `spawnBarrierWorker(code, sessionId = null)` stamping `{ ...msg, channelId: sessionId }` after spread (closing channel-spoofing bypass), derived `requiredActors`/`pendingOps` directly from recorded `delegations` and `ops` (including `delegations: []` and `stop-received` with empty `pendingOps`), made `primary` track delegated children via `cmd: 'delegate'` and emit `relayTo` from its own state (coordinator sends stop to `primary` only), and guarded `msg.generation < currentGen` (19/19 pass, `npm test` 424/424 pass after last code change); recorded 1 additional owner sequencing choice separately.
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 479853170d9a8cc3c6da724522c465237cc4f241
-unit   : 18
+commit : ce770f0fc80ca07473d910eda2c30b68a5a817a7
+unit   : 19
 base   : d059ec2df87389ee6521a162685bbe9ee27de998
 trunk  : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
 ```
 
 ### Next action
 
-Await owner direction for `S19` (remaining `D10`–`D12`/`D14`–`D15`/`C06` controls and/or `tools/soundness.md` synthesis). Do not start `S19` or integration without explicit owner direction.
+Await owner direction for `S20` (remaining `D10`–`D12`/`D14`–`D15`/`C06` controls and/or `tools/soundness.md` synthesis). Do not start `S20` or integration without explicit owner direction.
 
 ### Blockers
 
@@ -143,12 +144,13 @@ None.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `17` (`S02`–`S18`; observed user turns in this runtime, not proven universal necessity).
+- Observed owner choices of sequencing / design / policy (between-unit): `18` (`S02`–`S19`; observed user turns in this runtime, not proven universal necessity).
 - Owner prompts during `S05` reader dispatch: `0`.
 - Blind-discovery trial (`S05`): `6` fresh `gemini-helium` readers (`36` batched responses) + `3` Antigravity startup-only self-inventories (`0/0/9`, self-reports not telemetry).
 - `S16` continuity trial (intra-unit `T0`–`T3`): `2` synchronous `cairn-reviewer` tool results (not unsolicited notifications), `0` orchestrator calls, `0` owner relaunches, `0` decision requests sent/received (`T3` was a self-scripted local stop).
 - `S17` escalation trial (intra-unit): `1` distinct read-only actor (`cairn-reviewer`), `1` actual `ask_orchestrator` pause & reply (refusal `A`), `0` owner calls during trial, `0` trial files modified.
 - `S18` suspension cascade (automated 3-process fixture): `0` owner calls; scripted stimuli/identities distinct from real IPC messages and file effects.
+- `S19` relay cascade (automated 3-process fixture): `0` owner calls; scripted stimuli/identities distinct from real IPC messages and file effects.
 
 ### Reading order
 
