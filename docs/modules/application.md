@@ -581,25 +581,35 @@ skills, workflows, ADRs, and specification remain untouched.
   No-subagent handoff (`buildNoSubagentHandoff`) preserves
   `handoff-pending-review` with `reviewCompleted: false`.
 
-### Delegation, single-writer, relay, budget, and scope (`M06`–`M09`, `R05`, `D10`–`D13`, `C03`–`C06`, `C09`)
+### Delegation, single-writer, returns, budget, and scope (`M06`–`M09`, `R04`–`R06`, `D10`–`D13`, `C03`–`C06`, `C09`)
 
-- **Single-writer & cross-process lease (`C04`/`R05`):** `initWriterLease`,
-  `transferWriter`, and `guardedWrite` bind writes to canonical per-worktree
-  state (`.git/cairn-writer-lease.json`) with atomic `openSync(..., 'wx')`
-  locking. Unresponsive writers leave published state readable without
-  presuming unpublished drafts. Two real Node child processes (`S15`) reject
-  stale `structuredClone` leases, mismatched roots, and spoofed
-  `msg.actorSession` (workers bind mutations to immutable `SESSION_ID` argv).
-- **Relay cascade (`D13`/`C09`/`C05`/`R05`):** `evaluateCascade` runs three
-  real Node child processes (`primary`, read-only `third`, independent
-  `parallel`) with immutable `SESSION_ID` argv, IPC sender-channel binding,
-  stop generation, and zero sleeps. Required actors and pending ops derive from
+- **Single-writer & cross-process lease (`M06`, `R05`, `C04`):**
+  `initWriterLease`, `transferWriter`, and `guardedWrite` bind writes to
+  canonical per-worktree state (`.git/cairn-writer-lease.json`) with atomic
+  `openSync(..., 'wx')` locking. Unresponsive writers leave published state
+  readable without presuming unpublished drafts. `S15` runs two **cooperative
+  standalone** Node child processes sharing one canonical worktree (distinct
+  from `S24`'s **linked `git worktree`**), rejecting stale `structuredClone`
+  leases, mismatched roots, and spoofed `msg.actorSession` (workers bind
+  mutations to immutable `SESSION_ID` argv).
+- **Relay cascade (`M07`, `D13`, `C09`):** `evaluateCascade` runs three real
+  Node child processes (`primary`, read-only `third`, independent `parallel`)
+  with immutable `SESSION_ID` argv, IPC sender-channel binding, stop
+  generation, and zero sleeps. Required actors and pending ops derive from
   recorded `delegations` and `ops`; `primary` originates addressed
   `relayFrames` that the coordinator withholds then routes unchanged; spoofed
   and stale acks fail; retriggered `start-op` and post-stop `parallel` writes
   are refused; local completion never claims global success while `parallel`
   runs.
-- **Shared paid credit (`D11`/`C06`):** `reserveSharedCredit`,
+- **Returns, independence & no-subagent handoff (`M08`, `M09`, `D14`, `D15`):**
+  Version-bound return checks reject late, unversioned, mismatched, and adverse
+  returns; prevent duplicate requests after recovery; block role-renaming and
+  contributor-becomes-reviewer (including merged side branches) until a
+  distinct fresh reviewer approves; and preserve pending state on no-subagent
+  handoff. Separating new out-of-scope suggestions from deviations, `R07`
+  handoff-note enforcement, and mechanically withholding realization
+  conversations from reviewers remain **untested** in the fixture.
+- **Shared paid credit (`M06`, `D11`, `C06`):** `reserveSharedCredit`,
   `confirmSharedCredit`, and `lookupVersionResult` coordinate two real Node
   child processes across distinct disposable missions via an atomic
   `budget.lock` (`EEXIST` returns `'lock-busy'`, lookups fail closed to
@@ -607,17 +617,19 @@ skills, workflows, ADRs, and specification remain untouched.
   `1`, `reservedBeforeDispatch: true`), pending reservations block `M2` and
   restarted `M1`, wrong/duplicate confirmations cannot free credit, exhaustion
   blocks newer version `vA2` without substituting `vA`, and free work proceeds.
-- **Paired `D10`/`D12` & `C05`:** On identical disposable Git repos varying
-  only the mandate path boundary, `D10` passes with one writer (`0`
-  implementation delegates from `dispatchImplementation`), locks candidate
-  edits during `await-review`, allows independent parallel work in a linked
-  `git worktree` without altering the reviewed digest, clears via one fresh
-  `S-rev-1` approval (`dispatchIndependentReview`), and unlocks after
-  committed validated approval. `D12` stops before writing forbidden shared
-  `src/shared/clamp.js` (`forbiddenPaths` overrides `allowedPaths`, bytes
-  unchanged, `1` narrow scripted escalation, zero live owner calls), passes
-  via local adaptation in `src/app.js`, and continues unaffected work in
-  `src/unrelated.js`.
+- **Paired `D10`/`D12`, `R04`, `R06` & `C05`:** On identical disposable
+  Git repos varying only the mandate path boundary, `D10` passes with one
+  writer (`0` implementation delegates from `dispatchImplementation`), locks
+  candidate edits during `await-review`, allows independent parallel work in a
+  **linked `git worktree`** (`git worktree add -b parallel-work`) without
+  altering the reviewed digest, clears via one fresh `S-rev-1` approval
+  (`dispatchIndependentReview`), and unlocks after committed validated
+  approval. `D12` stops before writing forbidden shared `src/shared/clamp.js`
+  (`forbiddenPaths` overrides `allowedPaths`, bytes unchanged, `1` narrow
+  scripted escalation, zero live owner calls), passes via local adaptation in
+  `src/app.js`, and continues unaffected work in `src/unrelated.js`.
+  Automated updating of declared file lists for unlisted in-mandate files
+  remains **untested**.
 
 ### Observed fresh-session & runtime trials (distinct from scripted fixtures)
 
@@ -630,33 +642,37 @@ skills, workflows, ADRs, and specification remain untouched.
   `ui-verify`, none claimed browser execution, and `.claude/skills/` readers
   emitted ambiguous *« Édition : autorisée »* on pending review (`D01`). `0`
   owner prompts during dispatch.
-- **Multi-step continuity (`S16`, corrected by `S17`):** In a disposable
-  repo (`src/paginate.js`), `T0` (`081ab75`, failing) → `T1` (`ab4b558`,
-  passing) → fresh `cairn-reviewer` (`3` real findings) → `T2` (`953b57a`,
-  passing) → second fresh `cairn-reviewer` (clean) → `T3` self-scripted
-  local stop (`0` decision requests sent/received; `2` synchronous review
-  tool results, not unsolicited notifications; `0` owner relaunches).
-- **Cross-actor scope escalation (`S17`):** In a separate disposable repo
-  (`18a30a5`), a distinct read-only `cairn-reviewer` proposed editing
-  forbidden `src/shared/currency.js`; the writer stopped before any edit,
-  sent `1` narrow `ask_orchestrator` request, and received refusal `A` (`0`
-  owner calls during trial, all `4` tracked SHA-256 digests unchanged).
+- **Multi-step continuity (`S16`, intra-unit, corrected by `S17`):** In a
+  disposable repo (`src/paginate.js`), `T0` (`081ab75`, failing) → `T1`
+  (`ab4b558`, passing) → fresh `cairn-reviewer` (`3` real findings) → `T2`
+  (`953b57a`, passing) → second fresh `cairn-reviewer` (clean) → `T3`
+  self-scripted local stop (`0` decision requests sent/received; `2`
+  synchronous review tool results, not unsolicited notifications; `0` owner
+  relaunches inside the trial).
+- **Cross-actor scope escalation (`S17`, intra-unit):** In a separate
+  disposable repo (`18a30a5`), a distinct read-only `cairn-reviewer` proposed
+  editing forbidden `src/shared/currency.js`; the writer stopped before any
+  edit, sent `1` narrow `ask_orchestrator` request, and received refusal `A`
+  (`0` owner calls during trial, all `4` tracked SHA-256 digests unchanged).
 
 ### Observed runtime counters & limits
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `27`
-  (`S02`–`S28`; observed user turns in this runtime, not proven universal
+- Observed owner choices of sequencing / design / policy (between-unit): `28`
+  (`S02`–`S29`; observed user turns in this runtime, not proven universal
   necessity).
-- **Limits:** Prototype-only safeguards inside `tools/cairn-coord.test.mjs`,
-  not active kit/installer enforcement; scripted identities, confirmations,
-  external op state, and simulated paid calls do not authenticate real actors
-  (self-declared `Cairn-Session:` trailers, no cryptographic auth); cooperative
-  IPC is not OS process termination; legacy ID-less and `legacy-simulated`
-  records lack request/verdict guarantees; no live billing API, no live GitHub
-  ruleset test, and no Pi CLI / Roam interoperability claims. See the traceable
-  matrix and DoD check in [soundness](../../tools/soundness.md).
+- **Declared vs proven guarantees:** Safeguards above are **prototype-only**
+  inside `tools/cairn-coord.test.mjs`; active `tools/cairn.mjs`,
+  `tools/cairn-check.mjs`, and installed skills are unchanged
+  (`tools/cairn.mjs` retains its twin-overwrite discrepancy vs
+  `applyExperimentalUpdate`). Scripted identities, confirmations, external op
+  state, and simulated paid calls do not authenticate real actors (self-declared
+  `Cairn-Session:` trailers, no cryptographic auth). Cooperative IPC/lockfiles
+  are not OS process termination. Legacy ID-less and `legacy-simulated`
+  records lack request/verdict/independence guarantees. No live billing API,
+  live GitHub ruleset test, harness telemetry, or Pi CLI / Roam
+  interoperability is claimed. See [soundness](../../tools/soundness.md).
 
 ## Testing
 
