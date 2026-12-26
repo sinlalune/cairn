@@ -564,7 +564,15 @@ on simulated update — updating only proven pristine managed files under
 `skills/` and crediting guarantees only from currently `resolved` providers
 via `buildSkillIndex` (distinct from the unchanged `tools/cairn.mjs`
 installer's twin-overwrite discrepancy noted above) — and non-installing
-skill proposals. All automated checks remain
+skill proposals. Single-writer handoff controls (`C04`/`R05`, `transferWriter`
+and `guardedWrite`) verify read-only access to published state while an
+outgoing writer is unresponsive (unpublished drafts never presumed, shared
+evidence never granting writes), refusing silence,
+`stop-requested`/`stop-received`, wrong/stale/tampered transfer evidence, and
+old-writer retries while preserving drafts and admitting only the designated
+successor after confirmed cessation and explicit scoped transfer (identity and
+authority remain `scripted-fixture`, not live OS/harness process enforcement).
+All automated checks remain
 `scripted`. Separately, a `CP-CAIRN-022` blind trial ran `6`
 isolated `gemini-helium` readers (`36` batched responses across `6` neutral
 prompts, not `36` independent prompts) plus `3` startup-only Antigravity

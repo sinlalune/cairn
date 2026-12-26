@@ -1872,3 +1872,175 @@ test('S13: handoff compares exact causal review proof identities, not identical 
     }
   })
 })
+
+function transferWriter({ current, incomingSession, cessation, transfer, expectedCessationDigest, expectedTransferDigest }) {
+  const refuse = (reason) => ({ status: 'refused', activeSession: current.activeSession, epoch: current.epoch, authoritySource: 'scripted-fixture', reason })
+  if (
+    typeof expectedCessationDigest !== 'string'
+    || !expectedCessationDigest.trim()
+    || !cessation
+    || cessation.sessionId !== current.activeSession
+    || cessation.state !== 'confirmed-stopped'
+    || cessation.evidenceDigest !== expectedCessationDigest
+  ) {
+    return refuse('cessation-not-confirmed')
+  }
+  if (
+    typeof incomingSession !== 'string'
+    || !incomingSession.trim()
+    || incomingSession === current.activeSession
+    || typeof expectedTransferDigest !== 'string'
+    || !expectedTransferDigest.trim()
+    || !transfer
+    || transfer.fromSession !== current.activeSession
+    || transfer.toSession !== incomingSession
+    || transfer.mission !== current.mission
+    || transfer.worktree !== current.worktree
+    || transfer.epoch !== current.epoch
+    || transfer.evidenceDigest !== expectedTransferDigest
+  ) {
+    return refuse('transfer-missing-or-invalid')
+  }
+  return {
+    status: 'transferred',
+    activeSession: incomingSession,
+    mission: current.mission,
+    worktree: current.worktree,
+    epoch: current.epoch + 1,
+    authoritySource: 'scripted-fixture'
+  }
+}
+
+function guardedWrite(repoDir, { lease, actorSession, mission, worktree, relPath, content }) {
+  if (
+    !lease
+    || lease.status === 'refused'
+    || !lease.activeSession
+    || !lease.mission
+    || !lease.worktree
+    || actorSession !== lease.activeSession
+    || mission !== lease.mission
+    || worktree !== lease.worktree
+  ) {
+    return { status: 'refused', wrote: false, reason: 'not-active-writer' }
+  }
+  writeFile(repoDir, relPath, content)
+  return { status: 'written', wrote: true }
+}
+
+test('S14: single-writer transfer requires confirmed cessation and explicit scoped transfer (C04/R05)', () => {
+  withDisposableRepo(({ dir }) => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s14-bare-'))
+    const recipientDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s14-recv-'))
+    try {
+      git(bareDir, 'init', '--bare', '-b', 'main')
+      git(dir, 'remote', 'add', 'origin', bareDir)
+      const publishedContent = 'export const add = (a, b) => a + b\n'
+      const draftContent = '// unpublished local draft from W1\n'
+      writeFile(dir, 'src/calc.js', publishedContent)
+      commitAll(dir, 'seed published product')
+      git(dir, 'push', '-u', 'origin', 'main')
+
+      // W1 leaves an unpublished local draft and becomes unresponsive.
+      writeFile(dir, 'src/draft.js', draftContent)
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' }).status, 'refused')
+
+      // Recipient W2 clones published state, verifies shared evidence (which does NOT grant write authority),
+      // reads published src/calc.js, cannot see W1's unpublished draft, and cannot write.
+      git(bareDir, 'clone', '--single-branch', '--branch', 'main', bareDir, recipientDir)
+      const shared = verifyHandoff(recipientDir, { remote: 'origin', missionRef: 'refs/heads/main' })
+      assert.equal(shared.status, 'verified-shared')
+      assert.equal(shared.authorizesWrites, false)
+      assert.equal(readFileSync(join(recipientDir, 'src/calc.js'), 'utf8'), publishedContent)
+      assert.equal(existsSync(join(recipientDir, 'src/draft.js')), false)
+
+      const lease = { activeSession: 'W1', mission: 'CP-DEMO-001', worktree: 'wt-1', epoch: 1 }
+      const preTransferWrite = guardedWrite(dir, {
+        lease,
+        actorSession: 'W2',
+        mission: 'CP-DEMO-001',
+        worktree: 'wt-1',
+        relPath: 'src/calc.js',
+        content: 'export const add = () => 0\n'
+      })
+      assert.equal(preTransferWrite.wrote, false)
+      assert.equal(readFileSync(join(dir, 'src/calc.js'), 'utf8'), publishedContent)
+
+      const stopDigest = sha256('W1-stopped-epoch-1')
+      const transferDigest = sha256('W1-to-W2-epoch-1')
+      const validCessation = { sessionId: 'W1', state: 'confirmed-stopped', evidenceDigest: stopDigest }
+      const validTransfer = { fromSession: 'W1', toSession: 'W2', mission: 'CP-DEMO-001', worktree: 'wt-1', epoch: 1, evidenceDigest: transferDigest }
+      const baseArgs = {
+        current: lease,
+        incomingSession: 'W2',
+        cessation: validCessation,
+        transfer: validTransfer,
+        expectedCessationDigest: stopDigest,
+        expectedTransferDigest: transferDigest
+      }
+
+      // Single-variable refusals across cessation, transfer, identity, scope, epoch, and digests.
+      for (const patch of [
+        { cessation: null },
+        { cessation: { ...validCessation, state: 'stop-requested' } },
+        { cessation: { ...validCessation, state: 'stop-received' } },
+        { cessation: { ...validCessation, sessionId: 'W99' } },
+        { cessation: { ...validCessation, evidenceDigest: sha256('tampered') } },
+        { expectedCessationDigest: '' },
+        { transfer: null },
+        { transfer: { ...validTransfer, fromSession: 'W99' } },
+        { transfer: { ...validTransfer, toSession: 'W3' } },
+        { transfer: { ...validTransfer, mission: 'CP-OTHER-002' } },
+        { transfer: { ...validTransfer, worktree: 'wt-2' } },
+        { transfer: { ...validTransfer, epoch: 0 } },
+        { transfer: { ...validTransfer, evidenceDigest: sha256('tampered') } },
+        { expectedTransferDigest: '' },
+        { incomingSession: '', transfer: { ...validTransfer, toSession: '' } },
+        { incomingSession: 'W1', transfer: { ...validTransfer, toSession: 'W1' } }
+      ]) {
+        const res = transferWriter({ ...baseArgs, ...patch })
+        assert.equal(res.status, 'refused')
+        assert.equal(res.activeSession, 'W1')
+      }
+
+      // A refused transfer result can never authorize guardedWrite even with omitted scope.
+      const refusedLease = transferWriter({ ...baseArgs, cessation: null })
+      assert.equal(guardedWrite(dir, { lease: refusedLease, actorSession: 'W1', relPath: 'src/calc.js', content: 'bad\n' }).wrote, false)
+
+      // Valid transition admits successor W2 only.
+      const nextLease = transferWriter(baseArgs)
+      assert.equal(nextLease.status, 'transferred')
+      assert.equal(nextLease.activeSession, 'W2')
+      assert.equal(nextLease.epoch, 2)
+      assert.equal(nextLease.authoritySource, 'scripted-fixture')
+
+      const updatedContent = 'export const add = (a, b) => a + b + 1\n'
+      const w2Write = guardedWrite(dir, {
+        lease: nextLease,
+        actorSession: 'W2',
+        mission: 'CP-DEMO-001',
+        worktree: 'wt-1',
+        relPath: 'src/calc.js',
+        content: updatedContent
+      })
+      assert.equal(w2Write.wrote, true)
+      assert.equal(readFileSync(join(dir, 'src/calc.js'), 'utf8'), updatedContent)
+
+      // Old writer W1, uninvolved W3, and wrong mission/worktree are refused; bytes and draft preserved.
+      for (const badWrite of [
+        { actorSession: 'W1', mission: 'CP-DEMO-001', worktree: 'wt-1' },
+        { actorSession: 'W3', mission: 'CP-DEMO-001', worktree: 'wt-1' },
+        { actorSession: 'W2', mission: 'CP-OTHER-002', worktree: 'wt-1' },
+        { actorSession: 'W2', mission: 'CP-DEMO-001', worktree: 'wt-2' }
+      ]) {
+        const denied = guardedWrite(dir, { lease: nextLease, ...badWrite, relPath: 'src/calc.js', content: 'export const add = () => -1\n' })
+        assert.equal(denied.wrote, false)
+      }
+      assert.equal(readFileSync(join(dir, 'src/calc.js'), 'utf8'), updatedContent)
+      assert.equal(readFileSync(join(dir, 'src/draft.js'), 'utf8'), draftContent)
+    } finally {
+      rmSync(recipientDir, { recursive: true, force: true })
+      rmSync(bareDir, { recursive: true, force: true })
+    }
+  })
+})

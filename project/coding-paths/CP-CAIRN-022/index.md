@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-022
   route: full
   status: running
-  current_step: S13
+  current_step: S14
   base_commit: d059ec2df87389ee6521a162685bbe9ee27de998
   branch: path/cp-cairn-022
   assigned_writer: cairn-unit
@@ -113,22 +113,23 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-25 (*« Enregistrer 
 - **S10** — complete (`steps/S10.md`, immutable): reproduced both `S07` causal-order false grants on `5d2a984`, then replaced unordered set difference in `readReviewGate` with strict Git ancestry (`isStrictAncestor` via `git merge-base --is-ancestor`, originated-blob check over `--format=%H %P`, `requestDirty`-gated `working-only` vs `published` `clearanceSource`, cross-digest `requestId` reuse check across all blobs + working files; 14/14 pass, `npm test` 419/419 pass after last code change); cleared both `S07` causal-order blockers; recorded 1 additional owner sequencing choice separately.
 - **S11** — complete (`steps/S11.md`, immutable): reproduced `git rm --cached` bypass on `21b5df6`, then deleted `requestDirty`/`workingClearKey`/`'working-only'` clearance authority from `readReviewGate` so only causally valid Git-recorded originated clearances release a pending review, distinguishing `'committed-local'` from `'proven-shared'` order-independently via `git branch -r --contains` (verified with disposable bare remote before/after push, uncommitted/staged clearances, and `git rm --cached`; 14/14 pass, `npm test` 419/419 pass after last code change); recorded 1 additional owner policy choice separately.
 - **S12** — complete (`steps/S12.md`, immutable): reproduced `S11` false `'proven-shared'` on `f882856` (`other`-only push + remote delete without pruning), removed `git branch -r --contains` cache authority from `readReviewGate` (strictly offline `'none' | 'committed-local'`), and added live `verifyHandoff` (`git check-ref-format`, `ls-remote --heads --refs --exit-code` exact match, fresh single-branch recipient recovering causal decision + digest, `authorizesWrites: false`, unknown remote ≠ denied local work; 15/15 pass, `npm test` 420/420 pass after last code change); recorded 1 additional owner policy choice separately.
-- **S13** — complete (`steps/S13.md`): added sorted causal `proof` commit identities to `readReviewGate` and `isDeepStrictEqual(localGate.proof, recipientGate.proof)` to `verifyHandoff` (not requiring identical `HEAD`), rejecting local-only `R1` while remote has no review and local `R2` on same result pushed only to `other` then deleted remotely, while retaining both-never-reviewed (`'none'`), true `R2` (`'proven-shared'`), and peer metadata-only advance (`remoteTip !== HEAD`); 16/16 pass, `npm test` 421/421 pass after last code change; recorded 1 additional owner policy choice separately.
+- **S13** — complete (`steps/S13.md`, immutable): added sorted causal `proof` commit identities to `readReviewGate` and `isDeepStrictEqual(localGate.proof, recipientGate.proof)` to `verifyHandoff` (not requiring identical `HEAD`), rejecting local-only `R1` while remote has no review and local `R2` on same result pushed only to `other` then deleted remotely, while retaining both-never-reviewed (`'none'`), true `R2` (`'proven-shared'`), and peer metadata-only advance (`remoteTip !== HEAD`); 16/16 pass, `npm test` 421/421 pass after last code change; recorded 1 additional owner policy choice separately.
+- **S14** — complete (`steps/S14.md`): added `transferWriter` and `guardedWrite` (`C04`/`R05`) on disposable Git reusing `S13` `verifyHandoff`, proving read-only access to published state without presuming unpublished drafts or granting writes, refusing silence/`stop-requested`/`stop-received`/wrong/stale/tampered transfer and old-writer/`W3`/wrong-scope retries while preserving drafts and admitting only the designated successor after confirmed cessation and explicit scoped transfer (`authoritySource: 'scripted-fixture'`; 17/17 pass, `npm test` 422/422 pass after last code change); recorded 1 additional owner sequencing choice separately.
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 9e04d9039e5b79c209b913661d06db3e62635332
-unit   : 13
+commit : df34c91880efb25ad3cb133ce2e8b1fdf24c3d97
+unit   : 14
 base   : d059ec2df87389ee6521a162685bbe9ee27de998
 trunk  : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
 ```
 
 ### Next action
 
-Await owner direction for `S14` (remaining bounded delegation/suspension controls `D10`–`D15`/`C03`–`C06`/`C09`, or the multi-step continuation trial and `tools/soundness.md` synthesis). Do not start `S14` or integration without explicit owner direction.
+Await owner direction for `S15` (remaining bounded delegation/suspension controls `D10`–`D15`/`C03`/`C05`/`C06`/`C09`, or the multi-step continuation trial and `tools/soundness.md` synthesis). Do not start `S15` or integration without explicit owner direction.
 
 ### Blockers
 
@@ -138,7 +139,7 @@ None.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645`).
 - Runtime-required owner launch after registration: `1` (`S01`).
-- Owner choice of sequencing / design / policy: `12` (`S02`–`S13`: index hardening, unified resolver + `D01`–`D04`, separating interpretation/authorization, blind trials before repair, deletion hold fix, per-`requestId` binding, local methods `D05`–`D09`, `D08` update/provider fixes, causal Git ancestry fix, deleting working-only clearance authority, live mission-ref handoff verification, and exact causal proof-identity comparison on handoff; tracked separately from launch-only prompts and trial prompts).
+- Owner choice of sequencing / design / policy: `13` (`S02`–`S14`: index hardening, unified resolver + `D01`–`D04`, separating interpretation/authorization, blind trials before repair, deletion hold fix, per-`requestId` binding, local methods `D05`–`D09`, `D08` update/provider fixes, causal Git ancestry fix, deleting working-only clearance authority, live mission-ref handoff verification, exact causal proof-identity comparison, and single-writer transfer `C04`/`R05`; tracked separately from launch-only prompts and trial prompts).
 - Owner prompts during `S05` reader dispatch: `0`.
 - Blind-discovery trial sessions: `6` fresh `gemini-helium` readers (`36` batched responses) + `3` Antigravity startup-only self-inventories (`0/0/9`, self-reports not telemetry).
 - Multi-step continuation trial prompts: `pending`.
