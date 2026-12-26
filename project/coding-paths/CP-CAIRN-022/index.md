@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-022
   route: full
   status: running
-  current_step: S35
+  current_step: S36
   base_commit: d059ec2df87389ee6521a162685bbe9ee27de998
   branch: path/cp-cairn-022
   assigned_writer: cairn-unit
@@ -136,21 +136,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-25 (*« Enregistrer 
 - **S33** — complete (`steps/S33.md`): implementation unit for `D08` (*"Corriger et éprouver les deux cas en S33"*) preserving validation obligations from full Git history across committed deletion or empty replacement (`held: []`), failing closed on shallow history and corrupt hold JSON, running real deterministic local subprocess checks (`runObservedValidationCheck` with `randomUUID()`, `exitCode`, `outputSha256`, `supersedesFailureSha`, and `provenance: 'cooperative-local-subprocess'` explicitly distinct from cryptographic auth), preventing bare scripted `{ observed: true }`, duplicate/replayed `runId`s, and restored prior `passed` blobs after failure (requiring causal ancestry and leaf-failure linking), verified across append-only pushes and fresh clones; updated `docs/modules/application.md` and `tools/soundness.md` (`27/27` coord, `npm test` `432/432`), retained open `D09`, `D10`, `M02`, and documentation duplication findings, and recorded `32` owner choices (`S02`–`S33`).
 - **S34** — complete (`steps/S34.md`): implementation unit for `D08` (*"Une seule nouvelle exécution après fusion"*) extending `runObservedValidationCheck` with optional `supersedesFailureShas` (preserving scalar `supersedesFailureSha` compatibility and rejecting conflicting mixed/invalid inputs) and requiring exact, duplicate-free leaf-failure set equality + strict ancestry of all exact failures in `evaluateAffectedValidation`; verified in a real Git merge (`failA -> failA2` merged with `failB`, `-X ours`) using a real Node subprocess comparing `src/app.js` against an external disposable rule JSON with boundary execution counting across local and fresh clones; updated `docs/modules/application.md` and `tools/soundness.md` (`28/28` coord, `npm test` `433/433`), retained open `D09`, `D10`, `M02`, and documentation duplication findings, and recorded `33` owner choices (`S02`–`S34`).
 - **S35** — complete (`steps/S35.md`): implementation unit for `D09` (*"Partir de la récurrence signalée par le responsable"*) adding read-only `suggestFromOwnerRecurrence` reusing `buildSkillIndex` directly (no mining, no threshold, no new registry, slug + `Object.hasOwn` guards), separating scripted interpretation from live project+kit lookup (ignoring stale index and `signal` lures), suggesting `improve-description` for missed existing methods, `propose-local-skill` only when absent, `resolve-ambiguity-first` on collision, and `fix-existing-method-access` on unavailable/refused methods without writing, activating, installing, or authorizing even after recovery; updated `docs/modules/application.md` and `tools/soundness.md` (`29/29` coord, `npm test` `434/434`), retained open `D10`, broader `M02`, and documentation duplication findings, and recorded `34` owner choices (`S02`–`S35`).
+- **S36** — complete (`steps/S36.md`): implementation unit for `D09`/`M02` (*"Faire examiner les descriptions par un lecteur"*) adding `missingTrackedSkillFiles` (index + `HEAD` single-segment regex catching unstaged and staged deletions) and `descriptionsSnapshotDigest`, requiring complete sources and a live-digest-bound `readerAssessment` before `propose-local-skill` (rejecting contradictory/stale/uncertain/invalid entries), matching exact `e.name` or decorated `e.name (path)` without fuzzy parsing, and recording `6` independent fresh `gemini-helium` Antigravity blind-reader sessions (via orchestrator, `v1`/`v2`/`v3` × `index`/`direct`, exact `snapshotSha256` verified) separately from deterministic controls; updated `docs/modules/application.md` and `tools/soundness.md` (`30/30` coord, `npm test` `435/435`), retained open `D10` and documentation duplication findings, and recorded `35` owner choices (`S02`–`S36`).
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : c5123dabb4466b8f7d7f9b04e74b8487ca5d8e74
-unit   : 35
+commit : d3802e34b7a853fd768be7496c87de64ea8f6535
+unit   : 36
 base   : d059ec2df87389ee6521a162685bbe9ee27de998
 trunk  : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
 ```
 
 ### Next action
 
-Present the verified `S35` commit for owner review. Retain open `D10`, broader `M02`, and documentation duplication findings for later. Do not transition to `ready`, open a closing PR, integrate, or start another unit without explicit owner direction.
+Present the verified `S36` commit for owner review. Retain open `D10` and documentation duplication findings for later. Do not transition to `ready`, open a closing PR, integrate, or start another unit without explicit owner direction.
 
 ### Blockers
 
@@ -160,7 +161,7 @@ None.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `34` (`S02`–`S35`; observed user turns in this runtime, not proven universal necessity).
+- Observed owner choices of sequencing / design / policy (between-unit): `35` (`S02`–`S36`; observed user turns in this runtime, not proven universal necessity).
 - Owner prompts during `S05` reader dispatch: `0`.
 - Blind-discovery trial (`S05`): `6` fresh `gemini-helium` readers (`36` batched responses) + `3` Antigravity startup-only self-inventories (`0/0/9`, self-reports not telemetry).
 - `S16` continuity trial (intra-unit `T0`–`T3`): `2` synchronous `cairn-reviewer` tool results (not unsolicited notifications), `0` orchestrator calls, `0` owner relaunches, `0` decision requests sent/received (`T3` was a self-scripted local stop).

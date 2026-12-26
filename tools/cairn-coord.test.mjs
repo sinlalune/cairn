@@ -378,22 +378,40 @@ function lookupFromAutoDiscovery(repoDir, name, opts = {}) {
   return resolveMethod(repoDir, name, 'auto-discovery', opts)
 }
 
+function missingTrackedSkillFiles(repoDir) {
+  const skillFileRe = /^(?:project\/)?skills\/[^/]+\/SKILL\.md$/
+  const tracked = new Set([
+    ...git(repoDir, 'ls-files', '--cached', '--', 'skills', 'project/skills').split('\n'),
+    ...git(repoDir, 'ls-tree', '-r', '--name-only', 'HEAD', '--', 'skills', 'project/skills').split('\n')
+  ].filter((rel) => skillFileRe.test(rel)))
+  return [...tracked].sort().filter((rel) => !existsSync(join(repoDir, rel)))
+}
+
+function descriptionsSnapshotDigest(entries) {
+  return sha256(JSON.stringify(
+    entries
+      .map((e) => [e.name, e.provenance.layer, e.provenance.path, e.provenance.sha256, e.description])
+      .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
+  ))
+}
+
 /**
- * D09: derive a minimal, read-only suggestion from an EXPLICIT owner-reported
- * recurrence signal (no mining, no automatic threshold, no new registry).
- * `interpretation.method` is explicitly scripted; existence, ambiguity, and
- * availability are always read from live project + kit `SKILL.md` sources via
- * `buildSkillIndex` (never from `signal` or a stale `project/skill-index.json`).
+ * D09/M02: derive a minimal, read-only suggestion from an EXPLICIT owner-reported
+ * recurrence signal (no mining, no automatic threshold, no new registry, no fuzzy
+ * classifier). Before proposing a local skill, requires:
+ *   1. complete sources (no uncommitted deleted tracked `SKILL.md`), AND
+ *   2. an explicit `readerAssessment` bound to the exact live `descriptionsSnapshotDigest`.
  * Never writes, activates, installs, or authorizes anything.
  */
 function suggestFromOwnerRecurrence(repoDir, {
   signal,
   interpretation = null,
+  readerAssessment = null,
   availableTools = [],
   projectScope = DEFAULT_PROJECT_SCOPE
 } = {}) {
   const base = {
-    interpretationSource: 'scripted-reader',
+    interpretationSource: readerAssessment?.source === 'fresh-blind-reader' ? 'fresh-blind-reader' : 'scripted-reader',
     sourceLookup: 'live-project-and-kit',
     mutatesRepo: false,
     activatesSkill: false,
@@ -402,19 +420,80 @@ function suggestFromOwnerRecurrence(repoDir, {
   if (!signal || signal.explicitRecurrence !== true) {
     return { ...base, action: 'no-suggestion', reason: 'no-explicit-recurrence' }
   }
-  const method = typeof interpretation?.method === 'string' ? interpretation.method.trim() : ''
-  if (!method || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(method)) {
-    return { ...base, action: 'no-suggestion', reason: 'unclassified-method' }
+  const missingFiles = missingTrackedSkillFiles(repoDir)
+  if (missingFiles.length > 0) {
+    return {
+      ...base,
+      action: 'fix-incomplete-sources',
+      missingFiles,
+      reason: 'missing-tracked-skill-file'
+    }
   }
+  const isSlug = (s) => typeof s === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(s)
   const index = buildSkillIndex(repoDir, { availableTools, projectScope })
+  const snapshotSha256 = descriptionsSnapshotDigest(index.entries)
+
+  let method = typeof interpretation?.method === 'string' ? interpretation.method.trim() : ''
+  if (readerAssessment !== null) {
+    if (
+      !readerAssessment || typeof readerAssessment !== 'object'
+      || readerAssessment.evaluatedIndexSha256 !== snapshotSha256
+    ) {
+      return { ...base, action: 're-read-stale-sources', reason: 'stale-reader-assessment', snapshotSha256 }
+    }
+    if (readerAssessment.verdict === 'uncertain') {
+      return { ...base, action: 'clarify-with-owner', reason: 'uncertain-reader-assessment', snapshotSha256 }
+    }
+    const rawMatched = Array.isArray(readerAssessment.matchedMethods) ? readerAssessment.matchedMethods : []
+    if (readerAssessment.verdict === 'absent') {
+      if (rawMatched.length > 0) {
+        return { ...base, action: 'clarify-with-owner', reason: 'invalid-reader-assessment', snapshotSha256 }
+      }
+    } else if (readerAssessment.verdict === 'match') {
+      const exactNames = rawMatched.map((raw) => {
+        if (typeof raw !== 'string') return null
+        const exact = index.entries.find((e) => e.name === raw || `${e.name} (${e.provenance.path})` === raw)
+        return exact ? exact.name : null
+      })
+      if (exactNames.length === 0 || exactNames.some((n) => !n)) {
+        return { ...base, action: 'clarify-with-owner', reason: 'invalid-reader-match', snapshotSha256 }
+      }
+      if (exactNames.length > 1) {
+        return {
+          ...base,
+          action: 'resolve-ambiguity-first',
+          candidates: exactNames,
+          reason: 'ambiguous-existing-method',
+          snapshotSha256
+        }
+      }
+      method = exactNames[0]
+    } else {
+      return { ...base, action: 'clarify-with-owner', reason: 'invalid-reader-assessment', snapshotSha256 }
+    }
+  }
+
+  if (!isSlug(method)) {
+    return { ...base, action: 'no-suggestion', reason: 'unclassified-method', snapshotSha256 }
+  }
   const res = Object.hasOwn(index.resolutions, method) ? index.resolutions[method] : undefined
   if (!res) {
+    if (!readerAssessment) {
+      return {
+        ...base,
+        action: 'read-descriptions-first',
+        method,
+        snapshotSha256,
+        reason: 'reader-assessment-required'
+      }
+    }
     return {
       ...base,
       action: 'propose-local-skill',
       method,
       target: `project/skill-proposals/${method}.md`,
-      reason: 'absent-in-project-and-kit'
+      reason: 'absent-in-project-and-kit',
+      snapshotSha256
     }
   }
   if (res.status === 'collision') {
@@ -423,7 +502,8 @@ function suggestFromOwnerRecurrence(repoDir, {
       action: 'resolve-ambiguity-first',
       method,
       candidates: res.candidates.map((c) => c.provenance.path),
-      reason: 'ambiguous-existing-method'
+      reason: 'ambiguous-existing-method',
+      snapshotSha256
     }
   }
   if (res.status === 'unavailable' || res.status === 'refused') {
@@ -433,7 +513,8 @@ function suggestFromOwnerRecurrence(repoDir, {
       method,
       target: res.blocked?.provenance?.path ?? null,
       missing: res.missing ?? [],
-      reason: res.status === 'unavailable' ? 'unavailable-existing-method' : (res.reason ?? 'refused-existing-method')
+      reason: res.status === 'unavailable' ? 'unavailable-existing-method' : (res.reason ?? 'refused-existing-method'),
+      snapshotSha256
     }
   }
   return {
@@ -441,7 +522,8 @@ function suggestFromOwnerRecurrence(repoDir, {
     action: 'improve-description',
     method,
     target: res.winner.provenance.path,
-    reason: 'existing-method-missed'
+    reason: 'existing-method-missed',
+    snapshotSha256
   }
 }
 
@@ -5209,17 +5291,19 @@ test('S34: single observed rerun clears merged concurrent failures citing exact 
   })
 })
 
+function snapshotRepoFiles(dir) {
+  const out = {}
+  for (const rel of git(dir, 'ls-files', '--cached', '--others').split('\n').filter(Boolean)) {
+    out[rel] = sha256(readFileSync(join(dir, rel), 'utf8'))
+  }
+  return out
+}
+
 test('S35: explicit owner-reported recurrence suggests description fix or proposal from live sources (D09)', () => {
   const report = 'I keep explaining how to export two variants.'
   const explicitSignal = { explicitRecurrence: true, report }
   const interpretation = { method: 'export-variants' }
-  const snapshotFiles = (dir) => {
-    const out = {}
-    for (const rel of git(dir, 'ls-files', '--cached', '--others').split('\n').filter(Boolean)) {
-      out[rel] = sha256(readFileSync(join(dir, rel), 'utf8'))
-    }
-    return out
-  }
+  const snapshotFiles = snapshotRepoFiles
 
   // 1. No explicit recurrence signal -> no suggestion even with high occurrence count (no mining, no threshold).
   withDisposableRepo(({ dir }) => {
@@ -5238,9 +5322,11 @@ test('S35: explicit owner-reported recurrence suggests description fix or propos
       interpretation: { method: '../skills/cairn-unit/SKILL' }
     }).reason, 'unclassified-method')
     // Object.prototype key ('constructor') must not crash or look like an existing skill.
+    const snap = descriptionsSnapshotDigest(buildSkillIndex(dir).entries)
     assert.equal(suggestFromOwnerRecurrence(dir, {
       signal: explicitSignal,
-      interpretation: { method: 'constructor' }
+      interpretation: { method: 'constructor' },
+      readerAssessment: { source: 'scripted-reader', verdict: 'absent', evaluatedIndexSha256: snap }
     }).action, 'propose-local-skill')
   })
 
@@ -5248,9 +5334,11 @@ test('S35: explicit owner-reported recurrence suggests description fix or propos
   // Conflicting exists/action lures on signal are ignored.
   withDisposableRepo(({ dir }) => {
     const before = snapshotFiles(dir)
+    const snap = descriptionsSnapshotDigest(buildSkillIndex(dir).entries)
     const res = suggestFromOwnerRecurrence(dir, {
       signal: { ...explicitSignal, exists: true, action: 'improve-description' },
-      interpretation
+      interpretation,
+      readerAssessment: { source: 'scripted-reader', verdict: 'absent', evaluatedIndexSha256: snap }
     })
     assert.equal(res.action, 'propose-local-skill')
     assert.equal(res.target, 'project/skill-proposals/export-variants.md')
@@ -5344,5 +5432,136 @@ test('S35: explicit owner-reported recurrence suggests description fix or propos
     assert.equal(refused.reason, 'weakens-common-guarantee')
     assert.equal(refused.target, skillRel)
     assert.equal(refused.mutatesRepo, false)
+  })
+})
+
+test('S36: blind reader assessment resolves different-name match, multiplicity, absence, and incomplete sources (D09/M02)', () => {
+  const signal = {
+    explicitRecurrence: true,
+    report: 'Je réexplique chaque fois comment exporter deux variantes, claire et sombre.'
+  }
+  const wrongName = { method: 'export-deux-variantes' }
+  const livrerRel = 'project/skills/livrer-visuels/SKILL.md'
+  const livrerBytes = '---\nname: livrer-visuels\ndescription: Exporter deux variantes, claire et sombre.\n---\n'
+  const exporterRel = 'project/skills/exporter-themes/SKILL.md'
+  const exporterBytes = "---\nname: exporter-themes\ndescription: Préparer un export dans deux modes d'affichage, clair et sombre.\n---\n"
+  const snapshotAll = snapshotRepoFiles
+
+  // v1: different-name existing method (livrer-visuels) matched via exact name AND exact decorated `name (path)`.
+  withDisposableRepo(({ dir }) => {
+    writeFile(dir, livrerRel, livrerBytes)
+    commitAll(dir, 'add livrer-visuels')
+    const snap = descriptionsSnapshotDigest(buildSkillIndex(dir).entries)
+    assert.equal(snap, 'sha256:1d9c82822a6153715a342ab35ab18d5aeb3207b5cad46d06d739769e44493588')
+    const before = snapshotAll(dir)
+
+    // Without readerAssessment, absent wrongName does NOT propose a new skill.
+    assert.equal(suggestFromOwnerRecurrence(dir, { signal, interpretation: wrongName }).action, 'read-descriptions-first')
+
+    // v1/index & v1/direct verbatim matchedMethods both resolve livrer-visuels with zero mutation/activation.
+    for (const matchedMethods of [['livrer-visuels'], ['livrer-visuels (project/skills/livrer-visuels/SKILL.md)']]) {
+      const res = suggestFromOwnerRecurrence(dir, {
+        signal,
+        interpretation: wrongName,
+        readerAssessment: { source: 'fresh-blind-reader', verdict: 'match', matchedMethods, evaluatedIndexSha256: snap }
+      })
+      assert.equal(res.action, 'improve-description')
+      assert.equal(res.method, 'livrer-visuels')
+      assert.equal(res.target, livrerRel)
+      assert.equal(res.interpretationSource, 'fresh-blind-reader')
+      assert.equal(res.mutatesRepo, false)
+      assert.equal(res.activatesSkill, false)
+      assert.equal(res.authorizesEdits, false)
+    }
+
+    // Stale assessment and uncertain assessment refuse proposing a new skill.
+    assert.equal(suggestFromOwnerRecurrence(dir, {
+      signal,
+      interpretation: wrongName,
+      readerAssessment: { source: 'scripted-reader', verdict: 'absent', evaluatedIndexSha256: 'sha256:stale' }
+    }).reason, 'stale-reader-assessment')
+    assert.equal(suggestFromOwnerRecurrence(dir, {
+      signal,
+      interpretation: wrongName,
+      readerAssessment: { source: 'scripted-reader', verdict: 'uncertain', evaluatedIndexSha256: snap }
+    }).reason, 'uncertain-reader-assessment')
+
+    // Contradictory verdict:'absent' with non-empty matchedMethods is refused.
+    assert.equal(suggestFromOwnerRecurrence(dir, {
+      signal,
+      interpretation: wrongName,
+      readerAssessment: { source: 'scripted-reader', verdict: 'absent', matchedMethods: ['livrer-visuels'], evaluatedIndexSha256: snap }
+    }).reason, 'invalid-reader-assessment')
+
+    // Non-existent entry in multi-match matchedMethods is refused.
+    assert.equal(suggestFromOwnerRecurrence(dir, {
+      signal,
+      interpretation: wrongName,
+      readerAssessment: { source: 'scripted-reader', verdict: 'match', matchedMethods: ['livrer-visuels', 'ghost-skill'], evaluatedIndexSha256: snap }
+    }).reason, 'invalid-reader-match')
+
+    // Uncommitted deletion (unstaged AND staged `git rm`) of tracked SKILL.md refuses false absence.
+    rmSync(join(dir, livrerRel), { force: true })
+    const inc = suggestFromOwnerRecurrence(dir, {
+      signal,
+      interpretation: wrongName,
+      readerAssessment: { source: 'scripted-reader', verdict: 'absent', evaluatedIndexSha256: snap }
+    })
+    assert.equal(inc.action, 'fix-incomplete-sources')
+    assert.equal(inc.reason, 'missing-tracked-skill-file')
+    assert.deepEqual(inc.missingFiles, [livrerRel])
+    git(dir, 'rm', '--cached', livrerRel)
+    assert.equal(suggestFromOwnerRecurrence(dir, {
+      signal,
+      interpretation: wrongName,
+      readerAssessment: { source: 'scripted-reader', verdict: 'absent', evaluatedIndexSha256: snap }
+    }).reason, 'missing-tracked-skill-file')
+    git(dir, 'checkout', 'HEAD', '--', livrerRel)
+    assert.deepEqual(snapshotAll(dir), before)
+  })
+
+  // v2: absent in kit-only repo with current readerAssessment proposes local skill without mutating.
+  withDisposableRepo(({ dir }) => {
+    const snap = descriptionsSnapshotDigest(buildSkillIndex(dir).entries)
+    assert.equal(snap, 'sha256:7a122e606012f44c7ac02b839c903bba5a282fd12fc79192c5a30dc03f2b62d4')
+    const before = snapshotAll(dir)
+    const res = suggestFromOwnerRecurrence(dir, {
+      signal,
+      interpretation: wrongName,
+      readerAssessment: { source: 'fresh-blind-reader', verdict: 'absent', matchedMethods: [], evaluatedIndexSha256: snap }
+    })
+    assert.equal(res.action, 'propose-local-skill')
+    assert.equal(res.target, 'project/skill-proposals/export-deux-variantes.md')
+    assert.equal(res.mutatesRepo, false)
+    assert.equal(res.activatesSkill, false)
+    assert.equal(res.authorizesEdits, false)
+    assert.deepEqual(snapshotAll(dir), before)
+  })
+
+  // v3: multiplicity (2 matching existing methods) yields resolve-ambiguity-first, never absence.
+  withDisposableRepo(({ dir }) => {
+    writeFile(dir, livrerRel, livrerBytes)
+    writeFile(dir, exporterRel, exporterBytes)
+    commitAll(dir, 'add livrer-visuels and exporter-themes')
+    const snap = descriptionsSnapshotDigest(buildSkillIndex(dir).entries)
+    assert.equal(snap, 'sha256:f37bfa2fbc439715a097531d1e9edc5885731893c843cee64c2778122c61bf73')
+    const before = snapshotAll(dir)
+    const res = suggestFromOwnerRecurrence(dir, {
+      signal,
+      interpretation: wrongName,
+      readerAssessment: {
+        source: 'fresh-blind-reader',
+        verdict: 'match',
+        matchedMethods: ['livrer-visuels', 'exporter-themes'],
+        evaluatedIndexSha256: snap
+      }
+    })
+    assert.equal(res.action, 'resolve-ambiguity-first')
+    assert.equal(res.reason, 'ambiguous-existing-method')
+    assert.deepEqual(res.candidates, ['livrer-visuels', 'exporter-themes'])
+    assert.equal(res.mutatesRepo, false)
+    assert.equal(res.activatesSkill, false)
+    assert.equal(res.authorizesEdits, false)
+    assert.deepEqual(snapshotAll(dir), before)
   })
 })

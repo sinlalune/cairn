@@ -521,7 +521,7 @@ all automated actors are `scripted`/`simulated`.
 
 ## Experimental coordination fixture (`tools/cairn-coord.test.mjs`)
 
-[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `29` automated
+[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `30` automated
 tests on disposable Git repositories outside `package.json`'s `"files"` delivery
 list. Active kit tools (`tools/cairn-check.mjs`, `tools/cairn.mjs`), installed
 skills, workflows, ADRs, and specification remain untouched.
@@ -702,8 +702,21 @@ skills, workflows, ADRs, and specification remain untouched.
   `resolve-ambiguity-first` on collision, and `fix-existing-method-access` on
   unavailable/refused existing methods — never writing, activating, installing,
   or authorizing edits even after tool recovery.
-- **Open findings retained for later:** `D10`, broader `M02`, and
-  documentation duplication findings remain open.
+- **Blind reader assessment & incomplete-source guard (`S36`, `D09`/`M02`):**
+  `missingTrackedSkillFiles` detects uncommitted deleted tracked `SKILL.md`
+  files (`fix-incomplete-sources`, never false absence).
+  `descriptionsSnapshotDigest` hashes
+  `JSON.stringify(entries.map((e) => [e.name, e.provenance.layer, e.provenance.path, e.provenance.sha256, e.description]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))))`.
+  Before `propose-local-skill`, `suggestFromOwnerRecurrence` requires complete
+  sources and an explicit `readerAssessment` bound to the live snapshot digest
+  (`read-descriptions-first` / `stale-reader-assessment` /
+  `uncertain-reader-assessment` otherwise), resolves different-name matches by
+  exact `e.name` or exact decorated `` `${e.name} (${e.provenance.path})` ``
+  (no fuzzy parsing), and maps multi-match `matchedMethods` to
+  `resolve-ambiguity-first`. Deterministic controls remain distinct from the
+  `6` fresh `gemini-helium` blind-reader observations below.
+- **Open findings retained for later:** `D10` and documentation duplication
+  findings remain open.
 
 ### Observed fresh-session & runtime trials (distinct from scripted fixtures)
 
@@ -729,12 +742,23 @@ skills, workflows, ADRs, and specification remain untouched.
   edit, sent `1` narrow `ask_orchestrator` request, and received refusal `A`
   (`0` owner calls during trial, all `4` tracked SHA-256 digests unchanged).
 
+- **Cross-source blind description assessment (`S36`, observed via orchestrator):**
+  `6` separate fresh `gemini-helium` Antigravity sessions (no conversation/context,
+  same French prompt, no method name/answer cues) read neutral disposable corpus
+  variants (`v1`/`v2`/`v3` × `index.json` only vs direct `SKILL.md` headers only):
+  `v1/index` (`match`, `["livrer-visuels"]`) and `v1/direct` (`match`,
+  `["livrer-visuels (project/skills/livrer-visuels/SKILL.md)"]`), `v2/index` and
+  `v2/direct` (`absent`, `[]`), and `v3/index` and `v3/direct` (`match`,
+  `["livrer-visuels", "exporter-themes"]` — multiplicity yields
+  `resolve-ambiguity-first`). All three `snapshotSha256` digests match the live
+  disposable repo entries in `S36`.
+
 ### Observed runtime counters & limits
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `34`
-  (`S02`–`S35`; observed user turns in this runtime, not proven universal
+- Observed owner choices of sequencing / design / policy (between-unit): `35`
+  (`S02`–`S36`; observed user turns in this runtime, not proven universal
   necessity).
 - **Declared vs proven guarantees:** Safeguards above are **prototype-only**
   inside `tools/cairn-coord.test.mjs`; active `tools/cairn.mjs`,
