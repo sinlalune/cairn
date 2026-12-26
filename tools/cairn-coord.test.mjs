@@ -394,7 +394,7 @@ function isStrictAncestor(repoDir, ancestor, descendant) {
  * timestamps, or log order). Working-tree files may only restrict or support
  * preparation, NEVER release a pending review. Only a causally valid
  * Git-recorded originated clearance (`isStrictAncestor`) releases a request.
- * Distinguishes `'committed-local'` from `'proven-shared'` (on a remote ref).
+ * Strictly offline: returns `'none' | 'committed-local'`.
  * Legacy ID-less records key on `('', resultDigest)`.
  */
 function readReviewGate(repoDir) {
@@ -475,22 +475,84 @@ function readReviewGate(repoDir) {
   }
 
   // Only causally valid Git-recorded originated clearances may release a request.
+  // Local check works offline: never trusts stale `refs/remotes/*` cache.
   let anyCleared = false
-  let allShared = true
   for (const [key, reqShas] of requestedCommits.entries()) {
     const clrShas = clearedCommits.get(key) ?? new Set()
     for (const reqSha of reqShas) {
-      const matches = [...clrShas].filter((clrSha) => isStrictAncestor(repoDir, reqSha, clrSha))
-      if (matches.length === 0) return { action: 'hold-unresolved-review-request', resultDigest: currentDigest }
+      if (![...clrShas].some((clrSha) => isStrictAncestor(repoDir, reqSha, clrSha))) {
+        return { action: 'hold-unresolved-review-request', resultDigest: currentDigest }
+      }
       anyCleared = true
-      if (!matches.some((sha) => git(repoDir, 'branch', '-r', '--contains', sha) !== '')) allShared = false
     }
   }
   if (receipt?.requestId && !requestedCommits.has(reviewKey(receipt))) {
     return { action: 'hold-unresolved-review-request', resultDigest: currentDigest }
   }
   if (isShallow) return { action: 'hold-incomplete-review-history', resultDigest: currentDigest }
-  return { action: null, clearanceSource: anyCleared ? (allShared ? 'proven-shared' : 'committed-local') : 'none' }
+  return { action: null, clearanceSource: anyCleared ? 'committed-local' : 'none' }
+}
+
+/**
+ * Bounded handoff verification (not writer transfer; authorizesWrites is always false).
+ * Checks the designated remote + exact mission ref live via `git ls-remote` and
+ * clones an independent single-branch recipient to recover the causal decision
+ * for the exact candidate digest. Unknown remote != denied local work.
+ */
+function verifyHandoff(repoDir, { remote = 'origin', missionRef = 'refs/heads/main' } = {}) {
+  const refuse = (reason, extra = {}) => ({
+    status: 'refused',
+    authorizesHandoff: false,
+    authorizesWrites: false,
+    reason,
+    ...extra
+  })
+  if (
+    !missionRef.startsWith('refs/heads/')
+    || spawnSync('git', ['check-ref-format', missionRef], { cwd: repoDir, stdio: 'ignore' }).status !== 0
+  ) {
+    return refuse('invalid-mission-ref')
+  }
+  const lsRemote = spawnSync('git', ['ls-remote', '--heads', '--refs', '--exit-code', remote, missionRef], {
+    cwd: repoDir,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: GIT_ENV
+  })
+  const exactLine = lsRemote.status === 0
+    ? lsRemote.stdout.split('\n').find((line) => line.endsWith(`\t${missionRef}`))
+    : null
+  if (!exactLine) {
+    return { status: 'unknown-remote', authorizesHandoff: false, authorizesWrites: false, reason: 'remote-ref-missing-or-unreachable' }
+  }
+  const remoteTip = exactLine.split('\t')[0]
+  const branch = missionRef.slice('refs/heads/'.length)
+  const remoteUrl = git(repoDir, 'ls-remote', '--get-url', remote)
+  const localDigest = candidateResultDigest(repoDir)
+  const localGate = readReviewGate(repoDir)
+  if (localGate.action !== null) return refuse(localGate.action)
+
+  const recipientDir = mkdtempSync(join(tmpdir(), 'cairn-coord-recipient-'))
+  try {
+    git(repoDir, 'clone', '--single-branch', '--branch', branch, remoteUrl, recipientDir)
+    const recipientHead = git(recipientDir, 'rev-parse', 'HEAD')
+    if (recipientHead !== remoteTip) return refuse('remote-tip-moved')
+    const recipientGate = readReviewGate(recipientDir)
+    if (recipientGate.action !== null) return refuse(recipientGate.action, { remoteTip })
+    if (candidateResultDigest(recipientDir) !== localDigest) return refuse('candidate-digest-mismatch', { remoteTip })
+    return {
+      status: 'verified-shared',
+      authorizesHandoff: true,
+      authorizesWrites: false,
+      clearanceSource: recipientGate.clearanceSource === 'committed-local' ? 'proven-shared' : 'none',
+      remote,
+      missionRef,
+      remoteTip,
+      resultDigest: localDigest
+    }
+  } finally {
+    rmSync(recipientDir, { recursive: true, force: true })
+  }
 }
 
 /**
@@ -1558,19 +1620,21 @@ test('S10: causal Git ancestry rejects prior, sibling-branch, and reused-ID clea
       assert.equal(localClear.action, 'product-edit')
       assert.equal(localClear.clearanceSource, 'committed-local')
 
-      // Fresh clone from bare remote before push does NOT see the clearance.
+      // Fresh clone from bare remote before push does NOT see the clearance; handoff refuses.
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' }).status, 'refused')
       git(bareDir, 'clone', bareDir, cloneDir)
       assert.equal(authorizeAction(cloneDir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unresolved-review-request')
 
-      // After push, both local repo and fresh clone report proven-shared.
+      // After push to exact mission ref, local stays committed-local (offline) while live verifyHandoff returns proven-shared.
       git(dir, 'push', 'origin', 'main')
-      const sharedClear = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
-      assert.equal(sharedClear.action, 'product-edit')
-      assert.equal(sharedClear.clearanceSource, 'proven-shared')
-      git(cloneDir, 'pull', '--ff-only', 'origin', 'main')
-      const cloned = authorizeAction(cloneDir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
-      assert.equal(cloned.action, 'product-edit')
-      assert.equal(cloned.clearanceSource, 'proven-shared')
+      const localAfterPush = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+      assert.equal(localAfterPush.action, 'product-edit')
+      assert.equal(localAfterPush.clearanceSource, 'committed-local')
+      const handoff = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
+      assert.equal(handoff.status, 'verified-shared')
+      assert.equal(handoff.clearanceSource, 'proven-shared')
+      assert.equal(handoff.authorizesHandoff, true)
+      assert.equal(handoff.authorizesWrites, false)
     } finally {
       rmSync(cloneDir, { recursive: true, force: true })
       rmSync(bareDir, { recursive: true, force: true })
@@ -1648,6 +1712,87 @@ test('S10: causal Git ancestry rejects prior, sibling-branch, and reused-ID clea
       const stagedHold = authorizeAction(dir, { request: 'Edit.', interpretation: { intent } })
       assert.equal(stagedHold.action, 'hold-unresolved-review-request')
       assert.equal(stagedHold.authorizesEdits, false)
+    }
+  })
+})
+
+test('S12: handoff verifies designated remote and exact mission ref live without cache authority', () => {
+  const mandate = JSON.stringify({ scope: DEFAULT_PROJECT_SCOPE, allowsDocEdits: true, allowsProductEdits: true })
+  withDisposableRepo(({ dir }) => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s12-bare-'))
+    try {
+      git(bareDir, 'init', '--bare', '-b', 'main')
+      git(dir, 'remote', 'add', 'origin', bareDir)
+      writeFile(dir, 'src/calc.js', 'export const add = (a, b) => a + b\n')
+      writeFile(dir, 'project/mandate.json', mandate)
+      commitAll(dir, 'seed product and mandate')
+      const digest = candidateResultDigest(dir)
+
+      // Publish pending request on main.
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', requestId: 'R1', resultDigest: digest }))
+      commitAll(dir, 'publish pending R1 on main')
+      git(dir, 'push', '-u', 'origin', 'main')
+
+      // Commit clearance locally, push ONLY to 'other' branch.
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', requestId: 'R1', resultDigest: digest }))
+      commitAll(dir, 'clear R1 locally')
+      git(dir, 'push', 'origin', 'HEAD:refs/heads/other')
+
+      // Local check stays committed-local (no remote cache authority); handoff to main refuses.
+      const localRes = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+      assert.equal(localRes.action, 'product-edit')
+      assert.equal(localRes.clearanceSource, 'committed-local')
+      const otherOnly = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
+      assert.equal(otherOnly.status, 'refused')
+      assert.equal(otherOnly.authorizesHandoff, false)
+      assert.equal(otherOnly.authorizesWrites, false)
+      assert.equal(otherOnly.reason, 'await-review')
+
+      // Delete 'other' remotely WITHOUT pruning: stale local ref still cannot authorize handoff.
+      git(bareDir, 'branch', '-D', 'other')
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' }).status, 'refused')
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/other' }).status, 'unknown-remote')
+
+      // Wrong/missing/unreachable remote returns unknown-remote without denying local offline work.
+      const unreachable = verifyHandoff(dir, { remote: 'missing-remote', missionRef: 'refs/heads/main' })
+      assert.equal(unreachable.status, 'unknown-remote')
+      assert.equal(unreachable.authorizesHandoff, false)
+      assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'product-edit')
+
+      // Push exact mission ref -> independent fresh single-branch recipient verifies proven-shared (no write rights inferred).
+      git(dir, 'push', 'origin', 'main')
+      const verified = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
+      assert.equal(verified.status, 'verified-shared')
+      assert.equal(verified.clearanceSource, 'proven-shared')
+      assert.equal(verified.authorizesHandoff, true)
+      assert.equal(verified.authorizesWrites, false)
+      assert.equal(verified.resultDigest, digest)
+
+      // Invalid glob ref rejected cleanly before hitting ls-remote/clone.
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/*' }).reason, 'invalid-mission-ref')
+
+      // Changed local result (locally cleared, NOT pushed) -> recipient detects candidate-digest-mismatch.
+      writeFile(dir, 'src/calc.js', 'export const add = (a, b) => a + b + 9\n')
+      const digest2 = candidateResultDigest(dir)
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'requested', requestId: 'R2', resultDigest: digest2 }))
+      commitAll(dir, 'local R2 request on changed result')
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', requestId: 'R2', resultDigest: digest2 }))
+      commitAll(dir, 'local R2 clearance on changed result (not pushed)')
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' }).reason, 'candidate-digest-mismatch')
+
+      // Renewed pending review pushed to origin/main from a separate clone -> recipientGate catches await-review.
+      const secondClone = mkdtempSync(join(tmpdir(), 'cairn-coord-s12-peer-'))
+      try {
+        git(bareDir, 'clone', '--single-branch', '--branch', 'main', bareDir, secondClone)
+        writeFile(secondClone, 'project/review-request.json', JSON.stringify({ status: 'requested', requestId: 'R3', resultDigest: digest }))
+        commitAll(secondClone, 'peer publishes renewed pending R3 on main')
+        git(secondClone, 'push', 'origin', 'main')
+      } finally {
+        rmSync(secondClone, { recursive: true, force: true })
+      }
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' }).reason, 'await-review')
+    } finally {
+      rmSync(bareDir, { recursive: true, force: true })
     }
   })
 })

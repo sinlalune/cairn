@@ -536,9 +536,14 @@ via Git-blob evidence and strict Git ancestry (`readReviewGate`,
 order) keyed by `(requestId, resultDigest)` — every published `requested`
 commit must have a strictly descendant Git-recorded `cleared` commit
 originated for the same key (working-tree files may restrict or support
-preparation, never release a pending review; `clearanceSource` distinguishes
-`'committed-local'` from `'proven-shared'` on a remote ref rather than calling
-a local commit published). Reusing a `requestId`
+preparation, never release a pending review; offline `readReviewGate` returns
+only `'none'` or `'committed-local'` with no `refs/remotes/*` cache authority).
+At handoff, `verifyHandoff` checks the designated remote and exact mission ref
+live via `git ls-remote` and clones a fresh single-branch recipient to recover
+the causal decision for the exact candidate digest (`'proven-shared'`,
+`authorizesWrites: false`, refusing missing/wrong/stale/unreachable refs,
+renewed pending review, or changed results while leaving local offline work
+unblocked on `unknown-remote`). Reusing a `requestId`
 across different digests returns `hold-ambiguous-review-request`; prior or
 sibling-branch clearances (even merged in), reused `requestId`s after prior
 clearance, orphan `project/review-receipt.json`, unresolved published
