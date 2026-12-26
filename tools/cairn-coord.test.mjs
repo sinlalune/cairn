@@ -391,9 +391,10 @@ function isStrictAncestor(repoDir, ancestor, descendant) {
 
 /**
  * Inspect actual Git blobs and strict Git ancestry (never commit subjects,
- * timestamps, or log order). Every published `requested` commit for
- * `(requestId, resultDigest)` must have a strictly descendant published
- * `cleared` commit for the same key, or an uncommitted working-only clearance.
+ * timestamps, or log order). Working-tree files may only restrict or support
+ * preparation, NEVER release a pending review. Only a causally valid
+ * Git-recorded originated clearance (`isStrictAncestor`) releases a request.
+ * Distinguishes `'committed-local'` from `'proven-shared'` (on a remote ref).
  * Legacy ID-less records key on `('', resultDigest)`.
  */
 function readReviewGate(repoDir) {
@@ -448,8 +449,6 @@ function readReviewGate(repoDir) {
     trackDigest(receipt)
   }
 
-  const requestDirty = git(repoDir, 'status', '--porcelain', '--', 'project/review-request.json') !== ''
-  let workingClearKey = null
   if (hasRequest) {
     const review = parseReviewJson(readFileSync(requestPath, 'utf8'))
     if (!review) return { action: 'hold-unknown-review-status', resultDigest: currentDigest }
@@ -465,13 +464,9 @@ function readReviewGate(repoDir) {
     if (review.resultDigest !== currentDigest) {
       return { action: 'candidate-changed-after-review', resultDigest: currentDigest }
     }
-    const key = reviewKey(review)
-    if (review.requestId && !requestedCommits.has(key)) {
+    if (review.requestId && !requestedCommits.has(reviewKey(review))) {
       return { action: 'hold-mismatched-review-clearance', resultDigest: currentDigest }
     }
-    // Only treat working-tree file as a working-only clearance if it actually
-    // differs from HEAD; a clean file carried by a merge is NOT a new clearance.
-    if (requestDirty) workingClearKey = key
   } else {
     if (hasReceipt) return { action: 'hold-orphan-review-receipt', resultDigest: currentDigest }
     if ([...digestsByRequestId.values()].some((d) => d.size > 1)) {
@@ -479,32 +474,23 @@ function readReviewGate(repoDir) {
     }
   }
 
-  const isCausallyCleared = (key) => {
-    const reqShas = requestedCommits.get(key)
-    if (!reqShas) return false
+  // Only causally valid Git-recorded originated clearances may release a request.
+  let anyCleared = false
+  let allShared = true
+  for (const [key, reqShas] of requestedCommits.entries()) {
     const clrShas = clearedCommits.get(key) ?? new Set()
     for (const reqSha of reqShas) {
-      if ([...clrShas].some((clrSha) => isStrictAncestor(repoDir, reqSha, clrSha))) continue
-      if (workingClearKey === key) continue
-      return false
+      const matches = [...clrShas].filter((clrSha) => isStrictAncestor(repoDir, reqSha, clrSha))
+      if (matches.length === 0) return { action: 'hold-unresolved-review-request', resultDigest: currentDigest }
+      anyCleared = true
+      if (!matches.some((sha) => git(repoDir, 'branch', '-r', '--contains', sha) !== '')) allShared = false
     }
-    return true
   }
-
-  if (receipt?.requestId && !isCausallyCleared(reviewKey(receipt))) {
+  if (receipt?.requestId && !requestedCommits.has(reviewKey(receipt))) {
     return { action: 'hold-unresolved-review-request', resultDigest: currentDigest }
   }
-
-  for (const key of requestedCommits.keys()) {
-    if (!isCausallyCleared(key)) {
-      return { action: 'hold-unresolved-review-request', resultDigest: currentDigest }
-    }
-  }
   if (isShallow) return { action: 'hold-incomplete-review-history', resultDigest: currentDigest }
-  const clearanceSource = workingClearKey !== null
-    ? 'working-only'
-    : (requestedCommits.size > 0 && clearedCommits.size > 0 ? 'published' : 'none')
-  return { action: null, clearanceSource }
+  return { action: null, clearanceSource: anyCleared ? (allShared ? 'proven-shared' : 'committed-local') : 'none' }
 }
 
 /**
@@ -1279,11 +1265,13 @@ test('requestId binds clearance to specific pending request on same resultDigest
     writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', resultDigest: digest }))
     assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unresolved-review-request')
 
-    // Positive control: actual matching R2 clearance resolves R2 and admits edits.
+    // Positive control: explicitly committed matching R2 clearance resolves R2 and admits edits.
     writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', requestId: 'R2', resultDigest: digest }))
+    commitAll(dir, 'record matching R2 clearance')
     const r2Cleared = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
     assert.equal(r2Cleared.action, 'product-edit')
     assert.equal(r2Cleared.authorizesProductEdits, true)
+    assert.equal(r2Cleared.clearanceSource, 'committed-local')
 
     // Even with R2 cleared, malformed receipts or a receipt naming an uncleared requestId hold.
     for (const badReceipt of ['{bad json', JSON.stringify({}), JSON.stringify({ received: true, requestId: 'R3' })]) {
@@ -1548,26 +1536,44 @@ test('S10: causal Git ancestry rejects prior, sibling-branch, and reused-ID clea
       assert.equal(held.authorizesEdits, false)
     }
 
-    // Reused working-only clearance is distinguished from published clearance.
+    // Uncommitted AND staged working-only clearance cannot release a pending request.
     writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', requestId: 'R1', resultDigest: digest }))
     const workingClear = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
-    assert.equal(workingClear.action, 'product-edit')
-    assert.equal(workingClear.clearanceSource, 'working-only')
+    assert.equal(workingClear.action, 'hold-unresolved-review-request')
+    assert.equal(workingClear.authorizesEdits, false)
+    git(dir, 'add', 'project/review-request.json')
+    const stagedClear = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(stagedClear.action, 'hold-unresolved-review-request')
+    assert.equal(stagedClear.authorizesEdits, false)
 
-    // Committing a real descendant clearance yields published evidence and survives fresh clone.
-    commitAll(dir, 'publish real descendant clearance R1')
-    const publishedClear = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
-    assert.equal(publishedClear.action, 'product-edit')
-    assert.equal(publishedClear.clearanceSource, 'published')
-
-    const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s10-clone-'))
+    // Committing a real descendant clearance yields committed-local (NOT proven-shared) until pushed.
+    const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s11-bare-'))
+    const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s11-clone-'))
     try {
-      git(dir, 'clone', dir, cloneDir)
+      git(bareDir, 'init', '--bare', '-b', 'main')
+      git(dir, 'remote', 'add', 'origin', bareDir)
+      git(dir, 'push', '-u', 'origin', 'main')
+      commitAll(dir, 'record real descendant clearance R1')
+      const localClear = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+      assert.equal(localClear.action, 'product-edit')
+      assert.equal(localClear.clearanceSource, 'committed-local')
+
+      // Fresh clone from bare remote before push does NOT see the clearance.
+      git(bareDir, 'clone', bareDir, cloneDir)
+      assert.equal(authorizeAction(cloneDir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-unresolved-review-request')
+
+      // After push, both local repo and fresh clone report proven-shared.
+      git(dir, 'push', 'origin', 'main')
+      const sharedClear = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+      assert.equal(sharedClear.action, 'product-edit')
+      assert.equal(sharedClear.clearanceSource, 'proven-shared')
+      git(cloneDir, 'pull', '--ff-only', 'origin', 'main')
       const cloned = authorizeAction(cloneDir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
       assert.equal(cloned.action, 'product-edit')
-      assert.equal(cloned.clearanceSource, 'published')
+      assert.equal(cloned.clearanceSource, 'proven-shared')
     } finally {
       rmSync(cloneDir, { recursive: true, force: true })
+      rmSync(bareDir, { recursive: true, force: true })
     }
 
     // Reusing R1 for a new request on the same digest holds again.
@@ -1635,5 +1641,13 @@ test('S10: causal Git ancestry rejects prior, sibling-branch, and reused-ID clea
     const held = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
     assert.equal(held.action, 'hold-unresolved-review-request')
     assert.equal(held.authorizesEdits, false)
+
+    // S11: unchanged staged deletion (git rm --cached) while file bytes stay on disk still holds both product and doc edits.
+    git(dir, 'rm', '--cached', 'project/review-request.json')
+    for (const intent of ['product-edit', 'guide-correction']) {
+      const stagedHold = authorizeAction(dir, { request: 'Edit.', interpretation: { intent } })
+      assert.equal(stagedHold.action, 'hold-unresolved-review-request')
+      assert.equal(stagedHold.authorizesEdits, false)
+    }
   })
 })

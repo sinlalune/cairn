@@ -534,9 +534,11 @@ and `D01` pending review bound to `candidateResultDigest` rather than `HEAD`
 via Git-blob evidence and strict Git ancestry (`readReviewGate`,
 `git merge-base --is-ancestor`, never commit subjects, timestamps, or log
 order) keyed by `(requestId, resultDigest)` — every published `requested`
-commit must have a strictly descendant published `cleared` commit for the same
-key (or a working-tree clearance descending from `HEAD`, reported distinctly
-as `clearanceSource: 'working-only'` vs `'published'`). Reusing a `requestId`
+commit must have a strictly descendant Git-recorded `cleared` commit
+originated for the same key (working-tree files may restrict or support
+preparation, never release a pending review; `clearanceSource` distinguishes
+`'committed-local'` from `'proven-shared'` on a remote ref rather than calling
+a local commit published). Reusing a `requestId`
 across different digests returns `hold-ambiguous-review-request`; prior or
 sibling-branch clearances (even merged in), reused `requestId`s after prior
 clearance, orphan `project/review-receipt.json`, unresolved published
