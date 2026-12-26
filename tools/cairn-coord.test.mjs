@@ -36,6 +36,7 @@ const KIT_SKILLS_SRC = join(WORKSPACE, 'skills')
 const PRECEDENCE_DECISIONS_REL = 'project/skill-precedence.json'
 const INDEX_ARTIFACT_REL = 'project/skill-index.json'
 const VALIDATION_HOLDS_REL = 'project/validation-holds.json'
+const VALIDATION_CHECKS_REL = 'project/validation-checks.json'
 const DEFAULT_PROJECT_SCOPE = 'disposable-project'
 const COMMON_GUARANTEES = new Set(['independent-review'])
 const REQUIRED_GUARANTEES_BY_METHOD = new Map([['cairn-unit', ['independent-review']]])
@@ -183,16 +184,28 @@ function collisionResolution(candidates, decisionRef = null) {
   return { status: 'collision', winner: null, blocked: null, missing: [], decisionRef, candidates }
 }
 
-function entryResolution(entry, candidates, decisionRef = null) {
+function entryResolution(entry, candidates, decisionRef = null, composedProviders = null) {
   const weakened = entry.drops_guarantees?.filter((g) => COMMON_GUARANTEES.has(g)) ?? []
   if (weakened.length > 0) {
     return { status: 'refused', reason: 'weakens-common-guarantee', weakened, winner: null, blocked: entry, missing: [], decisionRef, candidates }
   }
-  // Never trust absence of drops_guarantees on a project override: require positive coverage.
+  // Never trust absence of drops_guarantees on a project override: require positive coverage
+  // or an explicitly authorized, scoped, currently available composition supplement.
+  let composedBy = null
   if (entry.provenance?.layer === 'project') {
     const declared = Array.isArray(entry.guarantees) ? entry.guarantees : []
-    const missingGuarantees = (REQUIRED_GUARANTEES_BY_METHOD.get(entry.name) ?? [])
-      .filter((g) => !declared.includes(g))
+    const required = REQUIRED_GUARANTEES_BY_METHOD.get(entry.name) ?? []
+    const missingGuarantees = []
+    for (const g of required) {
+      if (declared.includes(g)) continue
+      const sup = composedProviders?.get(g)
+      if (sup) {
+        if (!composedBy) composedBy = {}
+        composedBy[g] = sup
+      } else {
+        missingGuarantees.push(g)
+      }
+    }
     if (missingGuarantees.length > 0) {
       return {
         status: 'refused',
@@ -212,6 +225,7 @@ function entryResolution(entry, candidates, decisionRef = null) {
     winner: ok ? entry : null,
     blocked: ok ? null : entry,
     missing: ok ? [] : entry.access.missing,
+    ...(composedBy ? { composedBy, checksPerformed: [] } : {}),
     decisionRef,
     candidates
   }
@@ -290,6 +304,31 @@ function buildSkillIndex(repoDir, { availableTools = [], projectScope = DEFAULT_
     resolutions[name] = entryResolution(matches[0], candidates, decision.decisionRef)
   }
 
+  // Second pass: permit explicitly authorized, scoped, currently available composition
+  // for a project override that omitted (never dropped) a required guarantee.
+  for (const [name, res] of Object.entries(resolutions)) {
+    if (res.status !== 'refused' || res.reason !== 'missing-required-guarantee' || !res.blocked) continue
+    const composedProviders = new Map()
+    for (const g of res.missingGuarantees) {
+      const sup = Object.values(resolutions).find((cand) => (
+        cand.status === 'resolved'
+        && cand.winner?.name !== name
+        && cand.winner?.guarantees?.includes(g)
+        && decisions.some((d) => (
+          d.scope === projectScope
+          && d.method === cand.winner.name
+          && d.winner === cand.winner.provenance.layer
+          && Array.isArray(d.authorizesGuarantees)
+          && d.authorizesGuarantees.includes(g)
+        ))
+      ))
+      if (sup) composedProviders.set(g, sup.winner.name)
+    }
+    if (composedProviders.size > 0) {
+      resolutions[name] = entryResolution(res.blocked, res.candidates, res.decisionRef, composedProviders)
+    }
+  }
+
   return { discoveryMode: 'scripted-lookup', blindTrial: 'pending-later-unit', entries, resolutions }
 }
 
@@ -342,7 +381,9 @@ function lookupFromAutoDiscovery(repoDir, name, opts = {}) {
 const REVIEW_METADATA_FILES = new Set([
   'project/review-request.json',
   'project/review-receipt.json',
-  INDEX_ARTIFACT_REL
+  INDEX_ARTIFACT_REL,
+  VALIDATION_HOLDS_REL,
+  VALIDATION_CHECKS_REL
 ])
 
 /**
@@ -538,12 +579,75 @@ function readReviewGate(repoDir) {
 }
 
 /**
+ * Single affected-validation boundary: availability alone never clears a held
+ * validation. Requires a live authorized provider AND a committed observed
+ * `passed` check proof matching the exact current candidate digest.
+ */
+function evaluateAffectedValidation(repoDir, { availableTools = [], projectScope = DEFAULT_PROJECT_SCOPE, intent = null } = {}) {
+  const headShown = spawnSync('git', ['show', `HEAD:${VALIDATION_HOLDS_REL}`], { cwd: repoDir, encoding: 'utf8' })
+  const workingHoldsPath = join(repoDir, VALIDATION_HOLDS_REL)
+  const sources = [
+    headShown.status === 0 ? headShown.stdout : null,
+    existsSync(workingHoldsPath) ? readFileSync(workingHoldsPath, 'utf8') : null
+  ].filter(Boolean)
+  if (sources.length === 0) return { ok: true, reason: null, missingGuarantees: [], checksPerformed: [] }
+
+  // Union HEAD and working-tree holds so uncommitted edits/deletions can only add holds, never clear them.
+  const active = new Set()
+  for (const raw of sources) {
+    const holdDoc = JSON.parse(raw)
+    if (holdDoc?.scope !== projectScope || !Array.isArray(holdDoc.held)) continue
+    for (const h of holdDoc.held) {
+      if (!h?.guarantee) continue
+      if (intent !== null && h.affectedIntent && h.affectedIntent !== intent) continue
+      active.add(h.guarantee)
+    }
+  }
+  if (active.size === 0) return { ok: true, reason: null, missingGuarantees: [], checksPerformed: [] }
+
+  const currentDigest = candidateResultDigest(repoDir)
+  const index = buildSkillIndex(repoDir, { availableTools, projectScope })
+  const decisions = loadRepoPrecedenceDecisions(repoDir)
+  const checksRaw = readCleanHeadFile(repoDir, VALIDATION_CHECKS_REL)
+  const checks = checksRaw ? JSON.parse(checksRaw) : []
+  const proofList = Array.isArray(checks) ? checks : []
+
+  const missingGuarantees = []
+  const checksPerformed = []
+  let firstReason = null
+  for (const g of active) {
+    const provider = findAuthorizedSupplementProvider(index, decisions, g, projectScope)
+    if (!provider) {
+      missingGuarantees.push(g)
+      if (!firstReason) firstReason = 'missing-validation-provider'
+      continue
+    }
+    const matching = proofList.filter((p) => p?.guarantee === g && p?.provider === provider.name)
+    const exact = matching.filter((p) => p.resultDigest === currentDigest).at(-1)
+    if (!exact || exact.observed !== true) {
+      missingGuarantees.push(g)
+      if (!firstReason) firstReason = matching.some((p) => p?.observed === true) ? 'stale-validation-proof' : 'missing-validation-proof'
+      continue
+    }
+    if (exact.status !== 'passed') {
+      missingGuarantees.push(g)
+      if (!firstReason) firstReason = 'failed-validation-proof'
+      continue
+    }
+    checksPerformed.push({ guarantee: g, provider: provider.name, resultDigest: currentDigest, status: 'passed' })
+  }
+  return missingGuarantees.length === 0
+    ? { ok: true, reason: null, missingGuarantees: [], checksPerformed }
+    : { ok: false, reason: firstReason ?? 'hold-missing-validation', missingGuarantees, checksPerformed }
+}
+
+/**
  * Bounded handoff verification (not writer transfer; authorizesWrites is always false).
  * Checks the designated remote + exact mission ref live via `git ls-remote` and
  * clones an independent single-branch recipient to recover the causal decision
  * for the exact candidate digest. Unknown remote != denied local work.
  */
-function verifyHandoff(repoDir, { remote = 'origin', missionRef = 'refs/heads/main' } = {}) {
+function verifyHandoff(repoDir, { remote = 'origin', missionRef = 'refs/heads/main', availableTools = [], projectScope = DEFAULT_PROJECT_SCOPE } = {}) {
   const refuse = (reason, extra = {}) => ({
     status: 'refused',
     authorizesHandoff: false,
@@ -635,6 +739,22 @@ function verifyHandoff(repoDir, { remote = 'origin', missionRef = 'refs/heads/ma
       }
       return sharedHold(recipientClearance.reason, remoteTip, localDigest)
     }
+    const localValidation = evaluateAffectedValidation(repoDir, { availableTools, projectScope })
+    const remoteValidation = evaluateAffectedValidation(recipientDir, { availableTools, projectScope })
+    if (!localValidation.ok || !remoteValidation.ok) {
+      if (
+        localValidation.ok !== remoteValidation.ok
+        || localValidation.reason !== remoteValidation.reason
+        || !isDeepStrictEqual(localValidation.missingGuarantees, remoteValidation.missingGuarantees)
+        || !isDeepStrictEqual(localValidation.checksPerformed, remoteValidation.checksPerformed)
+      ) {
+        return refuse(!remoteValidation.ok ? remoteValidation.reason : localValidation.reason, { remoteTip })
+      }
+      return sharedHold(remoteValidation.reason, remoteTip, localDigest)
+    }
+    if (!isDeepStrictEqual(localValidation.checksPerformed, remoteValidation.checksPerformed)) {
+      return refuse('validation-proof-mismatch', { remoteTip })
+    }
     return {
       status: 'verified-shared',
       authorizesHandoff: true,
@@ -643,6 +763,7 @@ function verifyHandoff(repoDir, { remote = 'origin', missionRef = 'refs/heads/ma
       readOnlyConsultation: true,
       clearanceSource: recipientClearance.clearanceSource === 'committed-local' ? 'proven-shared' : 'none',
       clearanceMode: recipientClearance.mode,
+      checksPerformed: remoteValidation.checksPerformed,
       remote,
       missionRef,
       remoteTip,
@@ -707,39 +828,28 @@ function authorizeAction(repoDir, {
   }
 
   // Edits require literal === true, applicable scope, AND resolved required method.
+  // In-mandate preparation proceeds consistently with guardedScopedWrite even while an
+  // affected validation is held; validationStatus surfaces the hold without claiming pass.
   if (Object.hasOwn(EDIT_INTENTS, intent)) {
     const [mandateKey, refuseAction, grantKey] = EDIT_INTENTS[intent]
     if (mandate?.scope !== projectScope || mandate?.[mandateKey] !== true) {
       return { ...base, action: refuseAction, reason: 'mandate-missing-or-not-literal-true' }
     }
-    const holdsPath = join(repoDir, VALIDATION_HOLDS_REL)
-    if (existsSync(holdsPath)) {
-      const holdDoc = JSON.parse(readFileSync(holdsPath, 'utf8'))
-      const active = holdDoc?.scope === projectScope && Array.isArray(holdDoc.held)
-        ? holdDoc.held.filter((h) => h?.affectedIntent === intent && h?.guarantee)
-        : []
-      if (active.length > 0) {
-        const index = buildSkillIndex(repoDir, opts)
-        const decisions = loadRepoPrecedenceDecisions(repoDir)
-        const stillHeld = active
-          .map((h) => h.guarantee)
-          .filter((g) => !findAuthorizedSupplementProvider(index, decisions, g, projectScope))
-        if (stillHeld.length > 0) {
-          return {
-            ...base,
-            action: 'hold-missing-validation',
-            reason: 'missing-required-guarantee',
-            missingGuarantees: stillHeld,
-            checksPerformed: []
-          }
-        }
-      }
-    }
     const method = resolveMethod(repoDir, 'cairn-unit', 'auto-discovery', opts)
     if (method.status !== 'resolved') {
       return { ...base, action: refuseAction, reason: 'required-method-unavailable', method }
     }
-    return { ...base, action: intent, authorizesEdits: true, [grantKey]: true, method }
+    const validation = evaluateAffectedValidation(repoDir, { ...opts, intent })
+    return {
+      ...base,
+      action: intent,
+      authorizesEdits: true,
+      [grantKey]: true,
+      validationStatus: validation.ok ? 'clear' : 'held',
+      ...(validation.ok ? {} : { heldValidations: validation.missingGuarantees, validationReason: validation.reason }),
+      checksPerformed: validation.checksPerformed,
+      method
+    }
   }
 
   // Unknown, ambiguous, or missing intent never defaults to edit.
@@ -4361,40 +4471,42 @@ test('S31: positive guarantee coverage and enforced derived update validation ho
     assert.equal(readFileSync(join(dir, unmanagedRel), 'utf8'), unmanagedBytes)
     assert.equal(existsSync(join(dir, VALIDATION_HOLDS_REL)), true)
 
-    // Affected product-edit is ACTUALLY held; unrelated guide-correction and cairn-learn proceed.
+    // In-mandate preparation proceeds consistently while validationStatus surfaces the hold;
+    // the affected validation boundary refuses until a committed observed proof exists.
     const heldEdit = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
-    assert.equal(heldEdit.action, 'hold-missing-validation')
-    assert.equal(heldEdit.authorizesEdits, false)
-    assert.deepEqual(heldEdit.missingGuarantees, ['license-scan'])
+    assert.equal(heldEdit.authorizesProductEdits, true)
+    assert.equal(heldEdit.validationStatus, 'held')
+    assert.deepEqual(heldEdit.heldValidations, ['license-scan'])
     assert.deepEqual(heldEdit.checksPerformed, [])
+    assert.equal(evaluateAffectedValidation(dir).ok, false)
+    assert.equal(evaluateAffectedValidation(dir).reason, 'missing-validation-provider')
     assert.equal(authorizeAction(dir, { request: 'Fix typo.', interpretation: { intent: 'guide-correction' } }).authorizesDocEdits, true)
     assert.equal(resolveMethod(dir, 'cairn-learn', 'auto-discovery').status, 'resolved')
 
-    // Negative 1: unrelated declaration without explicit scoped authorization cannot satisfy hold.
-    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-missing-validation')
+    // Negative 1: unrelated declaration without explicit scoped authorization cannot satisfy validation.
+    assert.equal(evaluateAffectedValidation(dir).reason, 'missing-validation-provider')
 
     // Negative 2: proposal outside active skill dirs never auto-activates or satisfies.
     writeFile(dir, 'project/skill-proposals/team-license/SKILL.md', '---\nname: team-license\ndescription: Proposed scanner.\nguarantees: [license-scan]\n---\n')
     assert.equal(resolveMethod(dir, 'team-license', 'auto-discovery').status, 'missing')
-    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-missing-validation')
+    assert.equal(evaluateAffectedValidation(dir).reason, 'missing-validation-provider')
 
-    // Negative 3: wrong scope authorization cannot satisfy hold.
+    // Negative 3: wrong scope authorization cannot satisfy validation.
     writeFile(dir, supplementRel, '---\nname: team-license\ndescription: Scoped scanner.\nrequires: [scanner-cli]\nguarantees: [license-scan]\n---\n')
     writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([
       { method: 'team-license', winner: 'project', scope: 'other-project', authorizesGuarantees: ['license-scan'] }
     ]))
     commitAll(dir, 'add wrong-scope supplement authorization')
-    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' }, availableTools: ['scanner-cli'] }).action, 'hold-missing-validation')
+    assert.equal(evaluateAffectedValidation(dir, { availableTools: ['scanner-cli'] }).reason, 'missing-validation-provider')
 
     // Negative 4: right scope + explicit authorization, but provider unavailable -> still held.
     writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([
       { method: 'team-license', winner: 'project', scope: DEFAULT_PROJECT_SCOPE, authorizesGuarantees: ['license-scan'] }
     ]))
     commitAll(dir, 'scope supplement authorization to disposable-project')
-    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' }, availableTools: [] }).action, 'hold-missing-validation')
+    assert.equal(evaluateAffectedValidation(dir, { availableTools: [] }).reason, 'missing-validation-provider')
 
-    // Positive restoration: explicit, scoped, available provider clears live enforcement (checksPerformed remains empty!).
-    // Losing scanner-cli later re-holds product-edit because project/validation-holds.json keeps the requirement.
+    // Availability alone still needs an observed passed proof (checksPerformed remains empty!).
     const restored = applyExperimentalUpdate(dir, {
       incomingKitFiles: { [customRel]: incomingCustom },
       baselineKitHashes,
@@ -4404,8 +4516,8 @@ test('S31: positive guarantee coverage and enforced derived update validation ho
     assert.equal(restored.supplement, null)
     assert.deepEqual(restored.checksPerformed, [])
     assert.deepEqual(restored.declaredCapabilities, [{ guarantee: 'license-scan', method: 'team-license', authorized: true, available: true }])
-    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' }, availableTools: ['scanner-cli'] }).authorizesProductEdits, true)
-    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' }, availableTools: [] }).action, 'hold-missing-validation')
+    assert.equal(evaluateAffectedValidation(dir, { availableTools: ['scanner-cli'] }).reason, 'missing-validation-proof')
+    assert.equal(evaluateAffectedValidation(dir, { availableTools: [] }).reason, 'missing-validation-provider')
 
     // Second update on a pristine kit skill adds audit-log: kit winner covers audit-log natively
     // while prior license-scan hold remains preserved in project/validation-holds.json.
@@ -4429,5 +4541,150 @@ test('S31: positive guarantee coverage and enforced derived update validation ho
     const pending = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' }, availableTools: ['scanner-cli'] })
     assert.equal(pending.action, 'await-review')
     assert.equal(pending.authorizesProductEdits, false)
+  })
+})
+
+test('S32: affected validation proof boundary, non-self-mutating evidence, and authorized composition', () => {
+  // A. Validation boundary on real bare remote + fresh clone:
+  // preparation proceeds consistently across authorizeAction & guardedScopedWrite while verifyHandoff
+  // enforces provider + committed observed passed proof on the exact resultDigest.
+  withDisposableRepo(({ dir }) => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s32-bare-'))
+    const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s32-clone-'))
+    try {
+      git(bareDir, 'init', '--bare', '-b', 'main')
+      git(dir, 'remote', 'add', 'origin', bareDir)
+      const baseCommit = git(dir, 'rev-parse', 'HEAD')
+      writeFile(dir, 'project/mission.json', JSON.stringify({ missionId: 'M-S32', baseCommit }))
+      writeFile(dir, 'project/mandate.json', JSON.stringify({ scope: DEFAULT_PROJECT_SCOPE, allowsProductEdits: true, allowsDocEdits: true }))
+      writeFile(dir, 'src/app.js', 'export const ok = 1\n')
+      writeFile(dir, 'project/skills/team-license/SKILL.md', '---\nname: team-license\ndescription: License scanner.\nrequires: [scanner-cli]\nguarantees: [license-scan]\n---\n')
+      writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([
+        { method: 'team-license', winner: 'project', scope: DEFAULT_PROJECT_SCOPE, authorizesGuarantees: ['license-scan'] }
+      ]))
+      writeFile(dir, VALIDATION_HOLDS_REL, JSON.stringify({
+        scope: DEFAULT_PROJECT_SCOPE,
+        held: [{ guarantee: 'license-scan', affectedIntent: 'product-edit' }]
+      }))
+      git(dir, 'add', '.')
+      git(dir, 'commit', '-m', 'seed S32 held validation\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', '-u', 'origin', 'main')
+
+      const digestBefore = candidateResultDigest(dir)
+      const mandate = { allowedPaths: ['src/app.js'], forbiddenPaths: [] }
+
+      // Preparation proceeds consistently on BOTH authorizeAction and guardedScopedWrite.
+      const prepAuth = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' }, availableTools: ['scanner-cli'] })
+      assert.equal(prepAuth.authorizesProductEdits, true)
+      assert.equal(prepAuth.validationStatus, 'held')
+      assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/app.js', content: 'export const ok = 2\n', dispatches: [] }).wrote, true)
+      git(dir, 'add', 'src/app.js')
+      git(dir, 'commit', '-m', 'prepare candidate v2\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+      const d2 = candidateResultDigest(dir)
+      assert.notEqual(d2, digestBefore)
+
+      // Availability alone (no proof), unavailable, uncommitted proof, observed:false proof, failed proof, and stale proof all HOLD.
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] }).holdReason, 'missing-validation-proof')
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: [] }).holdReason, 'missing-validation-provider')
+      // Unaffected guide-correction reports clear validationStatus while product-edit reports held.
+      assert.equal(authorizeAction(dir, { request: 'Fix typo.', interpretation: { intent: 'guide-correction' }, availableTools: ['scanner-cli'] }).validationStatus, 'clear')
+
+      // Uncommitted passing proof cannot clear validation.
+      writeFile(dir, VALIDATION_CHECKS_REL, JSON.stringify([{ guarantee: 'license-scan', provider: 'team-license', resultDigest: d2, status: 'passed', observed: true }]))
+      assert.equal(evaluateAffectedValidation(dir, { availableTools: ['scanner-cli'] }).reason, 'missing-validation-proof')
+      rmSync(join(dir, VALIDATION_CHECKS_REL), { force: true })
+
+      // Committed observed:false proof cannot clear validation.
+      writeFile(dir, VALIDATION_CHECKS_REL, JSON.stringify([{ guarantee: 'license-scan', provider: 'team-license', resultDigest: d2, status: 'passed', observed: false }]))
+      git(dir, 'add', VALIDATION_CHECKS_REL)
+      git(dir, 'commit', '-m', 'record unobserved license-scan\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] }).holdReason, 'missing-validation-proof')
+
+      // Working-tree deletion of committed validation-holds.json cannot clear the committed HEAD hold.
+      const savedHolds = readFileSync(join(dir, VALIDATION_HOLDS_REL), 'utf8')
+      rmSync(join(dir, VALIDATION_HOLDS_REL), { force: true })
+      assert.equal(evaluateAffectedValidation(dir, { availableTools: ['scanner-cli'] }).reason, 'missing-validation-proof')
+      writeFile(dir, VALIDATION_HOLDS_REL, savedHolds)
+
+      // Later failed entry overrides earlier passed entry on the same digest.
+      writeFile(dir, VALIDATION_CHECKS_REL, JSON.stringify([
+        { guarantee: 'license-scan', provider: 'team-license', resultDigest: d2, status: 'passed', observed: true },
+        { guarantee: 'license-scan', provider: 'team-license', resultDigest: d2, status: 'failed', observed: true }
+      ]))
+      git(dir, 'add', VALIDATION_CHECKS_REL)
+      git(dir, 'commit', '-m', 'record failed license-scan\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+      assert.equal(candidateResultDigest(dir), d2)
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] }).holdReason, 'failed-validation-proof')
+
+      writeFile(dir, VALIDATION_CHECKS_REL, JSON.stringify([{ guarantee: 'license-scan', provider: 'team-license', resultDigest: digestBefore, status: 'passed', observed: true }]))
+      git(dir, 'add', VALIDATION_CHECKS_REL)
+      git(dir, 'commit', '-m', 'record stale license-scan\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+      assert.equal(candidateResultDigest(dir), d2)
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] }).holdReason, 'stale-validation-proof')
+
+      // Committed observed passed proof on exact d2 does NOT change d2 and clears both local AND fresh clone!
+      writeFile(dir, VALIDATION_CHECKS_REL, JSON.stringify([{ guarantee: 'license-scan', provider: 'team-license', resultDigest: d2, status: 'passed', observed: true }]))
+      git(dir, 'add', VALIDATION_CHECKS_REL)
+      git(dir, 'commit', '-m', 'record passing license-scan on d2\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+      assert.equal(candidateResultDigest(dir), d2)
+      const clearedHandoff = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] })
+      assert.equal(clearedHandoff.status, 'verified-shared')
+      assert.deepEqual(clearedHandoff.checksPerformed, [{ guarantee: 'license-scan', provider: 'team-license', resultDigest: d2, status: 'passed' }])
+      git(bareDir, 'clone', '--single-branch', '--branch', 'main', bareDir, cloneDir)
+      assert.equal(evaluateAffectedValidation(cloneDir, { availableTools: ['scanner-cli'] }).ok, true)
+    } finally {
+      rmSync(cloneDir, { recursive: true, force: true })
+      rmSync(bareDir, { recursive: true, force: true })
+    }
+  })
+
+  // B. Authorized composition: project cairn-unit omitting independent-review resolves ONLY with
+  // an explicitly authorized, scoped, currently available supplement — never on drops_guarantees,
+  // never silently, and never substituting capability for an actual independent verdict.
+  withDisposableRepo(({ dir }) => {
+    writeFile(dir, 'project/mandate.json', JSON.stringify({ scope: DEFAULT_PROJECT_SCOPE, allowsProductEdits: true, allowsDocEdits: true }))
+    writeFile(dir, 'project/skills/cairn-unit/SKILL.md', '---\nname: cairn-unit\ndescription: Local unit without review field.\n---\n')
+    writeFile(dir, 'project/skills/team-review/SKILL.md', '---\nname: team-review\ndescription: Team independent review.\nrequires: [review-cli]\nguarantees: [independent-review]\n---\n')
+    // Unauthorized supplement -> still refused.
+    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([{ method: 'cairn-unit', winner: 'project', scope: DEFAULT_PROJECT_SCOPE }]))
+    commitAll(dir, 'seed local cairn-unit omitting independent-review with unauthorized supplement')
+    assert.equal(resolveMethod(dir, 'cairn-unit', 'auto-discovery', { availableTools: ['review-cli'] }).reason, 'missing-required-guarantee')
+
+    // Wrong scope supplement -> still refused.
+    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([
+      { method: 'cairn-unit', winner: 'project', scope: DEFAULT_PROJECT_SCOPE },
+      { method: 'team-review', winner: 'project', scope: 'other-project', authorizesGuarantees: ['independent-review'] }
+    ]))
+    commitAll(dir, 'authorize team-review in wrong scope')
+    assert.equal(resolveMethod(dir, 'cairn-unit', 'auto-discovery', { availableTools: ['review-cli'] }).reason, 'missing-required-guarantee')
+
+    // Right scope + authorized, but unavailable -> still refused.
+    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([
+      { method: 'cairn-unit', winner: 'project', scope: DEFAULT_PROJECT_SCOPE },
+      { method: 'team-review', winner: 'project', scope: DEFAULT_PROJECT_SCOPE, authorizesGuarantees: ['independent-review'] }
+    ]))
+    commitAll(dir, 'authorize team-review in matching scope')
+    assert.equal(resolveMethod(dir, 'cairn-unit', 'auto-discovery', { availableTools: [] }).reason, 'missing-required-guarantee')
+
+    // Right scope + authorized + available -> resolved via composition (checksPerformed empty).
+    const composed = resolveMethod(dir, 'cairn-unit', 'auto-discovery', { availableTools: ['review-cli'] })
+    assert.equal(composed.status, 'resolved')
+    assert.deepEqual(composed.composedBy, { 'independent-review': 'team-review' })
+    assert.deepEqual(composed.checksPerformed, [])
+
+    // Pending review STILL blocks even with composed capability.
+    assert.equal(requestReviewIfAbsent(dir, { requestId: 'R-S32', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1' }).created, true)
+    commitAll(dir, 'request pending review under composed cairn-unit')
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' }, availableTools: ['review-cli'] }).action, 'await-review')
+
+    // Explicit drops_guarantees is NEVER composable.
+    writeFile(dir, 'project/skills/cairn-unit/SKILL.md', '---\nname: cairn-unit\ndescription: Drops review.\ndrops_guarantees: [independent-review]\n---\n')
+    commitAll(dir, 'drop independent-review explicitly')
+    assert.equal(resolveMethod(dir, 'cairn-unit', 'auto-discovery', { availableTools: ['review-cli'] }).reason, 'weakens-common-guarantee')
   })
 })

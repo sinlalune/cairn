@@ -521,7 +521,7 @@ all automated actors are `scripted`/`simulated`.
 
 ## Experimental coordination fixture (`tools/cairn-coord.test.mjs`)
 
-[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `25` automated
+[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `26` automated
 tests on disposable Git repositories outside `package.json`'s `"files"` delivery
 list. Active kit tools (`tools/cairn-check.mjs`, `tools/cairn.mjs`), installed
 skills, workflows, ADRs, and specification remain untouched.
@@ -653,9 +653,23 @@ skills, workflows, ADRs, and specification remain untouched.
   byte-for-byte, separates `declaredCapabilities` from `checksPerformed` (`[]`),
   credits only resolved kit providers or explicitly authorized, scoped,
   currently resolved project supplement providers, and persists merged
-  `project/validation-holds.json`. `authorizeAction` enforces active holds on
-  affected `product-edit` while unaffected work proceeds and independent
-  review remains required after supplement restoration.
+  `project/validation-holds.json` (in `S32`, in-mandate preparation proceeds
+  with `validationStatus: 'held'` while `verifyHandoff` /
+  `evaluateAffectedValidation` enforce the affected validation boundary).
+- **Affected validation boundary & authorized composition (`S32`, `D06`/`D08`):**
+  `VALIDATION_HOLDS_REL` and `VALIDATION_CHECKS_REL` are excluded from
+  `candidateResultDigest` (`REVIEW_METADATA_FILES`) so validation evidence
+  never changes its own candidate digest. In-mandate preparation proceeds
+  consistently across `authorizeAction` and `guardedScopedWrite` while
+  surfacing `validationStatus: 'held'` (keeping pending/adverse/bounded
+  correction review protections intact). `evaluateAffectedValidation` (wired
+  into `verifyHandoff` across local and fresh clones) requires a live
+  authorized provider AND a committed observed `passed` proof in
+  `project/validation-checks.json` matching the exact current `resultDigest`.
+  `buildSkillIndex` permits explicitly authorized, scoped, currently available
+  composition (`composedBy`) when a project override omits (never drops) a
+  required guarantee; capability composition never substitutes for an
+  independent verdict.
 - **Open findings retained for later:** `D09`, `D10`, `M02`, and
   documentation duplication findings remain open.
 
@@ -687,8 +701,8 @@ skills, workflows, ADRs, and specification remain untouched.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `30`
-  (`S02`–`S31`; observed user turns in this runtime, not proven universal
+- Observed owner choices of sequencing / design / policy (between-unit): `31`
+  (`S02`–`S32`; observed user turns in this runtime, not proven universal
   necessity).
 - **Declared vs proven guarantees:** Safeguards above are **prototype-only**
   inside `tools/cairn-coord.test.mjs`; active `tools/cairn.mjs`,
