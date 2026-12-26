@@ -2140,14 +2140,15 @@ test('S15: two real processes sharing canonical worktree reject stale lease and 
       ${withLeaseLock}
       ${readSharedLease}
       ${guardedWrite}
+      const SESSION_ID = process.argv[1];
       process.on('message', (msg) => {
-        const res = guardedWrite(msg.repoDir, msg);
-        process.send({ step: msg.step, ...res });
+        const res = guardedWrite(msg.repoDir, { ...msg, actorSession: SESSION_ID });
+        process.send({ step: msg.step, sessionId: SESSION_ID, ...res });
       });
     `
 
-    const p1 = spawnBarrierWorker(workerScript)
-    const p2 = spawnBarrierWorker(workerScript)
+    const p1 = spawnBarrierWorker(workerScript, 'W1')
+    const p2 = spawnBarrierWorker(workerScript, 'W2')
     try {
       // Barrier 1: P1 (W1) writes its draft and relinquishes.
       p1.child.send({ step: 'draft', repoDir: root, lease: staleClone, actorSession: 'W1', mission: 'CP-DEMO-001', worktree: root, relPath: 'src/draft.js', content: draftContent })
@@ -2177,6 +2178,14 @@ test('S15: two real processes sharing canonical worktree reject stale lease and 
       const staleRes = await p1.nextMessage()
       assert.equal(staleRes.wrote, false)
       assert.equal(staleRes.reason, 'not-active-writer')
+
+      // Barrier 4: P1 spoofing msg.actorSession='W2' with nextLease MUST still be refused (bound to immutable SESSION_ID='W1').
+      p1.child.send({ step: 'w1-spoof', repoDir: root, lease: nextLease, actorSession: 'W2', mission: 'CP-DEMO-001', worktree: root, relPath: 'src/calc.js', content: 'export const v = -888\n' })
+      const spoofRes = await p1.nextMessage()
+      assert.equal(spoofRes.channelId, 'W1')
+      assert.equal(spoofRes.sessionId, 'W1')
+      assert.equal(spoofRes.wrote, false)
+      assert.equal(spoofRes.reason, 'not-active-writer')
       p1.child.disconnect()
       await p1.done
     } finally {
@@ -2244,9 +2253,9 @@ function evaluateCascade({ scope, delegations, ops, stopGen, acks = [] }) {
   }
 }
 
-test('S19: real IPC relay cascade derives targets/ops and binds acks to sender channel and generation', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'cairn-coord-s19-main-'))
-  const parallelDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s19-par-'))
+test('S20: immutable worker identity blocks spoofed actorSession and primary originates stop relay', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-coord-s20-main-'))
+  const parallelDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s20-par-'))
   try {
     git(dir, 'init', '-b', 'main')
     git(parallelDir, 'init', '-b', 'main')
@@ -2257,7 +2266,8 @@ test('S19: real IPC relay cascade derives targets/ops and binds acks to sender c
     writeFile(dir, 'src/calc.js', 'export const v = 0\n')
     commitAll(dir, 'seed main worktree')
 
-    // Immutable SESSION_ID from argv[1]; worker tracks its own delegated children and ack states.
+    // Immutable SESSION_ID from argv[1]; guardedWrite always binds actorSession to SESSION_ID, never msg.actorSession.
+    // On stop, worker constructs addressed relayFrames itself for registered children.
     const workerScript = `
       import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
       import { dirname, join } from 'node:path';
@@ -2280,7 +2290,7 @@ test('S19: real IPC relay cascade derives targets/ops and binds acks to sender c
           if (stopped) {
             process.send({ sessionId: SESSION_ID, wrote: false, reason: 'suspended' });
           } else {
-            process.send({ sessionId: SESSION_ID, ...guardedWrite(msg.repoDir, msg) });
+            process.send({ sessionId: SESSION_ID, ...guardedWrite(msg.repoDir, { ...msg, actorSession: SESSION_ID }) });
           }
         } else if (msg.cmd === 'start-op') {
           if (stopped) {
@@ -2293,7 +2303,11 @@ test('S19: real IPC relay cascade derives targets/ops and binds acks to sender c
           if (msg.generation < currentGen) return;
           currentGen = msg.generation;
           stopped = true;
-          process.send({ sessionId: SESSION_ID, type: 'stop-received', generation: currentGen, relayTo: [...children] });
+          const relayFrames = children.map((to) => ({
+            to,
+            payload: { cmd: 'stop', generation: currentGen, from: SESSION_ID }
+          }));
+          process.send({ sessionId: SESSION_ID, type: 'stop-received', generation: currentGen, from: msg.from ?? null, relayFrames });
         } else if (msg.cmd === 'confirm-stopped') {
           if (!stopped || msg.generation !== currentGen) return;
           process.send({ sessionId: SESSION_ID, type: 'confirmed-stopped', generation: currentGen, opCount });
@@ -2327,32 +2341,73 @@ test('S19: real IPC relay cascade derives targets/ops and binds acks to sender c
       // Empty delegations never vacuously confirm stopped.
       assert.equal(evaluateCascade({ scope: 'global', delegations: [], ops, stopGen, acks }).status, 'stop requested, outcome unknown')
 
-      // Third party reads published state, but cannot write absent explicit R05 transfer.
+      // Third party reads published state; cannot write as 'third' OR by spoofing actorSession:'primary'.
       third.child.send({ cmd: 'read', repoDir: root, relPath: 'src/calc.js' })
       assert.equal((await third.nextMessage()).content, 'export const v = 0\n')
       third.child.send({ cmd: 'write', repoDir: root, lease: primaryLease, actorSession: 'third', mission: 'CP-DEMO-001', worktree: root, relPath: 'src/calc.js', content: 'export const v = -1\n' })
       assert.equal((await third.nextMessage()).wrote, false)
+      third.child.send({ cmd: 'write', repoDir: root, lease: primaryLease, actorSession: 'primary', mission: 'CP-DEMO-001', worktree: root, relPath: 'src/calc.js', content: 'export const v = -2\n' })
+      const thirdSpoof = await third.nextMessage()
+      assert.equal(thirdSpoof.channelId, 'third')
+      assert.equal(thirdSpoof.sessionId, 'third')
+      assert.equal(thirdSpoof.wrote, false)
+      assert.equal(thirdSpoof.reason, 'not-active-writer')
       assert.equal(readFileSync(join(dir, 'src/calc.js'), 'utf8'), 'export const v = 0\n')
+
+      // Legitimate primary writes successfully before stop.
+      primary.child.send({ cmd: 'write', repoDir: root, lease: primaryLease, actorSession: 'primary', mission: 'CP-DEMO-001', worktree: root, relPath: 'src/calc.js', content: 'export const v = 1\n' })
+      assert.equal((await primary.nextMessage()).wrote, true)
+      assert.equal(readFileSync(join(dir, 'src/calc.js'), 'utf8'), 'export const v = 1\n')
+
+      // Explicit R05 transfer admits third on a separate disposable repo, then blocks old primary even if spoofing.
+      const xferDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s20-xfer-'))
+      try {
+        git(xferDir, 'init', '-b', 'main')
+        const xferRoot = realpathSync(xferDir)
+        initWriterLease(xferDir, { activeSession: 'primary', mission: 'CP-XFER-001' })
+        writeFile(xferDir, 'src/x.js', 'export const x = 0\n')
+        const stopDigest = sha256('primary-stopped-s20')
+        const xferDigest = sha256('primary-to-third-s20')
+        const thirdLease = transferWriter(xferDir, {
+          incomingSession: 'third',
+          cessation: { sessionId: 'primary', state: 'confirmed-stopped', evidenceDigest: stopDigest },
+          transfer: { fromSession: 'primary', toSession: 'third', mission: 'CP-XFER-001', worktree: xferRoot, epoch: 1, evidenceDigest: xferDigest },
+          expectedCessationDigest: stopDigest,
+          expectedTransferDigest: xferDigest
+        })
+        assert.equal(thirdLease.status, 'transferred')
+        third.child.send({ cmd: 'write', repoDir: xferRoot, lease: thirdLease, actorSession: 'third', mission: 'CP-XFER-001', worktree: xferRoot, relPath: 'src/x.js', content: 'export const x = 3\n' })
+        assert.equal((await third.nextMessage()).wrote, true)
+        primary.child.send({ cmd: 'write', repoDir: xferRoot, lease: thirdLease, actorSession: 'third', mission: 'CP-XFER-001', worktree: xferRoot, relPath: 'src/x.js', content: 'export const x = 9\n' })
+        const oldPrimSpoof = await primary.nextMessage()
+        assert.equal(oldPrimSpoof.wrote, false)
+        assert.equal(oldPrimSpoof.reason, 'not-active-writer')
+        assert.equal(readFileSync(join(xferDir, 'src/x.js'), 'utf8'), 'export const x = 3\n')
+      } finally {
+        rmSync(xferDir, { recursive: true, force: true })
+      }
 
       // Parallel writes before suspension.
       parallel.child.send({ cmd: 'write', repoDir: parRoot, lease: parallelLease, actorSession: 'parallel', mission: 'CP-PAR-002', worktree: parRoot, relPath: 'src/p1.js', content: 'ok1\n' })
       assert.equal((await parallel.nextMessage()).wrote, true)
       assert.equal(readFileSync(join(parallelDir, 'src/p1.js'), 'utf8'), 'ok1\n')
 
-      // Record one in-flight operation from third's own IPC channel.
+      // Record one in-flight operation from third's own IPC channel (status tracked separately from IPC acks).
       third.child.send({ cmd: 'start-op', opId: 'ext-op-1' })
       const opStarted = await third.nextMessage()
       assert.equal(opStarted.type, 'op-started')
       assert.equal(opStarted.opCount, 1)
       ops.set(opStarted.opId, 'unknown')
 
-      // Coordinator sends stop ONLY to primary (no relayTo passed); primary emits relayTo from its own state.
+      // Coordinator sends stop ONLY to primary; primary originates addressed relayFrames for registered children.
       primary.child.send({ cmd: 'stop', generation: stopGen })
       const primRecv = await primary.nextMessage()
       acks.push(primRecv)
       assert.equal(primRecv.channelId, 'primary')
       assert.equal(primRecv.type, 'stop-received')
-      assert.deepEqual(primRecv.relayTo, ['third'])
+      assert.deepEqual(primRecv.relayFrames, [
+        { to: 'third', payload: { cmd: 'stop', generation: stopGen, from: 'primary' } }
+      ])
 
       // Spoofed ack on primary's channel attempting to overwrite channelId & sessionId MUST be rejected.
       primary.child.send({ cmd: 'spoof', fakeSessionId: 'third', generation: stopGen })
@@ -2360,7 +2415,7 @@ test('S19: real IPC relay cascade derives targets/ops and binds acks to sender c
       assert.equal(spoofed.channelId, 'primary')
       acks.push(spoofed)
 
-      // Primary confirms stopped while third has NOT yet received relay.
+      // Withhold primary's relayFrames: primary confirms, third stays unconfirmed (no false confirmation).
       primary.child.send({ cmd: 'confirm-stopped', generation: stopGen })
       acks.push(await primary.nextMessage())
       const sPrimOnly = evaluateCascade({ scope: 'local', delegations, ops, stopGen, acks })
@@ -2376,11 +2431,14 @@ test('S19: real IPC relay cascade derives targets/ops and binds acks to sender c
       assert.equal((await parallel.nextMessage()).wrote, true)
       assert.equal(readFileSync(join(parallelDir, 'src/p2.js'), 'utf8'), 'ok2\n')
 
-      // Route primary's emitted relayTo to the delegated child's own IPC channel; stale generation cannot confirm.
-      for (const childId of primRecv.relayTo) {
-        workers[childId].child.send({ cmd: 'stop', generation: stopGen })
-        acks.push(await workers[childId].nextMessage())
+      // Transparently route primary's exact payload unchanged to frame.to; verify third reports from:'primary'.
+      for (const frame of primRecv.relayFrames) {
+        workers[frame.to].child.send(frame.payload)
+        const relayRecv = await workers[frame.to].nextMessage()
+        assert.equal(relayRecv.from, 'primary')
+        acks.push(relayRecv)
       }
+      // Stale generation cannot confirm third.
       acks.push({ channelId: 'third', sessionId: 'third', generation: 0, type: 'confirmed-stopped' })
       const sStale = evaluateCascade({ scope: 'local', delegations, ops, stopGen, acks })
       assert.equal(sStale.perTarget.third, 'stop-received')
@@ -2401,7 +2459,7 @@ test('S19: real IPC relay cascade derives targets/ops and binds acks to sender c
       assert.equal(sOpPending.status, 'stop requested, outcome unknown')
       assert.equal(sOpPending.allowsGlobalSuccess, false)
 
-      // Confirm op outcome: local cascade completes, global success STILL false while parallel runs.
+      // Confirm op outcome (scripted external op state): local cascade completes, global success STILL false while parallel runs.
       ops.set('ext-op-1', 'confirmed-stopped')
       const sLocalDone = evaluateCascade({ scope: 'local', delegations, ops, stopGen, acks })
       assert.equal(sLocalDone.status, 'confirmed-stopped')

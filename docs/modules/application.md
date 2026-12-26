@@ -578,15 +578,20 @@ cross-process enforcement under `scripted-fixture` identities, not live OS or
 harness process termination. Suspension-cascade controls (`D13`/`C09`/`C05`/
 `R05`, `evaluateCascade`) run three real Node child processes (`primary`,
 read-only `third`, independent `parallel`) with immutable `SESSION_ID` argv,
-IPC sender-channel binding, stop generation, and zero sleeps: required actors
+IPC sender-channel binding, stop generation, and zero sleeps: guarded mutations
+in both `S15` and `S20` workers bind `actorSession` to `SESSION_ID` (never
+message-supplied names, blocking spoofed `actorSession` writes while allowing
+legitimate `primary` and explicit `R05`-transferred `third`); required actors
 and outstanding ops derive from recorded `delegations` and `ops` (never ad hoc
-subsets or caller-chosen `ackState`/identity), coordinator sends stop to
-`primary` only (which requests relay to `third`), spoofed `primary`-channel
-acks claiming `third` and stale-generation acks are rejected while late real
-acks confirm, retriggered `start-op` and post-stop `parallel` writes are
-refused inside workers, unconfirmed ops block completion, and local completion
-never claims global success while `parallel` runs (cooperative IPC enforcement;
-no OS termination, live provider, or owner intervention claims).
+subsets or caller-chosen `ackState`/identity); coordinator sends stop to
+`primary` only, which originates addressed `relayFrames` (`{ to, payload: { cmd: 'stop', generation, from: 'primary' } }`)
+that the coordinator withholds then transparently routes unchanged to `frame.to`;
+spoofed `primary`-channel acks claiming `third` and stale-generation acks are
+rejected while late real acks confirm; retriggered `start-op` and post-stop
+`parallel` writes are refused inside workers; unconfirmed external op state
+(scripted separately from real IPC acks) blocks completion; and local
+completion never claims global success while `parallel` runs (cooperative IPC
+enforcement; no OS termination, live provider, or owner intervention claims).
 All automated checks remain
 `scripted`.
 
