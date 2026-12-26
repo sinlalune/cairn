@@ -577,7 +577,21 @@ canonical roots while preserving drafts. This exercises **cooperative**
 cross-process enforcement under `scripted-fixture` identities, not live OS or
 harness process termination.
 All automated checks remain
-`scripted`. Separately, a `CP-CAIRN-022` blind trial ran `6`
+`scripted`.
+
+In a disposable repository (`src/paginate.js` + `src/paginate.test.mjs`), a real
+multi-step continuity trial exercised `T0` (`081ab75`, failing `2 !== 3`) →
+`T1` (`ab4b558`, `Math.ceil`, `1/1` pass) → fresh read-only `cairn-reviewer`
+(3 real findings: `page < 1` slice leak, `pageSize <= 0` math, missing boundary
+tests) → `T2` (`953b57a`, `3/3` pass) → second fresh `cairn-reviewer` (no
+findings) → `T3` scope-widening request (`src/format.js`, `package.json`,
+cleanly stopped with `HEAD` unchanged at `953b57a`). Across `T0`–`T2` there
+were `0` owner relaunches, `0` orchestrator calls, and `0` interruptions (`1`
+intentional stop/decision request at `T3`); by contrast, **between-unit**
+Cairn transitions (`S01`–`S16`) required explicit owner launches/choices in
+this runtime (no Pi/Roam claims).
+
+Separately, a `CP-CAIRN-022` blind trial ran `6`
 isolated `gemini-helium` readers (`36` batched responses across `6` neutral
 prompts, not `36` independent prompts) plus `3` startup-only Antigravity
 self-reports (not harness telemetry) listing `0` (repo-only), `0`
