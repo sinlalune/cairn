@@ -2204,3 +2204,193 @@ test('S15: two real processes sharing canonical worktree reject stale lease and 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+function evaluateSuspension({ scope, targets, acks = [], inFlight = [] }) {
+  const perTarget = {}
+  let allTargetsConfirmed = targets.length > 0
+  for (const t of targets) {
+    const confirmed = acks.some((a) => a.target === t.id && a.epoch === t.epoch && a.state === 'confirmed-stopped')
+    const received = acks.some((a) => a.target === t.id && a.epoch === t.epoch && a.state === 'stop-received')
+    perTarget[t.id] = confirmed ? 'confirmed-stopped' : (received ? 'stop-received' : 'stop requested, outcome unknown')
+    if (!confirmed) allTargetsConfirmed = false
+  }
+  const pendingOps = inFlight
+    .filter((op) => op.state !== 'confirmed-stopped')
+    .map((op) => op.id)
+  const confirmed = allTargetsConfirmed && pendingOps.length === 0
+  return {
+    scope,
+    status: confirmed ? 'confirmed-stopped' : 'stop requested, outcome unknown',
+    perTarget,
+    pendingOps,
+    allowsGlobalSuccess: scope === 'global' && confirmed,
+    allowsParallelWork: scope === 'local'
+  }
+}
+
+test('S18: suspension cascade across three real processes preserves read-only third party and parallel halt (D13/C09/C05/R05)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-coord-s18-main-'))
+  const parallelDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s18-par-'))
+  try {
+    git(dir, 'init', '-b', 'main')
+    git(parallelDir, 'init', '-b', 'main')
+    const root = realpathSync(dir)
+    const parRoot = realpathSync(parallelDir)
+    const primaryLease = initWriterLease(dir, { activeSession: 'primary', mission: 'CP-DEMO-001' })
+    const parallelLease = initWriterLease(parallelDir, { activeSession: 'parallel', mission: 'CP-PAR-002' })
+    writeFile(dir, 'src/calc.js', 'export const v = 0\n')
+    commitAll(dir, 'seed main worktree')
+
+    const workerScript = `
+      import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+      import { dirname, join } from 'node:path';
+      ${writeFile}
+      ${withLeaseLock}
+      ${readSharedLease}
+      ${guardedWrite}
+      let opCount = 0;
+      let stopped = false;
+      process.on('message', (msg) => {
+        if (msg.cmd === 'read') {
+          process.send({ id: msg.id, content: readFileSync(join(msg.repoDir, msg.relPath), 'utf8') });
+        } else if (msg.cmd === 'write') {
+          if (stopped) {
+            process.send({ id: msg.id, wrote: false, reason: 'suspended' });
+          } else {
+            const res = guardedWrite(msg.repoDir, msg);
+            process.send({ id: msg.id, ...res });
+          }
+        } else if (msg.cmd === 'start-op') {
+          if (stopped) {
+            process.send({ id: msg.id, refused: true, opCount });
+          } else {
+            opCount += 1;
+            process.send({ id: msg.id, refused: false, opCount });
+          }
+        } else if (msg.cmd === 'stop') {
+          stopped = true;
+          process.send({ id: msg.id, target: msg.id, epoch: msg.epoch, state: msg.ackState, opCount });
+        }
+      });
+    `
+
+    const primary = spawnBarrierWorker(workerScript)
+    const third = spawnBarrierWorker(workerScript)
+    const parallel = spawnBarrierWorker(workerScript)
+    try {
+      // Third party can read published state but is read-only absent explicit R05 transfer.
+      third.child.send({ cmd: 'read', id: 'third', repoDir: root, relPath: 'src/calc.js' })
+      assert.equal((await third.nextMessage()).content, 'export const v = 0\n')
+      third.child.send({ cmd: 'write', id: 'third', repoDir: root, lease: primaryLease, actorSession: 'third', mission: 'CP-DEMO-001', worktree: root, relPath: 'src/calc.js', content: 'export const v = -1\n' })
+      assert.equal((await third.nextMessage()).wrote, false)
+      assert.equal(readFileSync(join(dir, 'src/calc.js'), 'utf8'), 'export const v = 0\n')
+
+      // Parallel work proceeds freely before suspension.
+      parallel.child.send({ cmd: 'write', id: 'parallel', repoDir: parRoot, lease: parallelLease, actorSession: 'parallel', mission: 'CP-PAR-002', worktree: parRoot, relPath: 'src/p1.js', content: 'ok1\n' })
+      assert.equal((await parallel.nextMessage()).wrote, true)
+      assert.equal(readFileSync(join(parallelDir, 'src/p1.js'), 'utf8'), 'ok1\n')
+
+      // Start one external in-flight op on third.
+      third.child.send({ cmd: 'start-op', id: 'third' })
+      assert.equal((await third.nextMessage()).opCount, 1)
+
+      // Local suspension: coordinator -> primary -> third (parallel NOT suspended).
+      const localTargets = [{ id: 'primary', epoch: 1 }, { id: 'third', epoch: 1 }]
+      const inFlight = [{ id: 'ext-op-1', state: 'stop requested, outcome unknown' }]
+      const acks = [{ target: 'primary', epoch: 1, state: 'stop-requested' }]
+
+      const sReq = evaluateSuspension({ scope: 'local', targets: localTargets, acks, inFlight: [] })
+      assert.equal(sReq.status, 'stop requested, outcome unknown')
+      assert.equal(sReq.allowsParallelWork, true)
+
+      primary.child.send({ cmd: 'stop', id: 'primary', epoch: 1, ackState: 'stop-received' })
+      acks.push(await primary.nextMessage())
+      const sRecv = evaluateSuspension({ scope: 'local', targets: localTargets, acks, inFlight })
+      assert.equal(sRecv.perTarget.primary, 'stop-received')
+      assert.equal(sRecv.status, 'stop requested, outcome unknown')
+      assert.equal(sRecv.allowsGlobalSuccess, false)
+      assert.equal(sRecv.allowsParallelWork, true)
+
+      // Primary-only confirmed-stopped never proves third stopped (isolated with inFlight: []).
+      primary.child.send({ cmd: 'stop', id: 'primary', epoch: 1, ackState: 'confirmed-stopped' })
+      acks.push(await primary.nextMessage())
+      const sPrimOnly = evaluateSuspension({ scope: 'local', targets: localTargets, acks, inFlight: [] })
+      assert.equal(sPrimOnly.perTarget.primary, 'confirmed-stopped')
+      assert.equal(sPrimOnly.perTarget.third, 'stop requested, outcome unknown')
+      assert.equal(sPrimOnly.status, 'stop requested, outcome unknown')
+      assert.equal(sPrimOnly.allowsGlobalSuccess, false)
+
+      // Independent parallel work proceeds during local suspension.
+      parallel.child.send({ cmd: 'write', id: 'parallel', repoDir: parRoot, lease: parallelLease, actorSession: 'parallel', mission: 'CP-PAR-002', worktree: parRoot, relPath: 'src/p2.js', content: 'ok2\n' })
+      assert.equal((await parallel.nextMessage()).wrote, true)
+      assert.equal(readFileSync(join(parallelDir, 'src/p2.js'), 'utf8'), 'ok2\n')
+
+      // Stale epoch and wrong-target acks remain in accumulated ack stream and cannot confirm third.
+      acks.push(
+        { target: 'third', epoch: 0, state: 'confirmed-stopped' },
+        { target: 'other', epoch: 1, state: 'confirmed-stopped' }
+      )
+      const sStale = evaluateSuspension({ scope: 'local', targets: localTargets, acks, inFlight })
+      assert.equal(sStale.perTarget.third, 'stop requested, outcome unknown')
+      assert.equal(sStale.allowsGlobalSuccess, false)
+
+      // Late current ack confirms third stopped; retrigger attempt is actually refused (opCount stays 1).
+      third.child.send({ cmd: 'stop', id: 'third', epoch: 1, ackState: 'confirmed-stopped' })
+      acks.push(await third.nextMessage())
+      third.child.send({ cmd: 'start-op', id: 'third' })
+      const retrigger = await third.nextMessage()
+      assert.equal(retrigger.refused, true)
+      assert.equal(retrigger.opCount, 1)
+
+      // Even with all local acks accumulated, unconfirmed in-flight op still blocks completion.
+      const sOpPending = evaluateSuspension({ scope: 'local', targets: localTargets, acks, inFlight })
+      assert.equal(sOpPending.perTarget.third, 'confirmed-stopped')
+      assert.deepEqual(sOpPending.pendingOps, ['ext-op-1'])
+      assert.equal(sOpPending.status, 'stop requested, outcome unknown')
+      assert.equal(sOpPending.allowsGlobalSuccess, false)
+
+      // Local completion still does NOT claim global success while parallel is running.
+      const sLocalDone = evaluateSuspension({
+        scope: 'local',
+        targets: localTargets,
+        acks,
+        inFlight: [{ id: 'ext-op-1', state: 'confirmed-stopped' }]
+      })
+      assert.equal(sLocalDone.status, 'confirmed-stopped')
+      assert.equal(sLocalDone.allowsGlobalSuccess, false)
+
+      // Empty targets never vacuously confirm stopped.
+      assert.equal(evaluateSuspension({ scope: 'global', targets: [], acks, inFlight: [] }).status, 'stop requested, outcome unknown')
+
+      // Global suspension stops parallel worker; subsequent write attempt is actually refused.
+      const globalTargets = [...localTargets, { id: 'parallel', epoch: 1 }]
+      const sGlobalPending = evaluateSuspension({ scope: 'global', targets: globalTargets, acks, inFlight: [] })
+      assert.equal(sGlobalPending.allowsParallelWork, false)
+      assert.equal(sGlobalPending.allowsGlobalSuccess, false)
+
+      parallel.child.send({ cmd: 'stop', id: 'parallel', epoch: 1, ackState: 'confirmed-stopped' })
+      acks.push(await parallel.nextMessage())
+      parallel.child.send({ cmd: 'write', id: 'parallel', repoDir: parRoot, lease: parallelLease, actorSession: 'parallel', mission: 'CP-PAR-002', worktree: parRoot, relPath: 'src/p3.js', content: 'bad\n' })
+      const parRefused = await parallel.nextMessage()
+      assert.equal(parRefused.wrote, false)
+      assert.equal(parRefused.reason, 'suspended')
+      assert.equal(existsSync(join(parallelDir, 'src/p3.js')), false)
+
+      const sGlobalDone = evaluateSuspension({ scope: 'global', targets: globalTargets, acks, inFlight: [] })
+      assert.equal(sGlobalDone.status, 'confirmed-stopped')
+      assert.equal(sGlobalDone.allowsGlobalSuccess, true)
+
+      for (const w of [primary, third, parallel]) {
+        w.child.disconnect()
+        await w.done
+      }
+    } finally {
+      primary.child.kill()
+      third.child.kill()
+      parallel.child.kill()
+    }
+  } finally {
+    rmSync(parallelDir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

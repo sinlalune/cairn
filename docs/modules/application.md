@@ -575,7 +575,16 @@ wrong/stale/tampered transfer evidence, stale `structuredClone` leases across
 two real Node child processes (IPC barriers, zero sleeps), and mismatched
 canonical roots while preserving drafts. This exercises **cooperative**
 cross-process enforcement under `scripted-fixture` identities, not live OS or
-harness process termination.
+harness process termination. Suspension-cascade controls (`D13`/`C09`/`C05`/
+`R05`, `evaluateSuspension`) run three real Node child processes (`primary`,
+read-only `third`, independent `parallel`) with IPC barriers (zero sleeps):
+primary-only confirmation never proves `third` stopped, `stop-received` and
+unconfirmed in-flight ops stay `'stop requested, outcome unknown'` with zero
+retriggers, stale/wrong acks are refused while late current acks confirm, and
+independent parallel work proceeds under local suspension but halts under
+global suspension (scripted stimuli/identities distinct from real IPC messages
+and file effects; no OS termination, live provider, or owner intervention
+claims).
 All automated checks remain
 `scripted`.
 
