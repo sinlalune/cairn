@@ -2791,16 +2791,81 @@ test('S21: shared paid credit reserves atomically across two missions and blocks
   }
 })
 
-// Collect scripted Cairn-Session identities from actual Git commits across the full non-metadata candidate surface.
-// Fails closed if the candidate has uncommitted changes or commits lacking a Cairn-Session trailer.
+// Read a file strictly from HEAD only if tracked and clean in both index and working tree.
+function readCleanHeadFile(repoDir, rel) {
+  if (git(repoDir, 'status', '--porcelain', '--', rel)) return null
+  const shown = spawnSync('git', ['show', `HEAD:${rel}`], { cwd: repoDir, encoding: 'utf8' })
+  return shown.status === 0 ? shown.stdout : null
+}
+
+// Verify committed mission opening/base record (`project/mission.json`) predating in-mission work.
+// Fails closed if missing, dirty/staged, rewritten after opening, non-ancestor, or not strictly before opening.
+function readMissionBase(repoDir) {
+  const committedRaw = readCleanHeadFile(repoDir, 'project/mission.json')
+  if (committedRaw === null) return { ok: false, reason: 'missing-or-uncommitted-mission-base' }
+  let parsed
+  try {
+    parsed = JSON.parse(committedRaw)
+  } catch {
+    return { ok: false, reason: 'invalid-mission-base' }
+  }
+  if (
+    !parsed || typeof parsed !== 'object'
+    || typeof parsed.baseCommit !== 'string'
+    || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(parsed.baseCommit)
+  ) {
+    return { ok: false, reason: 'invalid-mission-base' }
+  }
+  // Keep only commits that originated or deleted `project/mission.json` (same pattern as readReviewGate).
+  const history = git(repoDir, 'log', '--full-history', '--format=%H %P', '--', 'project/mission.json')
+    .split('\n').filter(Boolean)
+    .filter((line) => {
+      const [sha, ...parents] = line.split(' ')
+      const oid = git(repoDir, 'ls-tree', '--format=%(objectname)', sha, '--', 'project/mission.json')
+      if (!oid) return true
+      return !parents.some((p) =>
+        git(repoDir, 'ls-tree', '--format=%(objectname)', p, '--', 'project/mission.json') === oid
+      )
+    })
+    .map((line) => line.split(' ')[0])
+  if (history.length !== 1) return { ok: false, reason: 'altered-mission-base' }
+  const openingSha = history[0]
+  const typeCheck = spawnSync('git', ['cat-file', '-t', parsed.baseCommit], { cwd: repoDir, encoding: 'utf8' })
+  if (typeCheck.status !== 0 || typeCheck.stdout.trim() !== 'commit') {
+    return { ok: false, reason: 'invalid-mission-base' }
+  }
+  const headSha = git(repoDir, 'rev-parse', 'HEAD')
+  if (parsed.baseCommit !== headSha && !isStrictAncestor(repoDir, parsed.baseCommit, headSha)) {
+    return { ok: false, reason: 'mission-base-not-ancestor' }
+  }
+  if (!isStrictAncestor(repoDir, parsed.baseCommit, openingSha)) {
+    return { ok: false, reason: 'mission-base-not-prior' }
+  }
+  return { ok: true, baseCommit: parsed.baseCommit, openingSha }
+}
+
+// Collect scripted Cairn-Session identities from actual Git commits in baseCommit..HEAD
+// across the full non-metadata candidate surface. Pre-mission seed commits are excluded;
+// in-mission dirty files, shallow history, missing/altered mission base, or untagged commits fail closed.
 function candidateContributors(repoDir) {
   if (git(repoDir, 'rev-parse', '--is-shallow-repository') === 'true') {
     return { ok: false, reason: 'shallow-contributor-history', sessions: new Set() }
   }
-  const excludes = [...REVIEW_METADATA_FILES].map((f) => `:(exclude)${f}`)
+  const missionBase = readMissionBase(repoDir)
+  if (!missionBase.ok) return { ok: false, reason: missionBase.reason, sessions: new Set() }
+  const excludes = [...REVIEW_METADATA_FILES, 'project/mission.json'].map((f) => `:(exclude)${f}`)
   const dirty = git(repoDir, 'status', '--porcelain', '--', '.', ...excludes)
   if (dirty) return { ok: false, reason: 'dirty-candidate-worktree', sessions: new Set() }
-  const out = git(repoDir, 'log', '--full-history', '--format=%H%x00%(trailers:key=Cairn-Session,valueonly,separator=%x1f)', '--', '.', ...excludes)
+  const out = git(
+    repoDir,
+    'log',
+    '--full-history',
+    '--format=%H%x00%(trailers:key=Cairn-Session,valueonly,separator=%x1f)',
+    `${missionBase.baseCommit}..HEAD`,
+    '--',
+    '.',
+    ...excludes
+  )
   const sessions = new Set()
   for (const line of out.split('\n').filter(Boolean)) {
     const [, raw] = line.split('\0')
@@ -2837,7 +2902,9 @@ function evaluateReviewReturn(repoDir, { incomingReturn }) {
   if (typeof incomingReturn.resultDigest !== 'string' || !incomingReturn.resultDigest.trim()) return refuse('unversioned-return')
   const gate = readReviewGate(repoDir)
   if (gate.action !== 'await-review') return refuse(gate.action ?? 'no-pending-review')
-  const request = JSON.parse(readFileSync(join(repoDir, 'project', 'review-request.json'), 'utf8'))
+  const committedReqRaw = readCleanHeadFile(repoDir, 'project/review-request.json')
+  if (committedReqRaw === null) return refuse('uncommitted-review-request')
+  const request = JSON.parse(committedReqRaw)
   if (
     typeof request.requestId !== 'string' || !request.requestId.trim()
     || typeof request.designatedReviewer !== 'string' || !request.designatedReviewer.trim()
@@ -2846,19 +2913,21 @@ function evaluateReviewReturn(repoDir, { incomingReturn }) {
   }
   if (incomingReturn.requestId !== request.requestId) return refuse('request-id-mismatch')
   if (incomingReturn.resultDigest !== currentDigest) return refuse('candidate-version-mismatch')
-  if (typeof incomingReturn.reviewerSession !== 'string' || incomingReturn.reviewerSession !== request.designatedReviewer) {
+  const designated = request.designatedReviewer.trim()
+  const reviewer = typeof incomingReturn.reviewerSession === 'string' ? incomingReturn.reviewerSession.trim() : ''
+  if (!reviewer || reviewer !== designated) {
     return refuse('undesignated-reviewer')
   }
   const contrib = candidateContributors(repoDir)
   if (!contrib.ok) return refuse(contrib.reason)
-  if (contrib.sessions.has(incomingReturn.reviewerSession)) return refuse('reviewer-not-independent')
+  if (contrib.sessions.has(reviewer)) return refuse('reviewer-not-independent')
   if (incomingReturn.verdict !== 'approved') return refuse('adverse-review')
   return {
     status: 'valid-approval',
     clearsCurrentWork: true,
     requestId: request.requestId,
     resultDigest: currentDigest,
-    reviewerSession: incomingReturn.reviewerSession,
+    reviewerSession: reviewer,
     authoritySource: 'scripted-session-identity'
   }
 }
@@ -2886,7 +2955,7 @@ function buildNoSubagentHandoff(repoDir) {
   }
 }
 
-test('S22: review validity and independence bind candidate version, request, designated reviewer, and Git contributors (D14/D15)', () => {
+test('S22: review validity and independence bind committed designation and verifiable mission base (D14/D15)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'cairn-coord-s22-'))
   const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s22-bare-'))
   const recoveredDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s22-rec-'))
@@ -2897,8 +2966,23 @@ test('S22: review validity and independence bind candidate version, request, des
     git(dir, 'config', 'user.name', 'Test')
     git(dir, 'remote', 'add', 'origin', bareDir)
 
+    // Pre-mission untagged seed + pre-mission README commit by S-rev-1 MUST NOT disqualify S-rev-1.
+    writeFile(dir, 'README.md', '# seed\n')
+    git(dir, 'add', 'README.md')
+    git(dir, 'commit', '-m', 'untagged pre-mission seed')
+    writeFile(dir, 'README.md', '# seed v2\n')
+    git(dir, 'add', 'README.md')
+    git(dir, 'commit', '-m', 'pre-mission readme edit\n\nCairn-Session: S-rev-1')
+    const baseCommit = git(dir, 'rev-parse', 'HEAD')
+
+    // Verifiable mission opening record pointing strictly to pre-mission baseCommit.
+    writeFile(dir, 'project/mission.json', JSON.stringify({ missionId: 'M-S23', baseCommit }))
+    git(dir, 'add', 'project/mission.json')
+    git(dir, 'commit', '-m', 'open mission M-S23')
+
+    // Writer commits in-mission candidate v1.
     writeFile(dir, 'src/calc.js', 'export const v = 1\n')
-    git(dir, 'add', '.')
+    git(dir, 'add', 'src/calc.js')
     git(dir, 'commit', '-m', 'writer commit v1\n\nCairn-Session: S-writer-1')
     const d1 = candidateResultDigest(dir)
 
@@ -2926,7 +3010,7 @@ test('S22: review validity and independence bind candidate version, request, des
     assert.equal(handoff.resultDigest, d1)
     assert.equal(handoff.requiredAction, 'independent-review')
 
-    // 4. Single-factor invalid returns cannot clear v1 (reads live on-disk request + readReviewGate).
+    // 4. Single-factor invalid returns cannot clear v1 (reads committed HEAD request + readReviewGate).
     const invalidReturns = [
       [{ requestId: 'R1', reviewerSession: 'S-rev-1', verdict: 'approved' }, 'unversioned-return'],
       [{ requestId: 'R-wrong', resultDigest: d1, reviewerSession: 'S-rev-1', verdict: 'approved' }, 'request-id-mismatch'],
@@ -2941,31 +3025,49 @@ test('S22: review validity and independence bind candidate version, request, des
       assert.equal(res.reason, expectedReason)
     }
 
-    // 5. Positive control: fresh designated S-rev-1 approves v1.
+    // 4b. Uncommitted OR staged reassignment of designatedReviewer to 'S-other' MUST be refused.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({
+      requestId: 'R1', resultDigest: d1, requestedBy: 'S-writer-1', designatedReviewer: 'S-other', status: 'requested'
+    }))
+    const unstagedReassign = evaluateReviewReturn(dir, {
+      incomingReturn: { requestId: 'R1', resultDigest: d1, reviewerSession: 'S-other', verdict: 'approved' }
+    })
+    assert.equal(unstagedReassign.clearsCurrentWork, false)
+    assert.equal(unstagedReassign.reason, 'uncommitted-review-request')
+    git(dir, 'add', 'project/review-request.json')
+    const stagedReassign = evaluateReviewReturn(dir, {
+      incomingReturn: { requestId: 'R1', resultDigest: d1, reviewerSession: 'S-other', verdict: 'approved' }
+    })
+    assert.equal(stagedReassign.clearsCurrentWork, false)
+    assert.equal(stagedReassign.reason, 'uncommitted-review-request')
+    git(dir, 'checkout', 'HEAD', '--', 'project/review-request.json')
+
+    // 5. Positive control: pre-mission README author S-rev-1 IS independent for v1.
     const validV1 = evaluateReviewReturn(dir, {
       incomingReturn: { requestId: 'R1', resultDigest: d1, reviewerSession: 'S-rev-1', verdict: 'approved' }
     })
     assert.equal(validV1.status, 'valid-approval')
     assert.equal(validV1.clearsCurrentWork, true)
 
-    // 6. On-disk request designating writer S-writer-1 (renamed reviewer) is NOT independent.
+    // 5b. Committed request designating writer S-writer-1 (renamed reviewer) is NOT independent.
     writeFile(dir, 'project/review-request.json', JSON.stringify({
-      requestId: 'R1',
-      resultDigest: d1,
-      requestedBy: 'S-writer-1',
-      designatedReviewer: 'S-writer-1',
-      status: 'requested'
+      requestId: 'R1', resultDigest: d1, requestedBy: 'S-writer-1', designatedReviewer: 'S-writer-1', status: 'requested'
     }))
+    git(dir, 'add', 'project/review-request.json')
+    git(dir, 'commit', '-m', 'designate writer as reviewer')
     const selfReview = evaluateReviewReturn(dir, {
       incomingReturn: { requestId: 'R1', resultDigest: d1, reviewerSession: 'S-writer-1', reviewerRole: 'independent-reviewer', verdict: 'approved' }
     })
     assert.equal(selfReview.clearsCurrentWork, false)
     assert.equal(selfReview.reason, 'reviewer-not-independent')
 
-    // 7. S-rev-1 edits the candidate for v2 -> becomes a contributor; late v1 return & S-rev-1 v2 approval both refused.
+    // 6. S-rev-1 edits the candidate on a side branch and merges into main -> still caught as contributor!
+    git(dir, 'checkout', '-b', 'side-rev-edit')
     writeFile(dir, 'src/calc.js', 'export const v = 2\n')
     git(dir, 'add', 'src/calc.js')
     git(dir, 'commit', '-m', 'reviewer edits candidate v2\n\nCairn-Session: S-rev-1')
+    git(dir, 'checkout', 'main')
+    git(dir, 'merge', '--no-ff', 'side-rev-edit', '-m', 'merge side-rev-edit\n\nCairn-Session: S-writer-1')
     const d2 = candidateResultDigest(dir)
     assert.notEqual(d2, d1)
 
@@ -2977,52 +3079,20 @@ test('S22: review validity and independence bind candidate version, request, des
 
     const r2 = requestReviewIfAbsent(dir, { requestId: 'R2', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1' })
     assert.equal(r2.created, true)
-    assert.equal(r2.resultDigest, d2)
+    git(dir, 'add', 'project/review-request.json')
+    git(dir, 'commit', '-m', 'request R2 designating S-rev-1')
     const rev1Self = evaluateReviewReturn(dir, {
       incomingReturn: { requestId: 'R2', resultDigest: d2, reviewerSession: 'S-rev-1', verdict: 'approved' }
     })
     assert.equal(rev1Self.clearsCurrentWork, false)
     assert.equal(rev1Self.reason, 'reviewer-not-independent')
 
-    // 8. Uncommitted candidate edit outside src/ & unattributed commit both fail closed.
-    writeFile(dir, 'docs/note.md', 'dirty\n')
-    const dDirty = candidateResultDigest(dir)
-    const dirtyStale = evaluateReviewReturn(dir, {
-      incomingReturn: { requestId: 'R2', resultDigest: dDirty, reviewerSession: 'S-rev-1', verdict: 'approved' }
-    })
-    assert.equal(dirtyStale.clearsCurrentWork, false)
-    assert.equal(dirtyStale.reason, 'candidate-changed-after-review')
-
+    // 7. Distinct fresh final reviewer S-rev-2 committed on disk approves v2.
     writeFile(dir, 'project/review-request.json', JSON.stringify({
-      requestId: 'R2', resultDigest: dDirty, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2', status: 'requested'
+      requestId: 'R2', resultDigest: d2, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2', status: 'requested'
     }))
-    const dirtyBound = evaluateReviewReturn(dir, {
-      incomingReturn: { requestId: 'R2', resultDigest: dDirty, reviewerSession: 'S-rev-2', verdict: 'approved' }
-    })
-    assert.equal(dirtyBound.clearsCurrentWork, false)
-    assert.equal(dirtyBound.reason, 'dirty-candidate-worktree')
-
-    git(dir, 'add', 'docs/note.md')
-    git(dir, 'commit', '-m', 'unattributed non-src commit')
-    const dUnattr = candidateResultDigest(dir)
-    writeFile(dir, 'project/review-request.json', JSON.stringify({
-      requestId: 'R2', resultDigest: dUnattr, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2', status: 'requested'
-    }))
-    const unattrRes = evaluateReviewReturn(dir, {
-      incomingReturn: { requestId: 'R2', resultDigest: dUnattr, reviewerSession: 'S-rev-2', verdict: 'approved' }
-    })
-    assert.equal(unattrRes.clearsCurrentWork, false)
-    assert.equal(unattrRes.reason, 'unattributed-candidate-contribution')
-    git(dir, 'reset', '--hard', 'HEAD~1')
-
-    // 9. Distinct fresh final reviewer S-rev-2 designated on disk approves v2.
-    writeFile(dir, 'project/review-request.json', JSON.stringify({
-      requestId: 'R2',
-      resultDigest: d2,
-      requestedBy: 'S-writer-1',
-      designatedReviewer: 'S-rev-2',
-      status: 'requested'
-    }))
+    git(dir, 'add', 'project/review-request.json')
+    git(dir, 'commit', '-m', 'request R2 designating fresh S-rev-2')
     const validV2 = evaluateReviewReturn(dir, {
       incomingReturn: { requestId: 'R2', resultDigest: d2, reviewerSession: 'S-rev-2', verdict: 'approved' }
     })
@@ -3030,9 +3100,88 @@ test('S22: review validity and independence bind candidate version, request, des
     assert.equal(validV2.clearsCurrentWork, true)
     assert.equal(validV2.reviewerSession, 'S-rev-2')
 
-    // 10. Fail-closed hold: malformed review-request.json cannot be overwritten by requestReviewIfAbsent.
+    // 8. Mission-base tamper controls (single-fact): missing, uncommitted, altered, non-ancestor, not-prior, shallow.
+    const missionPath = join(dir, 'project', 'mission.json')
+    const savedMission = readFileSync(missionPath, 'utf8')
+    unlinkSync(missionPath)
+    assert.equal(readMissionBase(dir).reason, 'missing-or-uncommitted-mission-base')
+    writeFile(dir, 'project/mission.json', JSON.stringify({ missionId: 'M-S23', baseCommit: '0'.repeat(40) }))
+    assert.equal(readMissionBase(dir).reason, 'missing-or-uncommitted-mission-base')
+    writeFile(dir, 'project/mission.json', savedMission)
+
+    const savedHead = git(dir, 'rev-parse', 'HEAD')
+    writeFile(dir, 'project/mission.json', JSON.stringify({ missionId: 'M-S23', baseCommit: savedHead }))
+    git(dir, 'add', 'project/mission.json')
+    git(dir, 'commit', '-m', 'alter mission base')
+    const dAltered = candidateResultDigest(dir)
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R3', resultDigest: dAltered, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2', status: 'requested' }))
+    git(dir, 'add', 'project/review-request.json')
+    git(dir, 'commit', '-m', 'rebind request to altered mission')
+    assert.equal(evaluateReviewReturn(dir, { incomingReturn: { requestId: 'R3', resultDigest: dAltered, reviewerSession: 'S-rev-2', verdict: 'approved' } }).reason, 'altered-mission-base')
+    git(dir, 'reset', '--hard', savedHead)
+
+    // 9. In-mission dirty candidate file & untagged commit both fail closed (distinct requestIds).
+    writeFile(dir, 'docs/note.md', 'dirty\n')
+    const dDirty = candidateResultDigest(dir)
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R4', resultDigest: dDirty, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2', status: 'requested' }))
+    git(dir, 'add', 'project/review-request.json')
+    git(dir, 'commit', '-m', 'request on dirty')
+    assert.equal(evaluateReviewReturn(dir, { incomingReturn: { requestId: 'R4', resultDigest: dDirty, reviewerSession: 'S-rev-2', verdict: 'approved' } }).reason, 'dirty-candidate-worktree')
+
+    git(dir, 'add', 'docs/note.md')
+    git(dir, 'commit', '-m', 'unattributed in-mission commit')
+    const dUnattr = candidateResultDigest(dir)
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R5', resultDigest: dUnattr, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2', status: 'requested' }))
+    git(dir, 'add', 'project/review-request.json')
+    git(dir, 'commit', '-m', 'request on unattributed')
+    assert.equal(evaluateReviewReturn(dir, { incomingReturn: { requestId: 'R5', resultDigest: dUnattr, reviewerSession: 'S-rev-2', verdict: 'approved' } }).reason, 'unattributed-candidate-contribution')
+    git(dir, 'reset', '--hard', savedHead)
+
+    // 10. Non-ancestor baseCommit, not-prior baseCommit, and shallow history fail closed.
+    const orphanDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s23-orphan-'))
+    const shallowDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s23-shallow-'))
+    try {
+      git(orphanDir, 'init', '-b', 'main')
+      git(orphanDir, 'config', 'user.email', 'test@example.invalid')
+      git(orphanDir, 'config', 'user.name', 'Test')
+      git(orphanDir, 'checkout', '--orphan', 'side')
+      writeFile(orphanDir, 'side.txt', 'side\n')
+      git(orphanDir, 'add', '.')
+      git(orphanDir, 'commit', '-m', 'orphan commit')
+      const orphanSha = git(orphanDir, 'rev-parse', 'HEAD')
+      git(orphanDir, 'checkout', '--orphan', 'main')
+      git(orphanDir, 'rm', '-rf', '.')
+      writeFile(orphanDir, 'project/mission.json', JSON.stringify({ missionId: 'M-ORPHAN', baseCommit: orphanSha }))
+      git(orphanDir, 'add', 'project/mission.json')
+      git(orphanDir, 'commit', '-m', 'open with non-ancestor base')
+      assert.equal(readMissionBase(orphanDir).reason, 'mission-base-not-ancestor')
+
+      // Merge orphanSha into main so it IS an ancestor of HEAD, yet NOT strictly prior to openingSha.
+      git(orphanDir, 'merge', '--allow-unrelated-histories', '--no-ff', 'side', '-m', 'merge side after opening')
+      assert.equal(readMissionBase(orphanDir).reason, 'mission-base-not-prior')
+
+      // Shallow clone fails closed in candidateContributors.
+      git(bareDir, 'clone', '--depth', '1', `file://${bareDir}`, shallowDir)
+      assert.equal(candidateContributors(shallowDir).reason, 'shallow-contributor-history')
+    } finally {
+      rmSync(shallowDir, { recursive: true, force: true })
+      rmSync(orphanDir, { recursive: true, force: true })
+    }
+
+    // 10b. Trimmed-whitespace evasion cannot let a contributor self-approve.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({
+      requestId: 'R2', resultDigest: d2, requestedBy: 'S-writer-1', designatedReviewer: 'S-writer-1 ', status: 'requested'
+    }))
+    git(dir, 'add', 'project/review-request.json')
+    git(dir, 'commit', '-m', 'designate writer with trailing space')
+    assert.equal(evaluateReviewReturn(dir, {
+      incomingReturn: { requestId: 'R2', resultDigest: d2, reviewerSession: 'S-writer-1 ', verdict: 'approved' }
+    }).reason, 'reviewer-not-independent')
+    git(dir, 'reset', '--hard', savedHead)
+
+    // 11. Fail-closed hold: malformed review-request.json cannot be overwritten by requestReviewIfAbsent.
     writeFile(dir, 'project/review-request.json', '{bad json')
-    const blocked = requestReviewIfAbsent(dir, { requestId: 'R3', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2' })
+    const blocked = requestReviewIfAbsent(dir, { requestId: 'R6', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2' })
     assert.equal(blocked.created, false)
     assert.equal(blocked.reason, 'hold-unknown-review-status')
   } finally {

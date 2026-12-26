@@ -604,22 +604,28 @@ matching confirmation settles once; exhaustion blocks a newer version without
 substituting the older confirmed result; exact current-version lookup succeeds;
 and independent free work proceeds on `M2` (scripted identities/confirmations
 and simulated paid call distinct from live providers). Review validity and
-independence controls (`D14`/`D15`, `candidateContributors`,
+independence controls (`D14`/`D15`, `readMissionBase`, `candidateContributors`,
 `requestReviewIfAbsent`, `evaluateReviewReturn`, and `buildNoSubagentHandoff`)
 reuse `candidateResultDigest` and `readReviewGate` on real disposable Git
-history across the full non-metadata candidate surface (`REVIEW_METADATA_FILES`
-excluded) with `Cairn-Session:` commit trailers (never role labels), failing
-closed on dirty candidate files, unattributed commits, or `readReviewGate`
-holds: duplicate requests after fresh-clone recovery and fail-closed holds
-cannot overwrite `project/review-request.json`; `evaluateReviewReturn` reads
-live on-disk `project/review-request.json` and `readReviewGate` directly (no
-caller-supplied request); no-subagent handoff preserves
+history with `Cairn-Session:` commit trailers (never role labels):
+`evaluateReviewReturn` binds designation to committed
+`HEAD:project/review-request.json` (refusing uncommitted or staged
+reassignment) and reads `readReviewGate` directly; `candidateContributors`
+bounds inspection to `${baseCommit}..HEAD` from committed, single-revision
+`project/mission.json` (strictly predating mission opening) across the full
+non-metadata candidate surface (`REVIEW_METADATA_FILES` and
+`project/mission.json` excluded), including `--full-history` merges, so
+pre-mission untagged seeds or prior `README.md` edits do not disqualify a
+reviewer while missing/dirty/altered/non-ancestor/non-prior mission bases, shallow
+history, dirty candidate files, or in-mission unattributed commits fail
+closed. Duplicate requests after fresh-clone recovery and fail-closed holds
+cannot overwrite `project/review-request.json`; no-subagent handoff preserves
 `handoff-pending-review` with `reviewCompleted: false` and
 `authorizesWrites: false`; unversioned, wrong-`requestId`, stale/late,
 undesignated, and adverse returns cannot clear current work; a writer renamed
-reviewer is rejected as non-independent; a reviewer who edits the candidate
-enters Git's contributor history and is blocked from clearing the corrected
-version until a distinct fresh reviewer (`S-rev-2`) approves. Self-declared
+reviewer is rejected as non-independent; and a reviewer who edits the
+candidate (even on a merged side branch) enters Git's contributor history
+until a distinct fresh reviewer (`S-rev-2`) approves. Self-declared
 `Cairn-Session` trailers and scripted session strings do not cryptographically
 authenticate real actors or harnesses.
 All automated checks remain
