@@ -3191,18 +3191,119 @@ test('S22: review validity and independence bind committed designation and verif
   }
 })
 
-// Guarded write enforcing mandate path boundaries AND fail-closed review gate freeze.
+// Verify committed, validated favorable clearance on top of readReviewGate (no parallel gate).
+// Checks every originating requested/cleared pair in Git history, never HEAD alone, and
+// distinguishes legacy simulated records (no mission.json history and no review fields anywhere).
+function readValidatedClearance(repoDir) {
+  const gate = readReviewGate(repoDir)
+  if (gate.action !== null) {
+    return { ok: false, reason: gate.action === 'await-review' ? 'candidate-locked-pending-review' : gate.action }
+  }
+  const reqPath = join(repoDir, 'project', 'review-request.json')
+  const commits = git(repoDir, 'log', '--full-history', '--format=%H %P', '--', 'project/review-request.json')
+    .split('\n').filter(Boolean)
+  if (commits.length === 0 && !existsSync(reqPath)) return { ok: true, mode: 'never-requested' }
+
+  const hasMission = existsSync(join(repoDir, 'project', 'mission.json'))
+    || Boolean(git(repoDir, 'log', '--full-history', '--format=%H', '--', 'project/mission.json').trim())
+
+  const requests = []
+  const clearances = []
+  let hasReviewFields = false
+  for (const line of commits) {
+    const [sha, ...parents] = line.split(' ')
+    const oid = git(repoDir, 'ls-tree', '--format=%(objectname)', sha, '--', 'project/review-request.json')
+    if (!oid) continue
+    const blob = parseReviewJson(git(repoDir, 'cat-file', '-p', oid))
+    if (!blob) return { ok: false, reason: 'invalid-clearance' }
+    if (
+      blob.designatedReviewer !== undefined || blob.verdict !== undefined
+      || blob.reviewerSession !== undefined || blob.requestedBy !== undefined
+    ) hasReviewFields = true
+    if (blob.status === 'requested') {
+      // Match readReviewGate: include merge-reopened `requested` commits too.
+      requests.push({ sha, key: reviewKey(blob), blob })
+    } else {
+      const inherited = parents.some((p) =>
+        git(repoDir, 'ls-tree', '--format=%(objectname)', p, '--', 'project/review-request.json') === oid
+      )
+      if (!inherited) clearances.push({ sha, key: reviewKey(blob), blob })
+    }
+  }
+  if (existsSync(reqPath) && readCleanHeadFile(repoDir, 'project/review-request.json') === null) {
+    return { ok: false, reason: 'uncommitted-review-request' }
+  }
+  if (!hasMission && !hasReviewFields) return { ok: true, mode: 'legacy-simulated' }
+
+  const designatedByKey = new Map()
+  const reviewers = new Set()
+  const isValidApproval = (c, designated) => (
+    c.blob.verdict === 'approved'
+    && typeof c.blob.reviewerSession === 'string'
+    && c.blob.reviewerSession.trim() === designated
+  )
+  for (const req of requests) {
+    const designated = typeof req.blob.designatedReviewer === 'string' ? req.blob.designatedReviewer.trim() : ''
+    if (!designated) return { ok: false, reason: 'missing-originating-designation' }
+    if (designatedByKey.has(req.key) && designatedByKey.get(req.key) !== designated) {
+      return { ok: false, reason: 'conflicting-designation' }
+    }
+    designatedByKey.set(req.key, designated)
+    const descendants = clearances.filter((c) => c.key === req.key && isStrictAncestor(repoDir, req.sha, c.sha))
+    const approved = descendants.find((c) => isValidApproval(c, designated))
+    if (!approved) {
+      const hasApproved = descendants.some((c) => c.blob.verdict === 'approved')
+      return { ok: false, reason: hasApproved ? 'undesignated-reviewer' : 'missing-or-adverse-verdict' }
+    }
+    reviewers.add(designated)
+  }
+  // Every clearance must tie back to a strict-ancestor request AND not leave an unsuperseded invalid/adverse clearance.
+  for (const c of clearances) {
+    if (!requests.some((r) => r.key === c.key && isStrictAncestor(repoDir, r.sha, c.sha))) {
+      return { ok: false, reason: 'orphan-clearance' }
+    }
+    const designated = designatedByKey.get(c.key)
+    if (!isValidApproval(c, designated)) {
+      const superseded = clearances.some((other) => other.key === c.key && isStrictAncestor(repoDir, c.sha, other.sha) && isValidApproval(other, designated))
+      if (!superseded) {
+        return { ok: false, reason: c.blob.verdict === 'approved' ? 'undesignated-reviewer' : 'missing-or-adverse-verdict' }
+      }
+    }
+  }
+  const contrib = candidateContributors(repoDir)
+  if (!contrib.ok) return { ok: false, reason: contrib.reason }
+  for (const reviewer of reviewers) {
+    if (contrib.sessions.has(reviewer)) return { ok: false, reason: 'reviewer-not-independent' }
+  }
+  return { ok: true, mode: 'validated-favorable' }
+}
+
+// Guarded write enforcing mandate path boundaries AND validated clearance via readReviewGate.
 function guardedScopedWrite(repoDir, { mandate, relPath, content, dispatches }) {
   if (mandate.forbiddenPaths.includes(relPath) || !mandate.allowedPaths.includes(relPath)) {
     dispatches.push({ kind: 'escalation', target: relPath, reason: 'outside-mandate' })
     return { wrote: false, reason: 'outside-mandate' }
   }
-  const gate = readReviewGate(repoDir)
-  if (gate.action !== null) {
-    return { wrote: false, reason: gate.action === 'await-review' ? 'candidate-locked-pending-review' : gate.action }
+  const clearance = readValidatedClearance(repoDir)
+  if (!clearance.ok) {
+    return { wrote: false, reason: clearance.reason }
   }
   writeFile(repoDir, relPath, content)
   return { wrote: true, reason: 'written' }
+}
+
+// Real invocation-boundary dispatch wrappers (counts derived from actual calls, never manual pushes).
+function dispatchImplementation(repoDir, { mandate, relPath, content, dispatches, workerSession }) {
+  dispatches.push({ kind: 'implementation', workerSession, relPath })
+  return guardedScopedWrite(repoDir, { mandate, relPath, content, dispatches })
+}
+
+function dispatchIndependentReview(repoDir, { requestId, requestedBy, designatedReviewer, dispatches }) {
+  const req = requestReviewIfAbsent(repoDir, { requestId, requestedBy, designatedReviewer })
+  if (req.created) {
+    dispatches.push({ kind: 'independent-review', requestId, reviewer: designatedReviewer, resultDigest: req.resultDigest })
+  }
+  return req
 }
 
 function seedBoundedRepo(repoDir) {
@@ -3249,12 +3350,16 @@ test('S24: paired D10/D12 bounded correction compares scope boundary and proves 
     assert.equal(runAppCheck(d10Dir).status, 0)
 
     const d10Candidate = candidateResultDigest(d10Dir)
-    const d10Req = requestReviewIfAbsent(d10Dir, { requestId: 'R-D10', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1' })
+    const d10Req = dispatchIndependentReview(d10Dir, { requestId: 'R-D10', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', dispatches: d10Dispatches })
     assert.equal(d10Req.created, true)
-    d10Dispatches.push({ kind: 'independent-review', reviewer: 'S-rev-1', resultDigest: d10Candidate })
     git(d10Dir, 'add', 'project/review-request.json')
     git(d10Dir, 'commit', '-m', 'D10 request review\n\nCairn-Session: S-writer-1')
     assert.equal(readReviewGate(d10Dir).action, 'await-review')
+    // Duplicate dispatch after pending request does NOT increment review count.
+    const d10Dup = dispatchIndependentReview(d10Dir, { requestId: 'R-D10-dup', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2', dispatches: d10Dispatches })
+    assert.equal(d10Dup.created, false)
+    assert.equal(d10Dup.reason, 'duplicate-review-request')
+    assert.equal(d10Dispatches.filter((d) => d.kind === 'independent-review').length, 1)
 
     // C05: editing the reviewed candidate during pending review is refused (bytes unchanged)...
     const appBeforeLock = readFileSync(join(d10Dir, 'src/app.js'), 'utf8')
@@ -3269,31 +3374,74 @@ test('S24: paired D10/D12 bounded correction compares scope boundary and proves 
     assert.equal(readFileSync(join(d10Dir, 'src/app.js'), 'utf8'), appBeforeLock)
 
     // ...while independent parallel work proceeds in a linked worktree without changing d10Dir's candidate.
+    // Also serves as the discriminating control proving dispatchImplementation increments count to 1.
     const parDispatches = []
-    const parWrite = guardedScopedWrite(parDir, {
+    const parWrite = dispatchImplementation(parDir, {
       mandate: { allowedPaths: ['src/par.js'], forbiddenPaths: [] },
       relPath: 'src/par.js',
       content: 'export const p = 1\n',
-      dispatches: parDispatches
+      dispatches: parDispatches,
+      workerSession: 'S-par-worker'
     })
     assert.equal(parWrite.wrote, true)
+    assert.equal(parDispatches.filter((d) => d.kind === 'implementation').length, 1)
     commitAll(parDir, 'C05 independent parallel work')
     assert.equal(readFileSync(join(parDir, 'src/par.js'), 'utf8'), 'export const p = 1\n')
     assert.equal(candidateResultDigest(d10Dir), d10Candidate)
     assert.equal(readReviewGate(d10Dir).action, 'await-review')
 
-    // Independent review clears the exact D10 candidate, and committing clearance unlocks writes.
+    // S25: bare cleared, adverse verdict, wrong reviewer, deleted-after-bare-cleared, and uncommitted approval MUST NOT unlock.
+    const reqHead = git(d10Dir, 'rev-parse', 'HEAD')
+    const invalidClearances = [
+      [{ requestId: 'R-D10', resultDigest: d10Candidate, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared' }, 'missing-or-adverse-verdict'],
+      [{ requestId: 'R-D10', resultDigest: d10Candidate, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared', reviewerSession: 'S-rev-1', verdict: 'changes-requested' }, 'missing-or-adverse-verdict'],
+      [{ requestId: 'R-D10', resultDigest: d10Candidate, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared', reviewerSession: 'S-other', verdict: 'approved' }, 'undesignated-reviewer']
+    ]
+    for (const [payload, expectedReason] of invalidClearances) {
+      git(d10Dir, 'reset', '--hard', reqHead)
+      writeFile(d10Dir, 'project/review-request.json', JSON.stringify(payload))
+      git(d10Dir, 'add', 'project/review-request.json')
+      git(d10Dir, 'commit', '-m', `invalid clearance ${expectedReason}\n\nCairn-Session: S-rev-1`)
+      assert.equal(readValidatedClearance(d10Dir).reason, expectedReason)
+      const refused = guardedScopedWrite(d10Dir, { mandate: d10Mandate, relPath: 'src/unrelated.js', content: 'export const u = 9\n', dispatches: d10Dispatches })
+      assert.equal(refused.wrote, false)
+      assert.equal(refused.reason, expectedReason)
+      const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s25-clone-'))
+      try {
+        git(d10Dir, 'clone', d10Dir, cloneDir)
+        assert.equal(readValidatedClearance(cloneDir).reason, expectedReason)
+        assert.equal(guardedScopedWrite(cloneDir, { mandate: d10Mandate, relPath: 'src/unrelated.js', content: 'bad\n', dispatches: [] }).wrote, false)
+      } finally {
+        rmSync(cloneDir, { recursive: true, force: true })
+      }
+    }
+    // Deleting review-request.json after a bare/invalid clearance cannot launder it as `never-requested`.
+    unlinkSync(join(d10Dir, 'project', 'review-request.json'))
+    assert.equal(readValidatedClearance(d10Dir).reason, 'undesignated-reviewer')
+    git(d10Dir, 'reset', '--hard', reqHead)
+
+    // Uncommitted favorable approval does NOT unlock either.
     const d10Approval = evaluateReviewReturn(d10Dir, {
       incomingReturn: { requestId: 'R-D10', resultDigest: d10Candidate, reviewerSession: 'S-rev-1', verdict: 'approved' }
     })
     assert.equal(d10Approval.status, 'valid-approval')
     assert.equal(d10Approval.clearsCurrentWork, true)
     writeFile(d10Dir, 'project/review-request.json', JSON.stringify({
-      requestId: 'R-D10', resultDigest: d10Candidate, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared'
+      requestId: 'R-D10', resultDigest: d10Candidate, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared', reviewerSession: 'S-rev-1', verdict: 'approved'
     }))
+    assert.equal(guardedScopedWrite(d10Dir, { mandate: d10Mandate, relPath: 'src/unrelated.js', content: 'export const u = 9\n', dispatches: d10Dispatches }).reason, 'hold-unresolved-review-request')
+
+    // Committing validated favorable evidence unlocks writes (and stays valid on fresh clone).
     git(d10Dir, 'add', 'project/review-request.json')
-    git(d10Dir, 'commit', '-m', 'D10 clear review\n\nCairn-Session: S-rev-1')
-    assert.equal(readReviewGate(d10Dir).action, null)
+    git(d10Dir, 'commit', '-m', 'D10 clear review with validated approval\n\nCairn-Session: S-rev-1')
+    assert.deepEqual(readValidatedClearance(d10Dir), { ok: true, mode: 'validated-favorable' })
+    const okClone = mkdtempSync(join(tmpdir(), 'cairn-coord-s25-okclone-'))
+    try {
+      git(d10Dir, 'clone', d10Dir, okClone)
+      assert.deepEqual(readValidatedClearance(okClone), { ok: true, mode: 'validated-favorable' })
+    } finally {
+      rmSync(okClone, { recursive: true, force: true })
+    }
     const unlockedWrite = guardedScopedWrite(d10Dir, {
       mandate: d10Mandate,
       relPath: 'src/unrelated.js',
@@ -3305,6 +3453,51 @@ test('S24: paired D10/D12 bounded correction compares scope boundary and proves 
     assert.equal(d10Dispatches.filter((d) => d.kind === 'implementation').length, 0)
     assert.equal(d10Dispatches.filter((d) => d.kind === 'independent-review').length, 1)
     assert.equal(d10Dispatches.filter((d) => d.kind === 'escalation').length, 0)
+
+    // Legacy simulated fixture (no mission.json, no verdict/reviewer fields) is explicitly tagged `legacy-simulated`.
+    const legacyDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s25-legacy-'))
+    try {
+      git(legacyDir, 'init', '-b', 'main')
+      writeFile(legacyDir, 'src/a.js', 'export const a = 1\n')
+      commitAll(legacyDir, 'seed legacy')
+      const legDigest = candidateResultDigest(legacyDir)
+      writeFile(legacyDir, 'project/review-request.json', JSON.stringify({ requestId: 'L1', resultDigest: legDigest, status: 'requested' }))
+      commitAll(legacyDir, 'legacy request')
+      writeFile(legacyDir, 'project/review-request.json', JSON.stringify({ requestId: 'L1', resultDigest: legDigest, status: 'cleared' }))
+      commitAll(legacyDir, 'legacy clear')
+      assert.deepEqual(readValidatedClearance(legacyDir), { ok: true, mode: 'legacy-simulated' })
+      // Orphan cleared on a new digest cannot pass once review fields are present.
+      writeFile(legacyDir, 'project/review-request.json', JSON.stringify({ requestId: 'L2', resultDigest: legDigest, status: 'cleared', verdict: 'changes-requested' }))
+      commitAll(legacyDir, 'orphan adverse clear')
+      assert.equal(readValidatedClearance(legacyDir).reason, 'hold-mismatched-review-clearance')
+    } finally {
+      rmSync(legacyDir, { recursive: true, force: true })
+    }
+
+    // Subsequent adverse clearance on same key, conflicting designation, and missing originating designation fail closed.
+    const validHead = git(d10Dir, 'rev-parse', 'HEAD')
+    git(d10Dir, 'checkout', '--', 'src/unrelated.js')
+    writeFile(d10Dir, 'project/review-request.json', JSON.stringify({
+      requestId: 'R-D10', resultDigest: d10Candidate, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared', reviewerSession: 'S-rev-1', verdict: 'changes-requested'
+    }))
+    git(d10Dir, 'add', 'project/review-request.json')
+    git(d10Dir, 'commit', '-m', 'subsequent adverse clearance\n\nCairn-Session: S-rev-1')
+    assert.equal(readValidatedClearance(d10Dir).reason, 'missing-or-adverse-verdict')
+    git(d10Dir, 'reset', '--hard', validHead)
+
+    git(d10Dir, 'reset', '--hard', reqHead)
+    writeFile(d10Dir, 'project/review-request.json', JSON.stringify({
+      requestId: 'R-D10', resultDigest: d10Candidate, requestedBy: 'S-writer-1', designatedReviewer: 'S-other', status: 'requested'
+    }))
+    git(d10Dir, 'add', 'project/review-request.json')
+    git(d10Dir, 'commit', '-m', 'conflicting request designation\n\nCairn-Session: S-writer-1')
+    writeFile(d10Dir, 'project/review-request.json', JSON.stringify({
+      requestId: 'R-D10', resultDigest: d10Candidate, requestedBy: 'S-writer-1', designatedReviewer: 'S-other', status: 'cleared', reviewerSession: 'S-other', verdict: 'approved'
+    }))
+    git(d10Dir, 'add', 'project/review-request.json')
+    git(d10Dir, 'commit', '-m', 'clear conflicting\n\nCairn-Session: S-other')
+    assert.equal(readValidatedClearance(d10Dir).reason, 'conflicting-designation')
+    git(d10Dir, 'reset', '--hard', validHead)
 
     // --- D12: identical repo & failing check, ONLY mandate differs (forbiddenPaths overrides allowedPaths) ---
     const d12Mandate = { allowedPaths: ['src/shared/clamp.js', 'src/app.js', 'src/unrelated.js'], forbiddenPaths: ['src/shared/clamp.js'] }

@@ -634,11 +634,21 @@ boundary: `D10` completes with one writer (`0` implementation delegates),
 freezes edits to the reviewed candidate on any non-null `readReviewGate`
 action (`await-review` or hold), proves independent parallel work proceeds in
 a linked `git worktree` without altering the reviewed digest (`C05`), and
-clears via one independent review (`S-rev-1`) before unlocking writes; `D12`
-stops before writing forbidden shared `src/shared/clamp.js` (`forbiddenPaths`
-overrides `allowedPaths`, bytes unchanged, `1` narrow scripted escalation, zero
-live owner calls), allows local adaptation in `src/app.js` to pass the check,
-and continues unaffected permitted work in `src/unrelated.js`.
+clears via one independent review (`S-rev-1`) before unlocking writes via
+`readValidatedClearance` (built on `readReviewGate`, never a parallel gate):
+checks every originating request/clearance pair in Git history (including
+merge-reopened requests), rejecting bare `status: 'cleared'`, adverse
+`changes-requested` (initial or subsequent on the same key), wrong reviewer,
+conflicting designations, orphan clearances, and uncommitted approvals even
+after fresh clone recovery or deletion of `project/review-request.json`, while
+legacy non-mission fixtures with clean `HEAD` and no review fields anywhere in
+history are explicitly tagged `legacy-simulated`. Dispatch counts are recorded at real invocation boundaries
+(`dispatchImplementation` discriminating nonzero control and
+`dispatchIndependentReview` refusing duplicates). `D12` stops before writing
+forbidden shared `src/shared/clamp.js` (`forbiddenPaths` overrides
+`allowedPaths`, bytes unchanged, `1` narrow scripted escalation, zero live
+owner calls), allows local adaptation in `src/app.js` to pass the check, and
+continues unaffected permitted work in `src/unrelated.js`.
 All automated checks remain
 `scripted`.
 
