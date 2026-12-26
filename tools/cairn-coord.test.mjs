@@ -330,13 +330,25 @@ const REVIEW_METADATA_FILES = new Set([
  * review/index metadata so metadata-only commits cannot invalidate a pending
  * review bound to the tested result.
  */
-function candidateResultDigest(repoDir) {
-  const files = git(repoDir, 'ls-files', '--cached', '--others', '--exclude-standard')
+function candidateResultDigest(repoDir, ref = null) {
+  const files = (ref
+    ? git(repoDir, 'ls-tree', '-r', '--name-only', ref)
+    : git(repoDir, 'ls-files', '--cached', '--others', '--exclude-standard'))
     .split('\n')
     .filter((f) => f && !REVIEW_METADATA_FILES.has(f))
     .sort()
   const hash = createHash('sha256')
   for (const rel of files) {
+    if (ref) {
+      const shown = spawnSync('git', ['show', `${ref}:${rel}`], { cwd: repoDir, maxBuffer: 50 * 1024 * 1024 })
+      if (shown.status === 0) {
+        hash.update(`1:${rel}\0${shown.stdout.length}\0`)
+        hash.update(shown.stdout)
+      } else {
+        hash.update(`0:${rel}\0`)
+      }
+      continue
+    }
     const abs = join(repoDir, rel)
     if (existsSync(abs)) {
       const buf = readFileSync(abs)
@@ -2899,24 +2911,31 @@ function readMissionBase(repoDir) {
   return { ok: true, baseCommit: parsed.baseCommit, openingSha }
 }
 
-// Collect scripted Cairn-Session identities from actual Git commits in baseCommit..HEAD
+// Collect scripted Cairn-Session identities from actual Git commits in baseCommit..targetRef
 // across the full non-metadata candidate surface. Pre-mission seed commits are excluded;
-// in-mission dirty files, shallow history, missing/altered mission base, or untagged commits fail closed.
-function candidateContributors(repoDir) {
+// in-mission dirty files (at HEAD), shallow history, missing/altered mission base, or untagged commits fail closed.
+function candidateContributors(repoDir, targetRef = 'HEAD') {
   if (git(repoDir, 'rev-parse', '--is-shallow-repository') === 'true') {
     return { ok: false, reason: 'shallow-contributor-history', sessions: new Set() }
   }
   const missionBase = readMissionBase(repoDir)
   if (!missionBase.ok) return { ok: false, reason: missionBase.reason, sessions: new Set() }
   const excludes = [...REVIEW_METADATA_FILES, 'project/mission.json'].map((f) => `:(exclude)${f}`)
-  const dirty = git(repoDir, 'status', '--porcelain', '--', '.', ...excludes)
-  if (dirty) return { ok: false, reason: 'dirty-candidate-worktree', sessions: new Set() }
+  if (targetRef === 'HEAD') {
+    const dirty = git(repoDir, 'status', '--porcelain', '--', '.', ...excludes)
+    if (dirty) return { ok: false, reason: 'dirty-candidate-worktree', sessions: new Set() }
+  } else {
+    const resolved = git(repoDir, 'rev-parse', targetRef)
+    if (resolved !== missionBase.baseCommit && !isStrictAncestor(repoDir, missionBase.baseCommit, resolved)) {
+      return { ok: false, reason: 'mission-base-not-ancestor', sessions: new Set() }
+    }
+  }
   const out = git(
     repoDir,
     'log',
     '--full-history',
     '--format=%H%x00%(trailers:key=Cairn-Session,valueonly,separator=%x1f)',
-    `${missionBase.baseCommit}..HEAD`,
+    `${missionBase.baseCommit}..${targetRef}`,
     '--',
     '.',
     ...excludes
@@ -2931,7 +2950,7 @@ function candidateContributors(repoDir) {
   return { ok: true, reason: null, sessions }
 }
 
-function requestReviewIfAbsent(repoDir, { requestId, requestedBy, designatedReviewer }) {
+function requestReviewIfAbsent(repoDir, { requestId, requestedBy, designatedReviewer, supersedes = null }) {
   const gate = readReviewGate(repoDir)
   if (gate.action === 'await-review') {
     return { created: false, reason: 'duplicate-review-request', resultDigest: gate.resultDigest }
@@ -2940,13 +2959,18 @@ function requestReviewIfAbsent(repoDir, { requestId, requestedBy, designatedRevi
     return { created: false, reason: gate.action, resultDigest: gate.resultDigest }
   }
   const resultDigest = candidateResultDigest(repoDir)
-  writeFile(repoDir, 'project/review-request.json', JSON.stringify({
+  if (gate.action === null && gate.clearanceSource !== 'none') {
+    return { created: false, reason: 'duplicate-review-request', resultDigest }
+  }
+  const payload = {
     requestId,
     resultDigest,
     requestedBy,
     designatedReviewer,
     status: 'requested'
-  }))
+  }
+  if (supersedes) payload.supersedes = supersedes
+  writeFile(repoDir, 'project/review-request.json', JSON.stringify(payload))
   return { created: true, requestId, resultDigest }
 }
 
@@ -3249,9 +3273,10 @@ test('S22: review validity and independence bind committed designation and verif
 // Verify committed, validated favorable clearance on top of readReviewGate (no parallel gate).
 // Checks every originating requested/cleared pair in Git history, never HEAD alone, and
 // distinguishes legacy simulated records (no mission.json history and no review fields anywhere).
-function readValidatedClearance(repoDir) {
+function readValidatedClearance(repoDir, { allowDirtyCorrection = false } = {}) {
   const gate = readReviewGate(repoDir)
-  if (gate.action !== null) {
+  const allowMultiFileCheck = allowDirtyCorrection && gate.action === 'candidate-changed-after-review'
+  if (gate.action !== null && !allowMultiFileCheck) {
     return { ok: false, reason: gate.action, clearanceSource: null, proof: null, resultDigest: gate.resultDigest }
   }
   const resultDigest = candidateResultDigest(repoDir)
@@ -3294,11 +3319,18 @@ function readValidatedClearance(repoDir) {
   if (!hasMission && !hasReviewFields) return pass('legacy-simulated')
 
   const designatedByKey = new Map()
-  const reviewers = new Set()
+  const approvalCheckpoints = []
   const isValidApproval = (c, designated) => (
     c.blob.verdict === 'approved'
     && typeof c.blob.reviewerSession === 'string'
     && c.blob.reviewerSession.trim() === designated
+  )
+  const isValidAdverse = (c, designated) => (
+    c.blob.verdict === 'changes-requested'
+    && typeof c.blob.reviewerSession === 'string'
+    && c.blob.reviewerSession.trim() === designated
+    && typeof c.blob.findingId === 'string'
+    && c.blob.findingId.trim().length > 0
   )
   for (const req of requests) {
     const designated = typeof req.blob.designatedReviewer === 'string' ? req.blob.designatedReviewer.trim() : ''
@@ -3307,13 +3339,83 @@ function readValidatedClearance(repoDir) {
       return fail('conflicting-designation')
     }
     designatedByKey.set(req.key, designated)
-    const descendants = clearances.filter((c) => c.key === req.key && isStrictAncestor(repoDir, req.sha, c.sha))
-    const approved = descendants.find((c) => isValidApproval(c, designated))
-    if (!approved) {
-      const hasApproved = descendants.some((c) => c.blob.verdict === 'approved')
-      return fail(hasApproved ? 'undesignated-reviewer' : 'missing-or-adverse-verdict')
+  }
+  const isExplicitlySuperseded = (adverseClr, designated, seenShas = new Set(), seenDigests = new Set(), seenReviewers = new Set()) => {
+    if (seenShas.has(adverseClr.sha) || !isValidAdverse(adverseClr, designated)) return false
+    if (adverseClr.blob.resultDigest === resultDigest) return false
+    const nextSeenShas = new Set(seenShas).add(adverseClr.sha)
+    const nextSeenDigests = new Set(seenDigests).add(adverseClr.blob.resultDigest)
+    const nextSeenReviewers = new Set(seenReviewers).add(designated)
+    const advFinding = adverseClr.blob.findingId.trim()
+    return requests.some((nextReq) => {
+      const sup = nextReq.blob.supersedes
+      if (!sup || typeof sup !== 'object') return false
+      if (sup.requestId !== adverseClr.blob.requestId) return false
+      if (sup.resultDigest !== adverseClr.blob.resultDigest) return false
+      if (typeof sup.findingId !== 'string' || sup.findingId.trim() !== advFinding) return false
+      if (nextSeenDigests.has(nextReq.blob.resultDigest)) return false
+      if (!isStrictAncestor(repoDir, adverseClr.sha, nextReq.sha)) return false
+      const nextDesignated = designatedByKey.get(nextReq.key)
+      if (!nextDesignated || nextSeenReviewers.has(nextDesignated)) return false
+      const nextDescendants = clearances.filter((c) => c.key === nextReq.key && isStrictAncestor(repoDir, nextReq.sha, c.sha))
+      const nextAdverse = nextDescendants.filter((c) => isValidAdverse(c, nextDesignated))
+      if (nextAdverse.length > 0) {
+        return nextAdverse.every((c) => isExplicitlySuperseded(c, nextDesignated, nextSeenShas, nextSeenDigests, nextSeenReviewers))
+      }
+      return nextDescendants.some((c) => isValidApproval(c, nextDesignated))
+    })
+  }
+  const findAdverseCorrection = () => {
+    const headClrSha = git(repoDir, 'log', '-n', '1', '--format=%H', '--', 'project/review-request.json').trim()
+    if (!headClrSha) return null
+    const headClr = clearances.find((c) => c.sha === headClrSha)
+    if (!headClr) return null
+    if (!allowMultiFileCheck && headClr.blob.resultDigest !== resultDigest) return null
+    if (allowMultiFileCheck) {
+      if (headClr.blob.resultDigest !== candidateResultDigest(repoDir, 'HEAD')) return null
+      const excludes = [...REVIEW_METADATA_FILES, 'project/mission.json'].map((f) => `:(exclude)${f}`)
+      if (git(repoDir, 'log', '-n', '1', '--format=%H', `${headClr.sha}..HEAD`, '--', '.', ...excludes).trim()) return null
     }
-    reviewers.add(designated)
+    const designated = designatedByKey.get(headClr.key)
+    if (!designated || !isValidAdverse(headClr, designated)) return null
+    if (!requests.some((r) => r.key === headClr.key && isStrictAncestor(repoDir, r.sha, headClr.sha))) return null
+    if (!allowMultiFileCheck && !candidateContributors(repoDir, 'HEAD').ok) return null
+    const versionContrib = candidateContributors(repoDir, headClr.sha)
+    if (!versionContrib.ok || versionContrib.sessions.has(designated)) return null
+    return {
+      requestId: headClr.blob.requestId,
+      resultDigest: headClr.blob.resultDigest,
+      findingId: headClr.blob.findingId.trim(),
+      reviewerSession: designated,
+      sha: headClr.sha
+    }
+  }
+  const failAdverse = () => {
+    const base = fail('missing-or-adverse-verdict')
+    const adverseCorrection = findAdverseCorrection()
+    return adverseCorrection ? { ...base, adverseCorrection } : base
+  }
+  if (allowMultiFileCheck) {
+    const adverseCorrection = findAdverseCorrection()
+    return adverseCorrection
+      ? { ok: false, reason: 'candidate-changed-after-review', clearanceSource: null, proof: null, resultDigest, adverseCorrection }
+      : { ok: false, reason: 'candidate-changed-after-review', clearanceSource: null, proof: null, resultDigest }
+  }
+  for (const req of requests) {
+    const designated = designatedByKey.get(req.key)
+    const descendants = clearances.filter((c) => c.key === req.key && isStrictAncestor(repoDir, req.sha, c.sha))
+    const adverseDescendants = descendants.filter((c) => isValidAdverse(c, designated))
+    if (adverseDescendants.length > 0) {
+      if (adverseDescendants.every((c) => isExplicitlySuperseded(c, designated))) continue
+      return failAdverse()
+    }
+    const approved = descendants.find((c) => isValidApproval(c, designated))
+    if (approved) {
+      approvalCheckpoints.push({ reviewer: designated, sha: approved.sha })
+      continue
+    }
+    const hasApproved = descendants.some((c) => c.blob.verdict === 'approved')
+    return hasApproved ? fail('undesignated-reviewer') : failAdverse()
   }
   // Every clearance must tie back to a strict-ancestor request AND not leave an unsuperseded invalid/adverse clearance.
   for (const c of clearances) {
@@ -3322,28 +3424,50 @@ function readValidatedClearance(repoDir) {
     }
     const designated = designatedByKey.get(c.key)
     if (!isValidApproval(c, designated)) {
-      const superseded = clearances.some((other) => other.key === c.key && isStrictAncestor(repoDir, c.sha, other.sha) && isValidApproval(other, designated))
+      const superseded = isValidAdverse(c, designated)
+        ? isExplicitlySuperseded(c, designated)
+        : clearances.some((other) => other.key === c.key && isStrictAncestor(repoDir, c.sha, other.sha) && isValidApproval(other, designated))
       if (!superseded) {
-        return fail(c.blob.verdict === 'approved' ? 'undesignated-reviewer' : 'missing-or-adverse-verdict')
+        return c.blob.verdict === 'approved' ? fail('undesignated-reviewer') : failAdverse()
       }
     }
   }
-  const contrib = candidateContributors(repoDir)
+  const contrib = candidateContributors(repoDir, 'HEAD')
   if (!contrib.ok) return fail(contrib.reason)
-  for (const reviewer of reviewers) {
-    if (contrib.sessions.has(reviewer)) return fail('reviewer-not-independent')
+  for (const { reviewer, sha } of approvalCheckpoints) {
+    const versionContrib = candidateContributors(repoDir, sha)
+    if (!versionContrib.ok) return fail(versionContrib.reason)
+    if (versionContrib.sessions.has(reviewer)) return fail('reviewer-not-independent')
   }
   return pass('validated-favorable')
 }
 
 // Guarded write enforcing mandate path boundaries AND validated clearance via readReviewGate.
-function guardedScopedWrite(repoDir, { mandate, relPath, content, dispatches }) {
+// Only a valid, independent, committed adverse verdict allows bounded corrective writes tied to exact
+// requestId + resultDigest + findingId within the existing mandate.
+function guardedScopedWrite(repoDir, { mandate, relPath, content, dispatches, correctionFor = null }) {
   if (mandate.forbiddenPaths.includes(relPath) || !mandate.allowedPaths.includes(relPath)) {
     dispatches.push({ kind: 'escalation', target: relPath, reason: 'outside-mandate' })
     return { wrote: false, reason: 'outside-mandate' }
   }
-  const clearance = readValidatedClearance(repoDir)
+  const clearance = readValidatedClearance(repoDir, { allowDirtyCorrection: Boolean(correctionFor) })
   if (!clearance.ok) {
+    const adv = clearance.adverseCorrection
+    if (
+      correctionFor && typeof correctionFor === 'object'
+      && adv
+      && correctionFor.requestId === adv.requestId
+      && correctionFor.resultDigest === adv.resultDigest
+      && typeof correctionFor.findingId === 'string'
+      && correctionFor.findingId.trim() === adv.findingId
+    ) {
+      writeFile(repoDir, relPath, content)
+      return {
+        wrote: true,
+        reason: 'written-corrective',
+        correctionOf: { requestId: adv.requestId, resultDigest: adv.resultDigest, findingId: adv.findingId }
+      }
+    }
     return { wrote: false, reason: clearance.reason === 'await-review' ? 'candidate-locked-pending-review' : clearance.reason }
   }
   writeFile(repoDir, relPath, content)
@@ -3752,6 +3876,332 @@ test('S26: authorizeAction, verifyHandoff, and guardedScopedWrite share one vali
       assert.equal(readFileSync(join(dir, 'src/item.js'), 'utf8'), 'export const item = 2\n')
     } finally {
       rmSync(cloneDir, { recursive: true, force: true })
+      rmSync(bareDir, { recursive: true, force: true })
+    }
+  })
+})
+
+test('S30: bounded adverse correction and historical independence in append-only Git', () => {
+  const initMissionRepo = (dir, bareDir, missionId) => {
+    git(bareDir, 'init', '--bare', '-b', 'main')
+    git(dir, 'remote', 'add', 'origin', bareDir)
+    const baseCommit = git(dir, 'rev-parse', 'HEAD')
+    writeFile(dir, 'project/mission.json', JSON.stringify({ missionId, baseCommit }))
+    writeFile(dir, 'project/mandate.json', JSON.stringify({ scope: DEFAULT_PROJECT_SCOPE, allowsProductEdits: true, allowsDocEdits: true }))
+    writeFile(dir, 'src/item.js', 'export const item = 1\n')
+    writeFile(dir, 'src/shared/clamp.js', 'export const clamp = (x) => x\n')
+    writeFile(dir, 'docs/guide.md', '# guide\n')
+    git(dir, 'add', '.')
+    git(dir, 'commit', '-m', `seed ${missionId}\n\nCairn-Session: S-writer-1`)
+    git(dir, 'push', '-u', 'origin', 'main')
+    return {
+      mandate: { allowedPaths: ['src/item.js', 'docs/guide.md'], forbiddenPaths: ['src/shared/clamp.js'] },
+      d1: candidateResultDigest(dir)
+    }
+  }
+
+  // A. Positive append-only lifecycle: R1/d1 adverse -> bounded corrective write -> v2/d2 -> explicit supersedes R2/d2 approved by fresh S-rev-2.
+  withDisposableRepo(({ dir }) => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s30-bare-'))
+    const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s30-clone-'))
+    try {
+      const { mandate, d1 } = initMissionRepo(dir, bareDir, 'M-S30-A')
+
+      // R1/d1 requested and pushed.
+      assert.equal(requestReviewIfAbsent(dir, { requestId: 'R1', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1' }).created, true)
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'request R1\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+
+      // Valid committed adverse verdict with exact findingId, pushed append-only.
+      writeFile(dir, 'project/review-request.json', JSON.stringify({
+        requestId: 'R1', resultDigest: d1, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared', reviewerSession: 'S-rev-1', verdict: 'changes-requested', findingId: 'F-1'
+      }))
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'adverse R1\n\nCairn-Session: S-rev-1')
+      const adverseSha = git(dir, 'rev-parse', 'HEAD')
+      git(dir, 'push', 'origin', 'main')
+
+      // General resume, handoff, duplicate request, missing/mismatched correctionFor, and out-of-mandate edits ALL fail.
+      assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'missing-or-adverse-verdict')
+      assert.equal(authorizeAction(dir, { request: 'Doc.', interpretation: { intent: 'guide-correction' } }).action, 'missing-or-adverse-verdict')
+      const holdHandoff = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
+      assert.equal(holdHandoff.status, 'shared-hold')
+      assert.equal(holdHandoff.authorizesResumption, false)
+      assert.equal(holdHandoff.authorizesHandoff, false)
+      assert.equal(holdHandoff.authorizesWrites, false)
+      assert.equal(requestReviewIfAbsent(dir, { requestId: 'R-dup', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2' }).reason, 'duplicate-review-request')
+      assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/item.js', content: 'bad\n', dispatches: [] }).reason, 'missing-or-adverse-verdict')
+      assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/item.js', content: 'bad\n', dispatches: [], correctionFor: { requestId: 'R9', resultDigest: d1, findingId: 'F-1' } }).reason, 'missing-or-adverse-verdict')
+      assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/item.js', content: 'bad\n', dispatches: [], correctionFor: { requestId: 'R1', resultDigest: 'stale', findingId: 'F-1' } }).reason, 'missing-or-adverse-verdict')
+      assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/item.js', content: 'bad\n', dispatches: [], correctionFor: { requestId: 'R1', resultDigest: d1, findingId: 'F-other' } }).reason, 'missing-or-adverse-verdict')
+      const escalations = []
+      assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/shared/clamp.js', content: 'bad\n', dispatches: escalations, correctionFor: { requestId: 'R1', resultDigest: d1, findingId: 'F-1' } }).reason, 'outside-mandate')
+      assert.equal(escalations.length, 1)
+
+      // Fresh clone reproduces identical hold.
+      git(bareDir, 'clone', '--single-branch', '--branch', 'main', bareDir, cloneDir)
+      assert.equal(authorizeAction(cloneDir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'missing-or-adverse-verdict')
+      assert.equal(guardedScopedWrite(cloneDir, { mandate, relPath: 'src/item.js', content: 'bad\n', dispatches: [] }).reason, 'missing-or-adverse-verdict')
+
+      // Bounded multi-file corrective writes inside existing mandate succeed with exact correctionFor.
+      const corr = guardedScopedWrite(dir, {
+        mandate,
+        relPath: 'src/item.js',
+        content: 'export const item = 2\n',
+        dispatches: [],
+        correctionFor: { requestId: 'R1', resultDigest: d1, findingId: 'F-1' }
+      })
+      assert.equal(corr.wrote, true)
+      assert.equal(corr.reason, 'written-corrective')
+      assert.deepEqual(corr.correctionOf, { requestId: 'R1', resultDigest: d1, findingId: 'F-1' })
+      const corrDoc = guardedScopedWrite(dir, {
+        mandate,
+        relPath: 'docs/guide.md',
+        content: '# guide v2\n',
+        dispatches: [],
+        correctionFor: { requestId: 'R1', resultDigest: d1, findingId: 'F-1' }
+      })
+      assert.equal(corrDoc.wrote, true)
+      assert.equal(corrDoc.reason, 'written-corrective')
+
+      // Commit v2 and confirm post-commit corrective lock re-engages before R2 is requested.
+      git(dir, 'add', 'src/item.js', 'docs/guide.md')
+      git(dir, 'commit', '-m', 'fix F-1\n\nCairn-Session: S-writer-1')
+      const d2 = candidateResultDigest(dir)
+      assert.notEqual(d2, d1)
+      assert.equal(guardedScopedWrite(dir, {
+        mandate,
+        relPath: 'src/item.js',
+        content: 'export const item = 3\n',
+        dispatches: [],
+        correctionFor: { requestId: 'R1', resultDigest: d1, findingId: 'F-1' }
+      }).wrote, false)
+      assert.equal(requestReviewIfAbsent(dir, {
+        requestId: 'R2',
+        requestedBy: 'S-writer-1',
+        designatedReviewer: 'S-rev-2',
+        supersedes: { requestId: 'R1', resultDigest: d1, findingId: 'F-1' }
+      }).created, true)
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'request R2\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+
+      // Valid independent approval of R2/d2 by fresh S-rev-2, pushed append-only (no reset/force).
+      writeFile(dir, 'project/review-request.json', JSON.stringify({
+        requestId: 'R2', resultDigest: d2, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2', status: 'cleared', reviewerSession: 'S-rev-2', verdict: 'approved',
+        supersedes: { requestId: 'R1', resultDigest: d1, findingId: 'F-1' }
+      }))
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'approve R2\n\nCairn-Session: S-rev-2')
+      git(dir, 'push', 'origin', 'main')
+
+      // Old adverse verdict blob is preserved verbatim in Git history.
+      const preserved = JSON.parse(git(dir, 'show', `${adverseSha}:project/review-request.json`))
+      assert.equal(preserved.verdict, 'changes-requested')
+      assert.equal(preserved.findingId, 'F-1')
+
+      // Local AND fresh clone both clear with validated-favorable & verified-shared.
+      const prodOk = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+      assert.equal(prodOk.authorizesProductEdits, true)
+      assert.equal(prodOk.clearanceMode, 'validated-favorable')
+      const handoffOk = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
+      assert.equal(handoffOk.status, 'verified-shared')
+      assert.equal(handoffOk.clearanceSource, 'proven-shared')
+      assert.equal(handoffOk.authorizesHandoff, true)
+      assert.equal(handoffOk.authorizesWrites, false)
+      rmSync(cloneDir, { recursive: true, force: true })
+      git(bareDir, 'clone', '--single-branch', '--branch', 'main', bareDir, cloneDir)
+      assert.equal(readValidatedClearance(cloneDir).mode, 'validated-favorable')
+    } finally {
+      rmSync(cloneDir, { recursive: true, force: true })
+      rmSync(bareDir, { recursive: true, force: true })
+    }
+  })
+
+  // B. Negatives (each in a fresh append-only repo, zero reset/force):
+  // bare cleared, missing findingId, silent disappearance (no supersedes), same reviewer on R2, late R1 approval.
+  for (const scenario of ['bare-cleared', 'no-finding-id', 'uncommitted-adverse', 'silent-supersede', 'same-reviewer-r2', 'late-r1-approval']) {
+    withDisposableRepo(({ dir }) => {
+      const bareDir = mkdtempSync(join(tmpdir(), `cairn-coord-s30-${scenario}-`))
+      try {
+        const { mandate, d1 } = initMissionRepo(dir, bareDir, `M-S30-${scenario}`)
+        assert.equal(requestReviewIfAbsent(dir, { requestId: 'R1', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1' }).created, true)
+        git(dir, 'add', 'project/review-request.json')
+        git(dir, 'commit', '-m', 'request R1\n\nCairn-Session: S-writer-1')
+        git(dir, 'push', 'origin', 'main')
+
+        if (scenario === 'bare-cleared') {
+          writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R1', resultDigest: d1, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared' }))
+          git(dir, 'add', 'project/review-request.json')
+          git(dir, 'commit', '-m', 'bare cleared\n\nCairn-Session: S-rev-1')
+          assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/item.js', content: 'x\n', dispatches: [], correctionFor: { requestId: 'R1', resultDigest: d1, findingId: 'F-1' } }).wrote, false)
+          return
+        }
+        if (scenario === 'no-finding-id') {
+          writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R1', resultDigest: d1, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared', reviewerSession: 'S-rev-1', verdict: 'changes-requested' }))
+          git(dir, 'add', 'project/review-request.json')
+          git(dir, 'commit', '-m', 'adverse no finding\n\nCairn-Session: S-rev-1')
+          assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/item.js', content: 'x\n', dispatches: [], correctionFor: { requestId: 'R1', resultDigest: d1, findingId: '' } }).wrote, false)
+          return
+        }
+        if (scenario === 'uncommitted-adverse') {
+          writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R1', resultDigest: d1, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared', reviewerSession: 'S-rev-1', verdict: 'changes-requested', findingId: 'F-1' }))
+          assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/item.js', content: 'x\n', dispatches: [], correctionFor: { requestId: 'R1', resultDigest: d1, findingId: 'F-1' } }).wrote, false)
+          return
+        }
+
+        // Committed valid adverse for silent-supersede, same-reviewer-r2, and late-r1-approval.
+        writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R1', resultDigest: d1, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared', reviewerSession: 'S-rev-1', verdict: 'changes-requested', findingId: 'F-1' }))
+        git(dir, 'add', 'project/review-request.json')
+        git(dir, 'commit', '-m', 'adverse R1\n\nCairn-Session: S-rev-1')
+        assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/item.js', content: 'export const item = 2\n', dispatches: [], correctionFor: { requestId: 'R1', resultDigest: d1, findingId: 'F-1' } }).wrote, true)
+        git(dir, 'add', 'src/item.js')
+        git(dir, 'commit', '-m', 'fix F-1\n\nCairn-Session: S-writer-1')
+        const d2 = candidateResultDigest(dir)
+
+        if (scenario === 'late-r1-approval') {
+          writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R1', resultDigest: d1, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared', reviewerSession: 'S-rev-1', verdict: 'approved' }))
+          git(dir, 'add', 'project/review-request.json')
+          git(dir, 'commit', '-m', 'late approval R1\n\nCairn-Session: S-rev-1')
+          assert.equal(readValidatedClearance(dir).ok, false)
+          assert.equal(readValidatedClearance(dir).reason, 'candidate-changed-after-review')
+          return
+        }
+
+        const reviewer = scenario === 'same-reviewer-r2' ? 'S-rev-1' : 'S-rev-2'
+        const sup = scenario === 'silent-supersede' ? null : { requestId: 'R1', resultDigest: d1, findingId: 'F-1' }
+        assert.equal(requestReviewIfAbsent(dir, { requestId: 'R2', requestedBy: 'S-writer-1', designatedReviewer: reviewer, supersedes: sup }).created, true)
+        git(dir, 'add', 'project/review-request.json')
+        git(dir, 'commit', '-m', 'request R2\n\nCairn-Session: S-writer-1')
+        writeFile(dir, 'project/review-request.json', JSON.stringify({
+          requestId: 'R2', resultDigest: d2, requestedBy: 'S-writer-1', designatedReviewer: reviewer, status: 'cleared', reviewerSession: reviewer, verdict: 'approved', ...(sup ? { supersedes: sup } : {})
+        }))
+        git(dir, 'add', 'project/review-request.json')
+        git(dir, 'commit', '-m', 'approve R2\n\nCairn-Session: ' + reviewer)
+        assert.equal(readValidatedClearance(dir).ok, false)
+        assert.equal(readValidatedClearance(dir).reason, 'missing-or-adverse-verdict')
+      } finally {
+        rmSync(bareDir, { recursive: true, force: true })
+      }
+    })
+  }
+
+  // C. Historical independence: R1 approved by A -> A contributes v2 -> A refused reviewer-not-independent, B approves R2 => valid!
+  const seedHistV2 = (dir, bareDir, missionId) => {
+    const { d1 } = initMissionRepo(dir, bareDir, missionId)
+    assert.equal(requestReviewIfAbsent(dir, { requestId: 'R1', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-A' }).created, true)
+    git(dir, 'add', 'project/review-request.json')
+    git(dir, 'commit', '-m', 'request R1\n\nCairn-Session: S-writer-1')
+    writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R1', resultDigest: d1, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-A', status: 'cleared', reviewerSession: 'S-rev-A', verdict: 'approved' }))
+    git(dir, 'add', 'project/review-request.json')
+    git(dir, 'commit', '-m', 'approve R1\n\nCairn-Session: S-rev-A')
+    git(dir, 'push', 'origin', 'main')
+    writeFile(dir, 'src/item.js', 'export const item = 2\n')
+    git(dir, 'add', 'src/item.js')
+    git(dir, 'commit', '-m', 'v2 by A\n\nCairn-Session: S-rev-A')
+    return { d1, d2: candidateResultDigest(dir) }
+  }
+
+  withDisposableRepo(({ dir }) => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s30-hist-'))
+    try {
+      const { d2 } = seedHistV2(dir, bareDir, 'M-S30-HIST')
+      assert.equal(requestReviewIfAbsent(dir, { requestId: 'R2', requestedBy: 'S-rev-A', designatedReviewer: 'S-rev-A' }).created, true)
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'request R2 designating A\n\nCairn-Session: S-rev-A')
+      assert.equal(evaluateReviewReturn(dir, { incomingReturn: { requestId: 'R2', resultDigest: d2, reviewerSession: 'S-rev-A', verdict: 'approved' } }).reason, 'reviewer-not-independent')
+      assert.equal(evaluateReviewReturn(dir, { incomingReturn: { requestId: 'R2', resultDigest: d2, reviewerSession: 'S-rev-B', verdict: 'approved' } }).reason, 'undesignated-reviewer')
+      assert.equal(readValidatedClearance(dir).reason, 'await-review')
+      // Committing A's approval on R2/d2 still fails readValidatedClearance at approvalCheckpoints.
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R2', resultDigest: d2, requestedBy: 'S-rev-A', designatedReviewer: 'S-rev-A', status: 'cleared', reviewerSession: 'S-rev-A', verdict: 'approved' }))
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'self-approve R2 by A\n\nCairn-Session: S-rev-A')
+      assert.equal(readValidatedClearance(dir).reason, 'reviewer-not-independent')
+    } finally {
+      rmSync(bareDir, { recursive: true, force: true })
+    }
+  })
+
+  withDisposableRepo(({ dir }) => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s30-hist-ok-'))
+    const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s30-hist-ok-clone-'))
+    try {
+      const { d2 } = seedHistV2(dir, bareDir, 'M-S30-HIST-OK')
+      assert.equal(requestReviewIfAbsent(dir, { requestId: 'R2', requestedBy: 'S-rev-A', designatedReviewer: 'S-rev-B' }).created, true)
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'request R2\n\nCairn-Session: S-rev-A')
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R2', resultDigest: d2, requestedBy: 'S-rev-A', designatedReviewer: 'S-rev-B', status: 'cleared', reviewerSession: 'S-rev-B', verdict: 'approved' }))
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'approve R2\n\nCairn-Session: S-rev-B')
+      git(dir, 'push', 'origin', 'main')
+      assert.equal(readValidatedClearance(dir).mode, 'validated-favorable')
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' }).status, 'verified-shared')
+      git(bareDir, 'clone', '--single-branch', '--branch', 'main', bareDir, cloneDir)
+      assert.equal(readValidatedClearance(cloneDir).mode, 'validated-favorable')
+    } finally {
+      rmSync(cloneDir, { recursive: true, force: true })
+      rmSync(bareDir, { recursive: true, force: true })
+    }
+  })
+
+  // D. Same-key approval after adverse verdict and bounce-back to rejected digest d1 NEVER clear.
+  withDisposableRepo(({ dir }) => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s30-samekey-'))
+    try {
+      const { d1 } = initMissionRepo(dir, bareDir, 'M-S30-SAMEKEY')
+      assert.equal(requestReviewIfAbsent(dir, { requestId: 'R1', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1' }).created, true)
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'request R1\n\nCairn-Session: S-writer-1')
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R1', resultDigest: d1, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared', reviewerSession: 'S-rev-1', verdict: 'changes-requested', findingId: 'F-1' }))
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'adverse R1\n\nCairn-Session: S-rev-1')
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R1', resultDigest: d1, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared', reviewerSession: 'S-rev-1', verdict: 'approved' }))
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'same-key late approval R1\n\nCairn-Session: S-rev-1')
+      assert.equal(readValidatedClearance(dir).ok, false)
+      assert.equal(readValidatedClearance(dir).reason, 'missing-or-adverse-verdict')
+    } finally {
+      rmSync(bareDir, { recursive: true, force: true })
+    }
+  })
+
+  // E. Bounce-back to rejected digest d1 after approved R2/d2 stays refused.
+  withDisposableRepo(({ dir }) => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s30-bounce-'))
+    try {
+      const { mandate, d1 } = initMissionRepo(dir, bareDir, 'M-S30-BOUNCE')
+      assert.equal(requestReviewIfAbsent(dir, { requestId: 'R1', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1' }).created, true)
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'request R1\n\nCairn-Session: S-writer-1')
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R1', resultDigest: d1, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared', reviewerSession: 'S-rev-1', verdict: 'changes-requested', findingId: 'F-1' }))
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'adverse R1\n\nCairn-Session: S-rev-1')
+      assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/item.js', content: 'export const item = 2\n', dispatches: [], correctionFor: { requestId: 'R1', resultDigest: d1, findingId: ' F-1 ' } }).wrote, true)
+      git(dir, 'add', 'src/item.js')
+      git(dir, 'commit', '-m', 'fix F-1\n\nCairn-Session: S-writer-1')
+      const d2 = candidateResultDigest(dir)
+      const sup = { requestId: 'R1', resultDigest: d1, findingId: 'F-1' }
+      assert.equal(requestReviewIfAbsent(dir, { requestId: 'R2', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2', supersedes: sup }).created, true)
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'request R2\n\nCairn-Session: S-writer-1')
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R2', resultDigest: d2, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2', status: 'cleared', reviewerSession: 'S-rev-2', verdict: 'approved', supersedes: sup }))
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'approve R2\n\nCairn-Session: S-rev-2')
+      // Revert candidate bytes back to rejected d1 and approve R3/d1.
+      writeFile(dir, 'src/item.js', 'export const item = 1\n')
+      git(dir, 'add', 'src/item.js')
+      git(dir, 'commit', '-m', 'revert to d1\n\nCairn-Session: S-writer-1')
+      assert.equal(candidateResultDigest(dir), d1)
+      assert.equal(requestReviewIfAbsent(dir, { requestId: 'R3', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-3' }).created, true)
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'request R3\n\nCairn-Session: S-writer-1')
+      writeFile(dir, 'project/review-request.json', JSON.stringify({ requestId: 'R3', resultDigest: d1, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-3', status: 'cleared', reviewerSession: 'S-rev-3', verdict: 'approved' }))
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'approve R3 on rejected d1\n\nCairn-Session: S-rev-3')
+      assert.equal(readValidatedClearance(dir).ok, false)
+      assert.equal(readValidatedClearance(dir).reason, 'missing-or-adverse-verdict')
+    } finally {
       rmSync(bareDir, { recursive: true, force: true })
     }
   })

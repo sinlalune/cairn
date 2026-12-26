@@ -521,7 +521,7 @@ all automated actors are `scripted`/`simulated`.
 
 ## Experimental coordination fixture (`tools/cairn-coord.test.mjs`)
 
-[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `23` automated
+[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `24` automated
 tests on disposable Git repositories outside `package.json`'s `"files"` delivery
 list. Active kit tools (`tools/cairn-check.mjs`, `tools/cairn.mjs`), installed
 skills, workflows, ADRs, and specification remain untouched.
@@ -630,6 +630,21 @@ skills, workflows, ADRs, and specification remain untouched.
   `src/app.js`, and continues unaffected work in `src/unrelated.js`.
   Automated updating of declared file lists for unlisted in-mandate files
   remains **untested**.
+- **Bounded adverse correction & historical independence (`S30`):** Only a
+  valid, independent, committed `changes-requested` verdict with a non-empty
+  `findingId` permits bounded corrective writes inside the existing mandate via
+  `guardedScopedWrite(..., { correctionFor: { requestId, resultDigest, findingId } })`.
+  General resume (`authorizeAction`), duplicate review requests on an unchanged
+  digest, scope expansion (`forbiddenPaths`/unlisted paths), and favorable
+  handoff (`verifyHandoff`) remain blocked. Old adverse verdicts stay preserved
+  in Git history and are cleared only by an explicit `supersedes` link
+  (`requestId`, `resultDigest`, `findingId`, strict ancestry, new digest,
+  distinct fresh non-contributor reviewer across multi-hop chains).
+  `candidateContributors(repoDir, targetRef)` evaluates reviewer independence
+  at each approval commit while still checking cleanliness and attribution at
+  `HEAD`.
+- **Open findings retained for later:** `D06`, `D08`–`D10`, `M02`, and
+  documentation duplication findings remain open.
 
 ### Observed fresh-session & runtime trials (distinct from scripted fixtures)
 
@@ -659,8 +674,8 @@ skills, workflows, ADRs, and specification remain untouched.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `28`
-  (`S02`–`S29`; observed user turns in this runtime, not proven universal
+- Observed owner choices of sequencing / design / policy (between-unit): `29`
+  (`S02`–`S30`; observed user turns in this runtime, not proven universal
   necessity).
 - **Declared vs proven guarantees:** Safeguards above are **prototype-only**
   inside `tools/cairn-coord.test.mjs`; active `tools/cairn.mjs`,

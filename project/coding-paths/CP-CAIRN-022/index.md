@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-022
   route: full
   status: running
-  current_step: S29
+  current_step: S30
   base_commit: d059ec2df87389ee6521a162685bbe9ee27de998
   branch: path/cp-cairn-022
   assigned_writer: cairn-unit
@@ -130,21 +130,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-25 (*« Enregistrer 
 - **S27** — complete (`steps/S27.md`, immutable): updated `verifyHandoff` with `sharedHold` helper so exactly matching committed+pushed pending reviews (`await-review`, non-shallow history, clean `HEAD:project/review-request.json` bytes including designation, and matching `--full-history` request SHAs — never equating two `null` proofs) permit read-only consultation (`status: 'shared-hold'`, `readOnlyConsultation: true`, `holdReason: 'await-review'`, no resumption/handoff/writes) while preserving refusal for local-only, uncommitted, reassigned, same-bytes/different-SHA, stale, unknown-remote, and newly pending remote vs cleared local, and blocking duplicate requests/edits/byte mutations on fresh clones (23/23 pass, `npm test` 428/428 pass after last edit); recorded 1 additional owner choice separately.
 - **S28** — complete (`steps/S28.md`, immutable): documentation-only synthesis consolidating `docs/modules/application.md` (`-3955` bytes net) and appending the traceable `M01`–`M10`, `R04`–`R06`, `D01`–`D15`, `C03`–`C06`, `C09` soundness matrix, reproduction commands, evidence classes, line-by-line accepted DoD check, and honest gaps/non-claims to `tools/soundness.md` (zero code changes; 23/23 pass, `npm test` 428/428 pass); recorded 1 additional owner choice separately.
 - **S29** — complete (`steps/S29.md`): documentation-only correction realigning `M08`, `M09`, `R04`, and `R06` mappings in `docs/modules/application.md` and `tools/soundness.md`, adding explicit `Partial` / untested subcase labels (no blanket `Met`), fixing `D10` observed-turn wording, distinguishing `S16`/`S17`, `S15`/`S24`, and declared vs proven guarantees, and recording `1` launch (`S01`) separately from `28` owner choices (`S02`–`S29`); zero private citations, zero code changes (23/23 pass, `npm test` 428/428 pass).
+- **S30** — complete (`steps/S30.md`): implementation unit fixing both reproduced review-lifecycle defects with one minimal common lifecycle in `tools/cairn-coord.test.mjs` — bounded in-mandate corrective writes tied to valid committed `changes-requested` + exact `findingId`/`requestId`/`resultDigest`, explicit `supersedes` linking preserving old verdicts with multi-hop cycle/bounce-back refusal, and historical reviewer independence evaluated at each approval commit (`candidateContributors(repoDir, targetRef)`); updated `docs/modules/application.md` and `tools/soundness.md` (`24/24` coord, `npm test` `429/429`), retained open `D06`, `D08`–`D10`, `M02`, and documentation duplication findings, and recorded `29` owner choices (`S02`–`S30`).
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 1da0f07c479a849c75b36545aadfb25eacde7244
-unit   : 29
+commit : ec0d3d97d5c0d03caad1725ddf663cce1983c08f
+unit   : 30
 base   : d059ec2df87389ee6521a162685bbe9ee27de998
 trunk  : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
 ```
 
 ### Next action
 
-Present the verified `S29` commit for owner review. Do not transition to `ready`, open a closing PR, integrate, or start another unit without explicit owner direction.
+Present the verified `S30` commit for owner review. Retain open `D06`, `D08`–`D10`, `M02`, and documentation duplication findings for later. Do not transition to `ready`, open a closing PR, integrate, or start another unit without explicit owner direction.
 
 ### Blockers
 
@@ -154,7 +155,7 @@ None.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `28` (`S02`–`S29`; observed user turns in this runtime, not proven universal necessity).
+- Observed owner choices of sequencing / design / policy (between-unit): `29` (`S02`–`S30`; observed user turns in this runtime, not proven universal necessity).
 - Owner prompts during `S05` reader dispatch: `0`.
 - Blind-discovery trial (`S05`): `6` fresh `gemini-helium` readers (`36` batched responses) + `3` Antigravity startup-only self-inventories (`0/0/9`, self-reports not telemetry).
 - `S16` continuity trial (intra-unit `T0`–`T3`): `2` synchronous `cairn-reviewer` tool results (not unsolicited notifications), `0` orchestrator calls, `0` owner relaunches, `0` decision requests sent/received (`T3` was a self-scripted local stop).

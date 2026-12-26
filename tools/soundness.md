@@ -346,8 +346,8 @@ ADRs, or specification.
 ### Reproduction commands
 
 ```bash
-node --test tools/cairn-coord.test.mjs   # 23/23 coordination fixture tests
-npm test                                 # full suite (428/428)
+node --test tools/cairn-coord.test.mjs   # 24/24 coordination fixture tests
+npm test                                 # full suite (429/429)
 npm run cairn-active -- --check          # running-paths view check
 npm run cairn-check                      # protocol gate (bare, never piped)
 ```
@@ -371,12 +371,12 @@ npm run cairn-check                      # protocol gate (bare, never piped)
 | `M05` | Preserve team choices across kit updates | Partial | `Git/process` | `D08-D09: disposable update...` | Prototype `applyExperimentalUpdate` only; unchanged `tools/cairn.mjs` retains twin-overwrite discrepancy. |
 | `M06` | Choose who intervenes (single writer, shared budget) | Partial | `scripted`, `Git/process` | `S14: single-writer...`, `S15: two real processes...`, `S21: shared paid credit...`, `S24: paired D10/D12...` | Dispatch counts come from fixture wrappers; no live recipient-access check or billing API. |
 | `M07` | Prepare executable mission and sub-delegation bounds | Partial | `scripted`, `Git/process`, `real-reader` | `S20: immutable worker identity...`, `S24: paired D10/D12...`, `S17` (`18a30a5`) | Cooperative IPC/guard; not OS-enforced file protection. |
-| `M08` | Handle returns without needless owner intervention | Partial | `scripted`, `Git/process`, `real-reader` | `requestId binds clearance...`, `S22: review validity...`, `S24: paired D10/D12...`, `S26: authorizeAction...`, `S16` (`953b57a`) | Separating new out-of-scope suggestions from deviations and enforcing `R07` handoff updates remain **untested**. |
-| `M09` | Preserve review independence | Partial | `scripted`, `Git/process`, `real-reader` | `S22: review validity...`, `S16` (`953b57a`) | Withholding realization conversation mechanically and crypto actor auth remain **untested**. |
+| `M08` | Handle returns without needless owner intervention | Partial | `scripted`, `Git/process`, `real-reader` | `requestId binds clearance...`, `S22: review validity...`, `S24: paired D10/D12...`, `S26: authorizeAction...`, `S30: bounded adverse correction...`, `S16` (`953b57a`) | Separating new out-of-scope suggestions from deviations and enforcing `R07` handoff updates remain **untested**. |
+| `M09` | Preserve review independence | Partial | `scripted`, `Git/process`, `real-reader` | `S22: review validity...`, `S30: bounded adverse correction...`, `S16` (`953b57a`) | Withholding realization conversation mechanically and crypto actor auth remain **untested**. |
 | `M10` | Recover method and distinguish blocked causes on tool switch | Partial | `Git/process`, `real-reader` | `unavailable preferred method...`, `S05` | Live browser execution and live tool-switch telemetry `unavailable`. |
 | `R04` | Organize work to the agreed outcome | Partial | `scripted`, `Git/process`, `real-reader` | `S24: paired D10/D12...`, `S17` (`18a30a5`) | Updating declared file lists for unlisted in-mandate files remains **untested**. |
 | `R05` | Reserve each working copy to one writer | Partial | `scripted`, `Git/process` | `S14: single-writer...`, `S15: two real processes...`, `S20: immutable worker identity...` | `S15` cooperative standalone processes on shared canonical worktree; scripted identities, no OS lock. |
-| `R06` | Distinguish information from decisions | Partial | `scripted`, `Git/process`, `real-reader` | `S16` (`953b57a`), `S17` (`18a30a5`), `S24: paired D10/D12...`, `S20: immutable worker identity...` | Intra-unit `S16` had `0` owner calls; between-unit had observed owner turns (`S01` + `28` choices, not universal necessity); live harness prompt classification **untested**. |
+| `R06` | Distinguish information from decisions | Partial | `scripted`, `Git/process`, `real-reader` | `S16` (`953b57a`), `S17` (`18a30a5`), `S24: paired D10/D12...`, `S20: immutable worker identity...` | Intra-unit `S16` had `0` owner calls; between-unit had observed owner turns (`S01` + `29` choices, not universal necessity); live harness prompt classification **untested**. |
 | `D01` | Resume existing tested version / pending review | Partial | `scripted`, `Git/process`, `real-reader` | `separates scripted interpretation...`, `lost review request...`, `S10`–`S13`, `S24`–`S26`, `S05` | Legacy ID-less / `legacy-simulated` lack full request/verdict guarantees; `.claude/skills/` readers were ambiguous. |
 | `D02` | Personal explanation vs guide correction | Partial | `scripted`, `real-reader` | `separates scripted interpretation...`, `S05` | Automated intent classification is scripted. |
 | `D03` | Idea capture vs hypothesis investigation | Partial | `scripted`, `real-reader` | `separates scripted interpretation...`, `S05` | Automated intent classification is scripted. |
@@ -386,7 +386,7 @@ npm run cairn-check                      # protocol gate (bare, never piped)
 | `D07` | Block only affected unavailable local method | Partial | `Git/process` | `D06-D07: scoped override...` | Prototype-only. |
 | `D08` | Preserve customized & unmanaged skills on update | Partial | `Git/process` | `D08-D09: disposable update...` | Unchanged `tools/cairn.mjs` retains twin-overwrite discrepancy. |
 | `D09` | Proposals never auto-install or activate | Partial | `Git/process` | `D08-D09: disposable update...` | No live harness skill installation. |
-| `D10` | Single writer bounded fix + independent review | Partial | `scripted`, `Git/process`, `real-reader` | `S24: paired D10/D12...`, `S16` (`953b57a`) | Between-unit continuity had observed owner turns (`S01` launch + `28` choices `S02`–`S29`), not proven universal necessity. |
+| `D10` | Single writer bounded fix + independent review | Partial | `scripted`, `Git/process`, `real-reader` | `S24: paired D10/D12...`, `S16` (`953b57a`) | Between-unit continuity had observed owner turns (`S01` launch + `29` choices `S02`–`S30`), not proven universal necessity. |
 | `D11` | Two missions, one shared credit (no replay/double-spend) | Partial | `scripted`, `Git/process` | `S21: shared paid credit...` | Simulated single credit and scripted confirmations; no live billing API. |
 | `D12` | Local vs shared component outside mandate | Partial | `scripted`, `Git/process`, `real-reader` | `S24: paired D10/D12...`, `S17` (`18a30a5`) | Fictional `S24` escalation had `0` live owner calls. |
 | `D13` | Sub-delegated third party & primary-originated relay | Partial | `scripted`, `Git/process` | `S20: immutable worker identity...` | External op confirmation scripted; cooperative IPC only, no OS kill. |
@@ -400,14 +400,14 @@ npm run cairn-check                      # protocol gate (bare, never piped)
 
 ### Accepted Definition of Done check (`CP-CAIRN-022`)
 
-1. **Executable prototype & single-variable controls in `tools/cairn-coord.test.mjs`**: **Met in prototype** (`23/23` passing, disposable Git repos only).
+1. **Executable prototype & single-variable controls in `tools/cairn-coord.test.mjs`**: **Met in prototype** (`24/24` passing, disposable Git repos only).
 2. **Generated shared index with provenance, access, precedence, no personal config**: **Met in prototype** (`buildSkillIndex`, `resolveMethod`, `HOME`/`XDG_CONFIG_HOME` controls).
 3. **State-first `D01`–`D04` routing**: **Partial** (scripted interpretation separated from deterministic `authorizeAction`; real blind discovery had `D01` ambiguity on `.claude/skills/`).
 4. **Independent real blind-discovery trial**: **Observed** (`S05`: `6` fresh `gemini-helium` readers, `36` batched responses + `3` Antigravity startup-only self-reports `0/0/9`; not harness telemetry).
 5. **Local skill composition, replacement, and update preservation (`D05`–`D09`)**: **Partial (prototype-only)** (unchanged `tools/cairn.mjs` retains twin-overwrite discrepancy).
 6. **Delegation, continuation, stops, single-writer, suspension, review validity (`D10`–`D15`, `C03`–`C06`, `C09`)**: **Partial (prototype-only)** (scripted identities, cooperative IPC, simulated credit; untested subcases noted in matrix above).
 7. **Actual multi-step continuity trial**: **Observed** (`S16` intra-unit `T0`–`T2` with real review findings, correction, and re-review; `T3` self-scripted local stop corrected in `S17`; separate `S17` cross-actor escalation with `1` `ask_orchestrator` refusal `A`).
-8. **Separate scripted vs observed vs unavailable**: **Met** across `docs/modules/application.md`, `tools/soundness.md`, and `steps/S01.md`–`S29.md`.
+8. **Separate scripted vs observed vs unavailable**: **Met** across `docs/modules/application.md`, `tools/soundness.md`, and `steps/S01.md`–`S30.md`.
 9. **Documentation & strict `writes:` boundary**: **Met** (outside `package.json` `"files"`, active kit/skills/workflows/ADRs/spec/backlog untouched, no Pi/Roam claims).
 10. **Bare gates & publication**: **Met** on `path/cp-cairn-022`; closing acceptance, PR, and integration remain owner decisions.
 
@@ -415,7 +415,7 @@ npm run cairn-check                      # protocol gate (bare, never piped)
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `28` (`S02`–`S29`; observed user turns in this runtime, not proven universal necessity).
+- Observed owner choices of sequencing / design / policy (between-unit): `29` (`S02`–`S30`; observed user turns in this runtime, not proven universal necessity).
 - Owner prompts during `S05` reader dispatch: `0`.
 - `S16` continuity trial (intra-unit, corrected by `S17`): `2` synchronous `cairn-reviewer` tool results (not unsolicited notifications), `0` orchestrator calls, `0` owner relaunches, `0` decision requests sent/received (`T3` self-scripted local stop).
 - `S17` escalation trial (intra-unit): `1` distinct read-only actor, `1` `ask_orchestrator` pause & refusal `A`, `0` owner calls during trial, `0` trial files modified.
@@ -425,4 +425,5 @@ npm run cairn-check                      # protocol gate (bare, never piped)
 - **No active enforcement or adoption:** safeguards live exclusively in `tools/cairn-coord.test.mjs`; `tools/cairn.mjs`, `tools/cairn-check.mjs`, and installed skills are unchanged.
 - **No cryptographic identity or OS isolation:** `Cairn-Session:` trailers, `SESSION_ID` argv, and cooperative IPC/lockfiles do not authenticate real actors or terminate OS processes.
 - **Legacy compatibility limits:** ID-less records key on `('', resultDigest)`; clean non-mission records without review fields are tagged `legacy-simulated` and carry no independence/verdict guarantee.
+- **Open findings retained for later:** `D06`, `D08`–`D10`, `M02`, and documentation duplication findings remain open.
 - **No live external providers or interoperability claims:** paid credit is simulated locally; no live billing API, live GitHub ruleset/PR protection, harness telemetry, or Pi CLI / Roam interoperability is claimed.
