@@ -590,8 +590,20 @@ spoofed `primary`-channel acks claiming `third` and stale-generation acks are
 rejected while late real acks confirm; retriggered `start-op` and post-stop
 `parallel` writes are refused inside workers; unconfirmed external op state
 (scripted separately from real IPC acks) blocks completion; and local
-completion never claims global success while `parallel` runs (cooperative IPC
-enforcement; no OS termination, live provider, or owner intervention claims).
+completion never claims global success while `parallel` runs (cooperative IPC enforcement; no OS termination, live provider, or owner
+intervention claims). Shared paid-credit controls (`D11`/`C06`,
+`reserveSharedCredit`, `confirmSharedCredit`, and `lookupVersionResult`) run two
+real Node child processes (`M1`, `M2`) in distinct disposable Git missions
+competing for one simulated credit via an atomic `openSync(..., 'wx')` lockfile
+(`budget.lock`) and zero sleeps: credit is reserved before appending mock
+dispatch entries to `calls.log` (actual count verified at `1`); pending
+reservations block `M2`, restarted `M1` retries, and new requests without
+release, replay, or double-spend; single-factor wrong confirmations and
+duplicate confirmations cannot free or double-account the credit while a late
+matching confirmation settles once; exhaustion blocks a newer version without
+substituting the older confirmed result; exact current-version lookup succeeds;
+and independent free work proceeds on `M2` (scripted identities/confirmations
+and simulated paid call distinct from live providers).
 All automated checks remain
 `scripted`.
 

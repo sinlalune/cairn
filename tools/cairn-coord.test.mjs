@@ -2504,3 +2504,289 @@ test('S20: immutable worker identity blocks spoofed actorSession and primary ori
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+function withBudgetLock(budgetDir, fn) {
+  const root = realpathSync(budgetDir)
+  const lockPath = join(root, 'budget.lock')
+  const statePath = join(root, 'budget.json')
+  let fd
+  try {
+    fd = openSync(lockPath, 'wx')
+  } catch (err) {
+    if (err.code === 'EEXIST') return { ok: false, reason: 'lock-busy' }
+    throw err
+  }
+  try {
+    return fn(root, statePath)
+  } finally {
+    closeSync(fd)
+    unlinkSync(lockPath)
+  }
+}
+
+function readBudget(statePath) {
+  return JSON.parse(readFileSync(statePath, 'utf8'))
+}
+
+function reserveSharedCredit(budgetDir, { requestId, mission, actorSession, version }) {
+  return withBudgetLock(budgetDir, (_root, statePath) => {
+    const state = readBudget(statePath)
+    if (Object.hasOwn(state.reservations, requestId)) {
+      const existing = state.reservations[requestId]
+      return {
+        ok: false,
+        reason: existing.state === 'confirmed' ? 'already-confirmed' : 'already-reserved-pending'
+      }
+    }
+    const remaining = state.total - state.reserved - state.spent
+    if (remaining < 1) {
+      return { ok: false, reason: 'budget-exhausted' }
+    }
+    state.reserved += 1
+    state.reservations[requestId] = { mission, actorSession, version, state: 'pending', result: null }
+    writeFileSync(statePath, JSON.stringify(state))
+    return { ok: true, reason: 'reserved' }
+  })
+}
+
+function confirmSharedCredit(budgetDir, { requestId, mission, actorSession, version, result }) {
+  return withBudgetLock(budgetDir, (_root, statePath) => {
+    const state = readBudget(statePath)
+    if (!Object.hasOwn(state.reservations, requestId)) {
+      return { ok: false, reason: 'confirmation-mismatch' }
+    }
+    const entry = state.reservations[requestId]
+    if (entry.state === 'confirmed') {
+      return { ok: false, reason: 'already-confirmed' }
+    }
+    if (entry.mission !== mission || entry.actorSession !== actorSession || entry.version !== version) {
+      return { ok: false, reason: 'confirmation-mismatch' }
+    }
+    state.reserved -= 1
+    state.spent += 1
+    entry.state = 'confirmed'
+    entry.result = result
+    writeFileSync(statePath, JSON.stringify(state))
+    return { ok: true, reason: 'confirmed' }
+  })
+}
+
+function lookupVersionResult(budgetDir, { mission, version }) {
+  const res = withBudgetLock(budgetDir, (_root, statePath) => {
+    const state = readBudget(statePath)
+    for (const [requestId, entry] of Object.entries(state.reservations)) {
+      if (entry.state === 'confirmed' && entry.mission === mission && entry.version === version) {
+        return { requestId, ...entry }
+      }
+    }
+    return null
+  })
+  return res && res.reason === 'lock-busy' ? null : res
+}
+
+test('S21: shared paid credit reserves atomically across two missions and blocks replay, double-spend, and stale substitution (D11/C06)', async () => {
+  const missionADir = mkdtempSync(join(tmpdir(), 'cairn-coord-s21-m1-'))
+  const missionBDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s21-m2-'))
+  const budgetDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s21-budget-'))
+  try {
+    git(missionADir, 'init', '-b', 'main')
+    git(missionBDir, 'init', '-b', 'main')
+    writeFile(missionADir, 'src/a.js', 'export const a = 1\n')
+    commitAll(missionADir, 'mission A v1')
+    const vA = git(missionADir, 'rev-parse', 'HEAD')
+    writeFile(missionBDir, 'src/b.js', 'export const b = 1\n')
+    commitAll(missionBDir, 'mission B v1')
+    const vB = git(missionBDir, 'rev-parse', 'HEAD')
+
+    // Single shared simulated paid credit (zero live calls).
+    writeFileSync(join(budgetDir, 'budget.json'), JSON.stringify({ total: 1, reserved: 0, spent: 0, reservations: {} }))
+    const callsPath = join(budgetDir, 'calls.log')
+    const readCalls = () => existsSync(callsPath)
+      ? readFileSync(callsPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
+      : []
+
+    // Immutable SESSION_ID from argv[1]; both paid-dispatch and confirm bind actorSession to SESSION_ID.
+    // Reserves atomically on disk before appending mock dispatch to calls.log.
+    const workerScript = `
+      import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+      import { dirname, join } from 'node:path';
+      ${writeFile}
+      ${withBudgetLock}
+      ${readBudget}
+      ${reserveSharedCredit}
+      ${confirmSharedCredit}
+      const SESSION_ID = process.argv[1];
+      process.on('message', (msg) => {
+        if (msg.cmd === 'paid-dispatch') {
+          const res = reserveSharedCredit(msg.budgetDir, {
+            requestId: msg.requestId,
+            mission: msg.mission,
+            actorSession: SESSION_ID,
+            version: msg.version
+          });
+          if (res.ok) {
+            const onDisk = readBudget(join(msg.budgetDir, 'budget.json'));
+            appendFileSync(join(msg.budgetDir, 'calls.log'), JSON.stringify({
+              requestId: msg.requestId,
+              mission: msg.mission,
+              actorSession: SESSION_ID,
+              version: msg.version,
+              reservedBeforeDispatch: onDisk.reservations[msg.requestId]?.state === 'pending' && onDisk.reserved === 1
+            }) + '\\n');
+          }
+          process.send({ sessionId: SESSION_ID, cmd: msg.cmd, ok: res.ok, reason: res.reason });
+        } else if (msg.cmd === 'confirm') {
+          const res = confirmSharedCredit(msg.budgetDir, {
+            requestId: msg.requestId,
+            mission: msg.mission,
+            actorSession: SESSION_ID,
+            version: msg.version,
+            result: msg.result
+          });
+          process.send({ sessionId: SESSION_ID, cmd: msg.cmd, ok: res.ok, reason: res.reason });
+        } else if (msg.cmd === 'free-write') {
+          writeFile(msg.repoDir, msg.relPath, msg.content);
+          process.send({ sessionId: SESSION_ID, cmd: msg.cmd, ok: true });
+        }
+      });
+    `
+
+    const m1 = spawnBarrierWorker(workerScript, 'M1')
+    const m2 = spawnBarrierWorker(workerScript, 'M2')
+    let m1Restart = null
+    try {
+      // 0. Held budget.lock refuses concurrent access cleanly without touching budget.json or calls.log.
+      const lockPath = join(budgetDir, 'budget.lock')
+      const heldFd = openSync(lockPath, 'wx')
+      try {
+        m2.child.send({ cmd: 'paid-dispatch', budgetDir, requestId: 'req-lock', mission: 'CP-M2', actorSession: 'M2', version: vB })
+        const rLock = await m2.nextMessage()
+        assert.equal(rLock.ok, false)
+        assert.equal(rLock.reason, 'lock-busy')
+        assert.equal(lookupVersionResult(budgetDir, { mission: 'CP-M1', version: vA }), null)
+        assert.equal(readCalls().length, 0)
+      } finally {
+        closeSync(heldFd)
+        unlinkSync(lockPath)
+      }
+
+      // 1. M1 reserves atomically before dispatch (even passing spoofed actorSession:'M2' -> bound to 'M1').
+      m1.child.send({ cmd: 'paid-dispatch', budgetDir, requestId: 'req-1', mission: 'CP-M1', actorSession: 'M2', version: vA })
+      const r1 = await m1.nextMessage()
+      assert.equal(r1.ok, true)
+      assert.equal(r1.reason, 'reserved')
+      assert.equal(readCalls().length, 1)
+      assert.deepEqual(readCalls()[0], {
+        requestId: 'req-1',
+        mission: 'CP-M1',
+        actorSession: 'M1',
+        version: vA,
+        reservedBeforeDispatch: true
+      })
+      const afterReserve = readBudget(join(budgetDir, 'budget.json'))
+      assert.equal(afterReserve.reserved, 1)
+      assert.equal(afterReserve.spent, 0)
+      assert.equal(afterReserve.reservations['req-1'].actorSession, 'M1')
+      assert.equal(afterReserve.reservations['req-1'].state, 'pending')
+      assert.equal(lookupVersionResult(budgetDir, { mission: 'CP-M1', version: vA }), null)
+
+      // 2. Distinct mission M2 cannot spend while M1's reservation is unconfirmed.
+      m2.child.send({ cmd: 'paid-dispatch', budgetDir, requestId: 'req-2', mission: 'CP-M2', actorSession: 'M2', version: vB })
+      const r2 = await m2.nextMessage()
+      assert.equal(r2.ok, false)
+      assert.equal(r2.reason, 'budget-exhausted')
+      assert.equal(readCalls().length, 1)
+
+      // 3. M1 exits and restarts; retry of req-1 or new req-1b MUST NOT release, replay, or double-spend.
+      m1.child.disconnect()
+      await m1.done
+      m1Restart = spawnBarrierWorker(workerScript, 'M1')
+      m1Restart.child.send({ cmd: 'paid-dispatch', budgetDir, requestId: 'req-1', mission: 'CP-M1', actorSession: 'M1', version: vA })
+      const r1Retry = await m1Restart.nextMessage()
+      assert.equal(r1Retry.ok, false)
+      assert.equal(r1Retry.reason, 'already-reserved-pending')
+      assert.equal(readCalls().length, 1)
+
+      m1Restart.child.send({ cmd: 'paid-dispatch', budgetDir, requestId: 'req-1b', mission: 'CP-M1', actorSession: 'M1', version: vA })
+      const r1New = await m1Restart.nextMessage()
+      assert.equal(r1New.ok, false)
+      assert.equal(r1New.reason, 'budget-exhausted')
+      assert.equal(readCalls().length, 1)
+
+      // 4. Wrong confirmations (varying one fact at a time, including M2 spoofing actorSession:'M1').
+      const wrongConfirmations = [
+        [m1Restart, { requestId: 'req-unknown', mission: 'CP-M1', version: vA, result: 'bad' }],
+        [m1Restart, { requestId: 'req-1', mission: 'CP-M2', version: vA, result: 'bad' }],
+        [m2, { requestId: 'req-1', mission: 'CP-M1', actorSession: 'M1', version: vA, result: 'bad' }],
+        [m1Restart, { requestId: 'req-1', mission: 'CP-M1', version: vB, result: 'bad' }]
+      ]
+      for (const [worker, wc] of wrongConfirmations) {
+        worker.child.send({ cmd: 'confirm', budgetDir, ...wc })
+        const wr = await worker.nextMessage()
+        assert.equal(wr.ok, false)
+        assert.equal(wr.reason, 'confirmation-mismatch')
+      }
+      const afterWrong = readBudget(join(budgetDir, 'budget.json'))
+      assert.equal(afterWrong.reserved, 1)
+      assert.equal(afterWrong.spent, 0)
+
+      // 5. Late matching confirmation settles once.
+      m1Restart.child.send({ cmd: 'confirm', budgetDir, requestId: 'req-1', mission: 'CP-M1', version: vA, result: 'ok-vA' })
+      const c1 = await m1Restart.nextMessage()
+      assert.equal(c1.ok, true)
+      assert.equal(c1.reason, 'confirmed')
+      const afterConfirm = readBudget(join(budgetDir, 'budget.json'))
+      assert.equal(afterConfirm.reserved, 0)
+      assert.equal(afterConfirm.spent, 1)
+
+      // 6. Duplicate confirmation and post-confirmation dispatch replay cannot free credit or double-account.
+      m1Restart.child.send({ cmd: 'confirm', budgetDir, requestId: 'req-1', mission: 'CP-M1', version: vA, result: 'ok-vA' })
+      const cDup = await m1Restart.nextMessage()
+      assert.equal(cDup.ok, false)
+      assert.equal(cDup.reason, 'already-confirmed')
+      m1Restart.child.send({ cmd: 'paid-dispatch', budgetDir, requestId: 'req-1', mission: 'CP-M1', version: vA })
+      const rReplay = await m1Restart.nextMessage()
+      assert.equal(rReplay.ok, false)
+      assert.equal(rReplay.reason, 'already-confirmed')
+      assert.equal(readCalls().length, 1)
+      const afterDup = readBudget(join(budgetDir, 'budget.json'))
+      assert.equal(afterDup.reserved, 0)
+      assert.equal(afterDup.spent, 1)
+
+      // 7. Exhaustion stops a newer version vA2 without substituting older vA result (nor cross-mission).
+      writeFile(missionADir, 'src/a.js', 'export const a = 2\n')
+      commitAll(missionADir, 'mission A v2')
+      const vA2 = git(missionADir, 'rev-parse', 'HEAD')
+      assert.notEqual(vA2, vA)
+      m1Restart.child.send({ cmd: 'paid-dispatch', budgetDir, requestId: 'req-1c', mission: 'CP-M1', version: vA2 })
+      const rV2 = await m1Restart.nextMessage()
+      assert.equal(rV2.ok, false)
+      assert.equal(rV2.reason, 'budget-exhausted')
+      assert.equal(readCalls().length, 1)
+      assert.equal(lookupVersionResult(budgetDir, { mission: 'CP-M1', version: vA2 }), null)
+      assert.equal(lookupVersionResult(budgetDir, { mission: 'CP-M2', version: vA }), null)
+
+      // 8. Positive control: exact current version vA matches its confirmed result.
+      const matched = lookupVersionResult(budgetDir, { mission: 'CP-M1', version: vA })
+      assert.equal(matched?.requestId, 'req-1')
+      assert.equal(matched?.result, 'ok-vA')
+
+      // 9. Independent free work proceeds on M2 despite exhausted shared credit.
+      m2.child.send({ cmd: 'free-write', repoDir: missionBDir, relPath: 'src/free.js', content: 'export const free = true\n' })
+      assert.equal((await m2.nextMessage()).ok, true)
+      assert.equal(readFileSync(join(missionBDir, 'src/free.js'), 'utf8'), 'export const free = true\n')
+
+      m1Restart.child.disconnect()
+      m2.child.disconnect()
+      await Promise.all([m1Restart.done, m2.done])
+    } finally {
+      m1.child.kill()
+      m2.child.kill()
+      if (m1Restart) m1Restart.child.kill()
+    }
+  } finally {
+    rmSync(budgetDir, { recursive: true, force: true })
+    rmSync(missionBDir, { recursive: true, force: true })
+    rmSync(missionADir, { recursive: true, force: true })
+  }
+})
