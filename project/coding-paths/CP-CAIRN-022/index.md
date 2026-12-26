@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-022
   route: full
   status: running
-  current_step: S21
+  current_step: S22
   base_commit: d059ec2df87389ee6521a162685bbe9ee27de998
   branch: path/cp-cairn-022
   assigned_writer: cairn-unit
@@ -121,22 +121,23 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-25 (*« Enregistrer 
 - **S18** — complete (`steps/S18.md`, immutable): added `evaluateSuspension` and Test 19 (`D13`/`C09`/`C05`/`R05`) across 3 real Node child processes (`primary`, read-only `third`, independent `parallel`) with IPC barriers (zero sleeps) and cooperative `stopped` enforcement — verifying read-only `third`, local vs global suspension (`allowsGlobalSuccess` false on `local`), isolated primary-only confirmation, accumulated stale/wrong/late acks, refused retriggered `start-op` (`opCount === 1`), unconfirmed in-flight op hold, and refused `src/p3.js` write on global suspension (19/19 pass, `npm test` 424/424 pass after last code change); recorded 1 additional owner sequencing choice separately.
 - **S19** — complete (`steps/S19.md`, immutable): replaced redundant `S18` ad hoc `targets`/`ackState` scaffolding with `evaluateCascade`, unified `spawnBarrierWorker(code, sessionId = null)` stamping `{ ...msg, channelId: sessionId }` after spread (closing channel-spoofing bypass), derived `requiredActors`/`pendingOps` directly from recorded `delegations` and `ops` (including `delegations: []` and `stop-received` with empty `pendingOps`), made `primary` track delegated children via `cmd: 'delegate'` and emit `relayTo` from its own state (coordinator sends stop to `primary` only), and guarded `msg.generation < currentGen` (19/19 pass, `npm test` 424/424 pass after last code change); recorded 1 additional owner sequencing choice separately.
 - **S20** — complete (`steps/S20.md`, immutable): bound `guardedWrite` inside both `S15` and `S20` workers to immutable `SESSION_ID` (`{ ...msg, actorSession: SESSION_ID }`), blocking spoofed `msg.actorSession` writes on real bytes (`third` spoofing `primary`, `W1` spoofing `W2`, and old `primary` spoofing `third` after explicit `R05` transfer) while admitting legitimate `primary` and transferred `third`; replaced `relayTo` with primary-originated `relayFrames` (`{ to, payload: { cmd: 'stop', generation, from: 'primary' } }`), withheld then transparently routed unchanged by coordinator (19/19 pass, `npm test` 424/424 pass after last edit); recorded 1 additional owner sequencing choice separately.
-- **S21** — complete (`steps/S21.md`): added `withBudgetLock`, `readBudget`, `reserveSharedCredit`, `confirmSharedCredit`, `lookupVersionResult`, and Test 20 (`D11`/`C06`) running two real Node child processes (`M1`, `M2`) in distinct disposable Git missions competing for one simulated paid credit with atomic `openSync(..., 'wx')` lockfile, `EEXIST` `'lock-busy'` handling (with `lookupVersionResult` failing closed to `null`), immutable `SESSION_ID` binding on both `paid-dispatch` and `confirm`, on-disk `reservedBeforeDispatch: true` verification against `calls.log`, restart/retry non-replay, single-factor wrong/duplicate confirmations, exhaustion blocking `vA2` without substituting `vA`, positive `(CP-M1, vA)` lookup, and independent free work on `M2` (20/20 pass, `npm test` 425/425 pass after last edit); recorded 1 additional owner sequencing choice separately.
+- **S21** — complete (`steps/S21.md`, immutable): added `withBudgetLock`, `readBudget`, `reserveSharedCredit`, `confirmSharedCredit`, `lookupVersionResult`, and Test 20 (`D11`/`C06`) running two real Node child processes (`M1`, `M2`) in distinct disposable Git missions competing for one simulated paid credit with atomic `openSync(..., 'wx')` lockfile, `EEXIST` `'lock-busy'` handling (with `lookupVersionResult` failing closed to `null`), immutable `SESSION_ID` binding on both `paid-dispatch` and `confirm`, on-disk `reservedBeforeDispatch: true` verification against `calls.log`, restart/retry non-replay, single-factor wrong/duplicate confirmations, exhaustion blocking `vA2` without substituting `vA`, positive `(CP-M1, vA)` lookup, and independent free work on `M2` (20/20 pass, `npm test` 425/425 pass after last edit); recorded 1 additional owner sequencing choice separately.
+- **S22** — complete (`steps/S22.md`): added `candidateContributors` (`--full-history`, shallow refusal, `REVIEW_METADATA_FILES` excluded, failing closed on dirty candidate or missing `Cairn-Session:` trailer), `requestReviewIfAbsent` (refusing `await-review` and fail-closed `readReviewGate` holds), `evaluateReviewReturn` (reading live on-disk `project/review-request.json` and `readReviewGate` directly, validating non-empty trimmed IDs/designation, refusing unversioned/wrong-ID/late/undesignated/adverse/non-independent returns), `buildNoSubagentHandoff` (`reviewCompleted: false`, `authorizesWrites: false`), and Test 21 (`D14`/`D15`) including reviewer-becomes-contributor requiring fresh `S-rev-2` for `v2` (21/21 pass, `npm test` 426/426 pass after last edit); recorded 1 additional owner sequencing choice separately.
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 58261cff4a2e85d3cd69b4f7b59fae8d0cec2901
-unit   : 21
+commit : f5234c673c7f6f0f549130b805fd1ae3241239d6
+unit   : 22
 base   : d059ec2df87389ee6521a162685bbe9ee27de998
 trunk  : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
 ```
 
 ### Next action
 
-Await owner direction for `S22` (remaining `D10`/`D12`/`D14`–`D15` controls and/or `tools/soundness.md` synthesis). Do not start `S22` or integration without explicit owner direction.
+Await owner direction for `S23` (remaining `D10`/`D12` controls and/or `tools/soundness.md` synthesis). Do not start `S23` or integration without explicit owner direction.
 
 ### Blockers
 
@@ -146,7 +147,7 @@ None.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `20` (`S02`–`S21`; observed user turns in this runtime, not proven universal necessity).
+- Observed owner choices of sequencing / design / policy (between-unit): `21` (`S02`–`S22`; observed user turns in this runtime, not proven universal necessity).
 - Owner prompts during `S05` reader dispatch: `0`.
 - Blind-discovery trial (`S05`): `6` fresh `gemini-helium` readers (`36` batched responses) + `3` Antigravity startup-only self-inventories (`0/0/9`, self-reports not telemetry).
 - `S16` continuity trial (intra-unit `T0`–`T3`): `2` synchronous `cairn-reviewer` tool results (not unsolicited notifications), `0` orchestrator calls, `0` owner relaunches, `0` decision requests sent/received (`T3` was a self-scripted local stop).
@@ -155,6 +156,7 @@ None.
 - `S19` relay cascade (automated 3-process fixture): `0` owner calls; scripted stimuli/identities distinct from real IPC messages and file effects.
 - `S20` identity/relay fixture (automated 3-process fixture): `0` owner calls; scripted stimuli/identities and external op state distinct from real IPC messages and file effects.
 - `S21` shared-credit fixture (automated 2-process fixture): `0` owner calls; scripted identities/confirmations and simulated paid calls distinct from live providers.
+- `S22` review-independence fixture: `0` owner calls; self-declared `Cairn-Session:` trailers and scripted session strings do not cryptographically authenticate real actors or harnesses.
 
 ### Reading order
 

@@ -2790,3 +2790,254 @@ test('S21: shared paid credit reserves atomically across two missions and blocks
     rmSync(missionADir, { recursive: true, force: true })
   }
 })
+
+// Collect scripted Cairn-Session identities from actual Git commits across the full non-metadata candidate surface.
+// Fails closed if the candidate has uncommitted changes or commits lacking a Cairn-Session trailer.
+function candidateContributors(repoDir) {
+  if (git(repoDir, 'rev-parse', '--is-shallow-repository') === 'true') {
+    return { ok: false, reason: 'shallow-contributor-history', sessions: new Set() }
+  }
+  const excludes = [...REVIEW_METADATA_FILES].map((f) => `:(exclude)${f}`)
+  const dirty = git(repoDir, 'status', '--porcelain', '--', '.', ...excludes)
+  if (dirty) return { ok: false, reason: 'dirty-candidate-worktree', sessions: new Set() }
+  const out = git(repoDir, 'log', '--full-history', '--format=%H%x00%(trailers:key=Cairn-Session,valueonly,separator=%x1f)', '--', '.', ...excludes)
+  const sessions = new Set()
+  for (const line of out.split('\n').filter(Boolean)) {
+    const [, raw] = line.split('\0')
+    const ids = (raw ?? '').split('\x1f').map((s) => s.trim()).filter(Boolean)
+    if (ids.length === 0) return { ok: false, reason: 'unattributed-candidate-contribution', sessions }
+    for (const id of ids) sessions.add(id)
+  }
+  return { ok: true, reason: null, sessions }
+}
+
+function requestReviewIfAbsent(repoDir, { requestId, requestedBy, designatedReviewer }) {
+  const gate = readReviewGate(repoDir)
+  if (gate.action === 'await-review') {
+    return { created: false, reason: 'duplicate-review-request', resultDigest: gate.resultDigest }
+  }
+  if (gate.action !== null && gate.action !== 'candidate-changed-after-review') {
+    return { created: false, reason: gate.action, resultDigest: gate.resultDigest }
+  }
+  const resultDigest = candidateResultDigest(repoDir)
+  writeFile(repoDir, 'project/review-request.json', JSON.stringify({
+    requestId,
+    resultDigest,
+    requestedBy,
+    designatedReviewer,
+    status: 'requested'
+  }))
+  return { created: true, requestId, resultDigest }
+}
+
+function evaluateReviewReturn(repoDir, { incomingReturn }) {
+  const currentDigest = candidateResultDigest(repoDir)
+  const refuse = (reason) => ({ status: 'refused', clearsCurrentWork: false, reason, currentDigest, authoritySource: 'scripted-session-identity' })
+  if (!incomingReturn || typeof incomingReturn !== 'object') return refuse('missing-return')
+  if (typeof incomingReturn.resultDigest !== 'string' || !incomingReturn.resultDigest.trim()) return refuse('unversioned-return')
+  const gate = readReviewGate(repoDir)
+  if (gate.action !== 'await-review') return refuse(gate.action ?? 'no-pending-review')
+  const request = JSON.parse(readFileSync(join(repoDir, 'project', 'review-request.json'), 'utf8'))
+  if (
+    typeof request.requestId !== 'string' || !request.requestId.trim()
+    || typeof request.designatedReviewer !== 'string' || !request.designatedReviewer.trim()
+  ) {
+    return refuse('invalid-review-request')
+  }
+  if (incomingReturn.requestId !== request.requestId) return refuse('request-id-mismatch')
+  if (incomingReturn.resultDigest !== currentDigest) return refuse('candidate-version-mismatch')
+  if (typeof incomingReturn.reviewerSession !== 'string' || incomingReturn.reviewerSession !== request.designatedReviewer) {
+    return refuse('undesignated-reviewer')
+  }
+  const contrib = candidateContributors(repoDir)
+  if (!contrib.ok) return refuse(contrib.reason)
+  if (contrib.sessions.has(incomingReturn.reviewerSession)) return refuse('reviewer-not-independent')
+  if (incomingReturn.verdict !== 'approved') return refuse('adverse-review')
+  return {
+    status: 'valid-approval',
+    clearsCurrentWork: true,
+    requestId: request.requestId,
+    resultDigest: currentDigest,
+    reviewerSession: incomingReturn.reviewerSession,
+    authoritySource: 'scripted-session-identity'
+  }
+}
+
+function buildNoSubagentHandoff(repoDir) {
+  const gate = readReviewGate(repoDir)
+  if (gate.action === 'await-review') {
+    const req = JSON.parse(readFileSync(join(repoDir, 'project', 'review-request.json'), 'utf8'))
+    return {
+      status: 'handoff-pending-review',
+      reviewCompleted: false,
+      authorizesWrites: false,
+      requestId: req.requestId,
+      resultDigest: req.resultDigest,
+      requiredAction: 'independent-review',
+      authoritySource: 'scripted-session-identity'
+    }
+  }
+  return {
+    status: 'handoff-not-pending',
+    reviewCompleted: false,
+    authorizesWrites: false,
+    reason: gate.action ?? 'no-pending-review',
+    authoritySource: 'scripted-session-identity'
+  }
+}
+
+test('S22: review validity and independence bind candidate version, request, designated reviewer, and Git contributors (D14/D15)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cairn-coord-s22-'))
+  const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s22-bare-'))
+  const recoveredDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s22-rec-'))
+  try {
+    git(bareDir, 'init', '--bare', '-b', 'main')
+    git(dir, 'init', '-b', 'main')
+    git(dir, 'config', 'user.email', 'test@example.invalid')
+    git(dir, 'config', 'user.name', 'Test')
+    git(dir, 'remote', 'add', 'origin', bareDir)
+
+    writeFile(dir, 'src/calc.js', 'export const v = 1\n')
+    git(dir, 'add', '.')
+    git(dir, 'commit', '-m', 'writer commit v1\n\nCairn-Session: S-writer-1')
+    const d1 = candidateResultDigest(dir)
+
+    // 1. Open review request R1 for v1 designated to fresh S-rev-1; commit & push.
+    const r1 = requestReviewIfAbsent(dir, { requestId: 'R1', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1' })
+    assert.equal(r1.created, true)
+    assert.equal(r1.resultDigest, d1)
+    commitAll(dir, 'request R1')
+    git(dir, 'push', '-u', 'origin', 'main')
+
+    // 2. Duplicate request after fresh recovery is refused (no second request, file unchanged).
+    git(bareDir, 'clone', '--single-branch', '--branch', 'main', bareDir, recoveredDir)
+    const beforeBytes = readFileSync(join(recoveredDir, 'project', 'review-request.json'), 'utf8')
+    const dup = requestReviewIfAbsent(recoveredDir, { requestId: 'R1-dup', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2' })
+    assert.equal(dup.created, false)
+    assert.equal(dup.reason, 'duplicate-review-request')
+    assert.equal(readFileSync(join(recoveredDir, 'project', 'review-request.json'), 'utf8'), beforeBytes)
+
+    // 3. No-subagent handoff preserves pending state without claiming review completed or granting writes.
+    const handoff = buildNoSubagentHandoff(recoveredDir)
+    assert.equal(handoff.status, 'handoff-pending-review')
+    assert.equal(handoff.reviewCompleted, false)
+    assert.equal(handoff.authorizesWrites, false)
+    assert.equal(handoff.requestId, 'R1')
+    assert.equal(handoff.resultDigest, d1)
+    assert.equal(handoff.requiredAction, 'independent-review')
+
+    // 4. Single-factor invalid returns cannot clear v1 (reads live on-disk request + readReviewGate).
+    const invalidReturns = [
+      [{ requestId: 'R1', reviewerSession: 'S-rev-1', verdict: 'approved' }, 'unversioned-return'],
+      [{ requestId: 'R-wrong', resultDigest: d1, reviewerSession: 'S-rev-1', verdict: 'approved' }, 'request-id-mismatch'],
+      [{ requestId: 'R1', resultDigest: 'sha256:stale', reviewerSession: 'S-rev-1', verdict: 'approved' }, 'candidate-version-mismatch'],
+      [{ requestId: 'R1', resultDigest: d1, reviewerSession: 'S-other', verdict: 'approved' }, 'undesignated-reviewer'],
+      [{ requestId: 'R1', resultDigest: d1, reviewerSession: 'S-rev-1', verdict: 'changes-requested' }, 'adverse-review']
+    ]
+    for (const [incomingReturn, expectedReason] of invalidReturns) {
+      const res = evaluateReviewReturn(dir, { incomingReturn })
+      assert.equal(res.status, 'refused')
+      assert.equal(res.clearsCurrentWork, false)
+      assert.equal(res.reason, expectedReason)
+    }
+
+    // 5. Positive control: fresh designated S-rev-1 approves v1.
+    const validV1 = evaluateReviewReturn(dir, {
+      incomingReturn: { requestId: 'R1', resultDigest: d1, reviewerSession: 'S-rev-1', verdict: 'approved' }
+    })
+    assert.equal(validV1.status, 'valid-approval')
+    assert.equal(validV1.clearsCurrentWork, true)
+
+    // 6. On-disk request designating writer S-writer-1 (renamed reviewer) is NOT independent.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({
+      requestId: 'R1',
+      resultDigest: d1,
+      requestedBy: 'S-writer-1',
+      designatedReviewer: 'S-writer-1',
+      status: 'requested'
+    }))
+    const selfReview = evaluateReviewReturn(dir, {
+      incomingReturn: { requestId: 'R1', resultDigest: d1, reviewerSession: 'S-writer-1', reviewerRole: 'independent-reviewer', verdict: 'approved' }
+    })
+    assert.equal(selfReview.clearsCurrentWork, false)
+    assert.equal(selfReview.reason, 'reviewer-not-independent')
+
+    // 7. S-rev-1 edits the candidate for v2 -> becomes a contributor; late v1 return & S-rev-1 v2 approval both refused.
+    writeFile(dir, 'src/calc.js', 'export const v = 2\n')
+    git(dir, 'add', 'src/calc.js')
+    git(dir, 'commit', '-m', 'reviewer edits candidate v2\n\nCairn-Session: S-rev-1')
+    const d2 = candidateResultDigest(dir)
+    assert.notEqual(d2, d1)
+
+    const lateV1 = evaluateReviewReturn(dir, {
+      incomingReturn: { requestId: 'R1', resultDigest: d1, reviewerSession: 'S-rev-1', verdict: 'approved' }
+    })
+    assert.equal(lateV1.clearsCurrentWork, false)
+    assert.equal(lateV1.reason, 'candidate-changed-after-review')
+
+    const r2 = requestReviewIfAbsent(dir, { requestId: 'R2', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1' })
+    assert.equal(r2.created, true)
+    assert.equal(r2.resultDigest, d2)
+    const rev1Self = evaluateReviewReturn(dir, {
+      incomingReturn: { requestId: 'R2', resultDigest: d2, reviewerSession: 'S-rev-1', verdict: 'approved' }
+    })
+    assert.equal(rev1Self.clearsCurrentWork, false)
+    assert.equal(rev1Self.reason, 'reviewer-not-independent')
+
+    // 8. Uncommitted candidate edit outside src/ & unattributed commit both fail closed.
+    writeFile(dir, 'docs/note.md', 'dirty\n')
+    const dDirty = candidateResultDigest(dir)
+    const dirtyStale = evaluateReviewReturn(dir, {
+      incomingReturn: { requestId: 'R2', resultDigest: dDirty, reviewerSession: 'S-rev-1', verdict: 'approved' }
+    })
+    assert.equal(dirtyStale.clearsCurrentWork, false)
+    assert.equal(dirtyStale.reason, 'candidate-changed-after-review')
+
+    writeFile(dir, 'project/review-request.json', JSON.stringify({
+      requestId: 'R2', resultDigest: dDirty, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2', status: 'requested'
+    }))
+    const dirtyBound = evaluateReviewReturn(dir, {
+      incomingReturn: { requestId: 'R2', resultDigest: dDirty, reviewerSession: 'S-rev-2', verdict: 'approved' }
+    })
+    assert.equal(dirtyBound.clearsCurrentWork, false)
+    assert.equal(dirtyBound.reason, 'dirty-candidate-worktree')
+
+    git(dir, 'add', 'docs/note.md')
+    git(dir, 'commit', '-m', 'unattributed non-src commit')
+    const dUnattr = candidateResultDigest(dir)
+    writeFile(dir, 'project/review-request.json', JSON.stringify({
+      requestId: 'R2', resultDigest: dUnattr, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2', status: 'requested'
+    }))
+    const unattrRes = evaluateReviewReturn(dir, {
+      incomingReturn: { requestId: 'R2', resultDigest: dUnattr, reviewerSession: 'S-rev-2', verdict: 'approved' }
+    })
+    assert.equal(unattrRes.clearsCurrentWork, false)
+    assert.equal(unattrRes.reason, 'unattributed-candidate-contribution')
+    git(dir, 'reset', '--hard', 'HEAD~1')
+
+    // 9. Distinct fresh final reviewer S-rev-2 designated on disk approves v2.
+    writeFile(dir, 'project/review-request.json', JSON.stringify({
+      requestId: 'R2',
+      resultDigest: d2,
+      requestedBy: 'S-writer-1',
+      designatedReviewer: 'S-rev-2',
+      status: 'requested'
+    }))
+    const validV2 = evaluateReviewReturn(dir, {
+      incomingReturn: { requestId: 'R2', resultDigest: d2, reviewerSession: 'S-rev-2', verdict: 'approved' }
+    })
+    assert.equal(validV2.status, 'valid-approval')
+    assert.equal(validV2.clearsCurrentWork, true)
+    assert.equal(validV2.reviewerSession, 'S-rev-2')
+
+    // 10. Fail-closed hold: malformed review-request.json cannot be overwritten by requestReviewIfAbsent.
+    writeFile(dir, 'project/review-request.json', '{bad json')
+    const blocked = requestReviewIfAbsent(dir, { requestId: 'R3', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2' })
+    assert.equal(blocked.created, false)
+    assert.equal(blocked.reason, 'hold-unknown-review-status')
+  } finally {
+    rmSync(recoveredDir, { recursive: true, force: true })
+    rmSync(bareDir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
