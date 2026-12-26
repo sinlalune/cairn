@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-022
   route: full
   status: running
-  current_step: S16
+  current_step: S17
   base_commit: d059ec2df87389ee6521a162685bbe9ee27de998
   branch: path/cp-cairn-022
   assigned_writer: cairn-unit
@@ -116,22 +116,23 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-25 (*« Enregistrer 
 - **S13** — complete (`steps/S13.md`, immutable): added sorted causal `proof` commit identities to `readReviewGate` and `isDeepStrictEqual(localGate.proof, recipientGate.proof)` to `verifyHandoff` (not requiring identical `HEAD`), rejecting local-only `R1` while remote has no review and local `R2` on same result pushed only to `other` then deleted remotely, while retaining both-never-reviewed (`'none'`), true `R2` (`'proven-shared'`), and peer metadata-only advance (`remoteTip !== HEAD`); 16/16 pass, `npm test` 421/421 pass after last code change; recorded 1 additional owner policy choice separately.
 - **S14** — complete (`steps/S14.md`, immutable): added `transferWriter` and `guardedWrite` (`C04`/`R05`) on disposable Git reusing `S13` `verifyHandoff`, proving read-only access to published state without presuming unpublished drafts or granting writes, refusing silence/`stop-requested`/`stop-received`/wrong/stale/tampered transfer and old-writer/`W3`/wrong-scope retries while preserving drafts and admitting only the designated successor after confirmed cessation and explicit scoped transfer (`authoritySource: 'scripted-fixture'`; 17/17 pass, `npm test` 422/422 pass after last code change); recorded 1 additional owner sequencing choice separately.
 - **S15** — complete (`steps/S15.md`, immutable): reproduced `S14` stale-clone overwrite and unrelated-repo write on `6ed28b0`, then bound authority to shared canonical per-worktree state (`.git/cairn-writer-lease.json`) with atomic `openSync(..., 'wx')` lock (`withLeaseLock`) and added a real two-process IPC-barrier test (zero sleeps, reusing `guardedWrite` directly) refusing `structuredClone(staleLease)` and mismatched canonical roots while preserving bytes/drafts and all `S14` controls (18/18 pass, `npm test` 423/423 pass after last code change); recorded 1 additional owner design choice separately.
-- **S16** — complete (`steps/S16.md`): executed real multi-step continuity trial in `/home/toure/projects/cairn-022-s16-trial` (`T0` `081ab75` failing → `T1` `ab4b558` passing → fresh `cairn-reviewer` 3 real findings → `T2` `953b57a` fix + boundary tests → fresh `cairn-reviewer` clean → `T3` scope-widening stop with clean bytes); `0` intra-unit orchestrator calls / owner relaunches, `1` scope-widening decision request / interruption; recorded `S16` owner choice separately.
+- **S16** — complete (`steps/S16.md`, immutable): executed real multi-step continuity trial (`T0` `081ab75` failing → `T1` `ab4b558` passing → fresh `cairn-reviewer` 3 real findings → `T2` `953b57a` fix + boundary tests → fresh `cairn-reviewer` clean → `T3` self-scripted local stop; corrected in `S17`: `0` decision requests sent/received, `2` synchronous review tool results rather than unsolicited notifications).
+- **S17** — complete (`steps/S17.md`): corrected `S16` reporting in `docs/modules/application.md` and `## Resume`, and executed a real cross-actor scope-widening escalation on disposable `/home/toure/projects/cairn-022-s17-trial` (`18a30a5`): distinct read-only `cairn-reviewer` proposed editing forbidden shared `src/shared/currency.js`; writer stopped before editing and sent `1` actual `ask_orchestrator` request (`0` owner calls during trial); Orchestrator independently verified pre-state and refused expansion (`A`); read-only reproduction confirmed `{ input: 1.005, output: 1 }` with all four SHA-256 digests unchanged.
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 358e589ba403ed34f1ac65233a8346d092546f22
-unit   : 16
+commit : ffec3682f52ebf870549f747301deb5bb8b32a87
+unit   : 17
 base   : d059ec2df87389ee6521a162685bbe9ee27de998
 trunk  : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
 ```
 
 ### Next action
 
-Await owner direction for `S17` (remaining bounded delegation/suspension controls `D10`–`D15`/`C03`/`C05`/`C06`/`C09`, and/or `tools/soundness.md` synthesis). Do not start `S17` or integration without explicit owner direction.
+Await owner direction for `S18` (remaining bounded delegation/suspension controls `D10`–`D15`/`C05`/`C06`/`C09`, and/or `tools/soundness.md` synthesis). Do not start `S18` or integration without explicit owner direction.
 
 ### Blockers
 
@@ -140,11 +141,12 @@ None.
 ### Observed runtime counters
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645`).
-- Runtime-required owner launch after registration: `1` (`S01`).
-- Owner choice of sequencing / design / policy: `15` (`S02`–`S16`; tracked separately from launch-only prompts and trial prompts).
+- Observed post-registration launch (between-unit): `1` (`S01`).
+- Observed owner choices of sequencing / design / policy (between-unit): `16` (`S02`–`S17`; observed user turns in this runtime, not proven universal necessity).
 - Owner prompts during `S05` reader dispatch: `0`.
-- Blind-discovery trial sessions: `6` fresh `gemini-helium` readers (`36` batched responses) + `3` Antigravity startup-only self-inventories (`0/0/9`, self-reports not telemetry).
-- Multi-step continuation trial (`S16` intra-unit `T0`–`T3`): `2` fresh `cairn-reviewer` reads, `0` orchestrator calls, `0` direct owner relaunches, `1` scope-widening decision request / interruption, `2` review notifications.
+- Blind-discovery trial (`S05`): `6` fresh `gemini-helium` readers (`36` batched responses) + `3` Antigravity startup-only self-inventories (`0/0/9`, self-reports not telemetry).
+- `S16` continuity trial (intra-unit `T0`–`T3`): `2` synchronous `cairn-reviewer` tool results (not unsolicited notifications), `0` orchestrator calls, `0` owner relaunches, `0` decision requests sent/received (`T3` was a self-scripted local stop).
+- `S17` escalation trial (intra-unit): `1` distinct read-only actor (`cairn-reviewer`), `1` actual `ask_orchestrator` pause & reply (refusal `A`), `0` owner calls during trial, `0` trial files modified.
 
 ### Reading order
 
