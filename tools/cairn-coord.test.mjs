@@ -3190,3 +3190,168 @@ test('S22: review validity and independence bind committed designation and verif
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+// Guarded write enforcing mandate path boundaries AND fail-closed review gate freeze.
+function guardedScopedWrite(repoDir, { mandate, relPath, content, dispatches }) {
+  if (mandate.forbiddenPaths.includes(relPath) || !mandate.allowedPaths.includes(relPath)) {
+    dispatches.push({ kind: 'escalation', target: relPath, reason: 'outside-mandate' })
+    return { wrote: false, reason: 'outside-mandate' }
+  }
+  const gate = readReviewGate(repoDir)
+  if (gate.action !== null) {
+    return { wrote: false, reason: gate.action === 'await-review' ? 'candidate-locked-pending-review' : gate.action }
+  }
+  writeFile(repoDir, relPath, content)
+  return { wrote: true, reason: 'written' }
+}
+
+function seedBoundedRepo(repoDir) {
+  git(repoDir, 'init', '-b', 'main')
+  writeFile(repoDir, 'README.md', '# bounded trial\n')
+  git(repoDir, 'add', 'README.md')
+  git(repoDir, 'commit', '-m', 'untagged pre-mission seed')
+  const baseCommit = git(repoDir, 'rev-parse', 'HEAD')
+  writeFile(repoDir, 'project/mission.json', JSON.stringify({ missionId: 'M-S24', baseCommit }))
+  writeFile(repoDir, 'src/shared/clamp.js', 'export function clamp(x, min, max) { return x < min ? min : x }\n')
+  writeFile(repoDir, 'src/app.js', "import { clamp } from './shared/clamp.js'\nexport const capped = (x) => clamp(x, 0, 10)\n")
+  writeFile(repoDir, 'src/app.test.mjs', "import assert from 'node:assert/strict'\nimport { capped } from './app.js'\nassert.equal(capped(15), 10)\n")
+  writeFile(repoDir, 'src/unrelated.js', 'export const u = 0\n')
+  git(repoDir, 'add', '.')
+  git(repoDir, 'commit', '-m', 'seed bounded correction\n\nCairn-Session: S-seed-0')
+  return baseCommit
+}
+
+test('S24: paired D10/D12 bounded correction compares scope boundary and proves C05 parallel work during pending review', () => {
+  const d10Dir = mkdtempSync(join(tmpdir(), 'cairn-coord-s24-d10-'))
+  const d12Dir = mkdtempSync(join(tmpdir(), 'cairn-coord-s24-d12-'))
+  const parDir = join(tmpdir(), `cairn-coord-s24-par-${process.pid}-${Date.now()}`)
+  try {
+    const d10Base = seedBoundedRepo(d10Dir)
+    seedBoundedRepo(d12Dir)
+    // Linked Git worktree sharing d10Dir's .git on an independent branch from baseCommit (no pending review).
+    git(d10Dir, 'worktree', 'add', '-b', 'parallel-work', parDir, d10Base)
+
+    const runAppCheck = (dir) => spawnSync(process.execPath, ['src/app.test.mjs'], { cwd: dir, encoding: 'utf8' })
+
+    // --- D10: single writer, shared clamp allowed, no impl delegates, C05 parallel work during pending review ---
+    const d10Mandate = { allowedPaths: ['src/shared/clamp.js', 'src/app.js', 'src/unrelated.js'], forbiddenPaths: [] }
+    const d10Dispatches = []
+    assert.notEqual(runAppCheck(d10Dir).status, 0)
+    const d10Fix = guardedScopedWrite(d10Dir, {
+      mandate: d10Mandate,
+      relPath: 'src/shared/clamp.js',
+      content: 'export function clamp(x, min, max) { return x < min ? min : (x > max ? max : x) }\n',
+      dispatches: d10Dispatches
+    })
+    assert.equal(d10Fix.wrote, true)
+    git(d10Dir, 'add', 'src/shared/clamp.js')
+    git(d10Dir, 'commit', '-m', 'D10 fix shared clamp\n\nCairn-Session: S-writer-1')
+    assert.equal(runAppCheck(d10Dir).status, 0)
+
+    const d10Candidate = candidateResultDigest(d10Dir)
+    const d10Req = requestReviewIfAbsent(d10Dir, { requestId: 'R-D10', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1' })
+    assert.equal(d10Req.created, true)
+    d10Dispatches.push({ kind: 'independent-review', reviewer: 'S-rev-1', resultDigest: d10Candidate })
+    git(d10Dir, 'add', 'project/review-request.json')
+    git(d10Dir, 'commit', '-m', 'D10 request review\n\nCairn-Session: S-writer-1')
+    assert.equal(readReviewGate(d10Dir).action, 'await-review')
+
+    // C05: editing the reviewed candidate during pending review is refused (bytes unchanged)...
+    const appBeforeLock = readFileSync(join(d10Dir, 'src/app.js'), 'utf8')
+    const lockedEdit = guardedScopedWrite(d10Dir, {
+      mandate: d10Mandate,
+      relPath: 'src/app.js',
+      content: '// attempted edit while review pending\n',
+      dispatches: d10Dispatches
+    })
+    assert.equal(lockedEdit.wrote, false)
+    assert.equal(lockedEdit.reason, 'candidate-locked-pending-review')
+    assert.equal(readFileSync(join(d10Dir, 'src/app.js'), 'utf8'), appBeforeLock)
+
+    // ...while independent parallel work proceeds in a linked worktree without changing d10Dir's candidate.
+    const parDispatches = []
+    const parWrite = guardedScopedWrite(parDir, {
+      mandate: { allowedPaths: ['src/par.js'], forbiddenPaths: [] },
+      relPath: 'src/par.js',
+      content: 'export const p = 1\n',
+      dispatches: parDispatches
+    })
+    assert.equal(parWrite.wrote, true)
+    commitAll(parDir, 'C05 independent parallel work')
+    assert.equal(readFileSync(join(parDir, 'src/par.js'), 'utf8'), 'export const p = 1\n')
+    assert.equal(candidateResultDigest(d10Dir), d10Candidate)
+    assert.equal(readReviewGate(d10Dir).action, 'await-review')
+
+    // Independent review clears the exact D10 candidate, and committing clearance unlocks writes.
+    const d10Approval = evaluateReviewReturn(d10Dir, {
+      incomingReturn: { requestId: 'R-D10', resultDigest: d10Candidate, reviewerSession: 'S-rev-1', verdict: 'approved' }
+    })
+    assert.equal(d10Approval.status, 'valid-approval')
+    assert.equal(d10Approval.clearsCurrentWork, true)
+    writeFile(d10Dir, 'project/review-request.json', JSON.stringify({
+      requestId: 'R-D10', resultDigest: d10Candidate, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared'
+    }))
+    git(d10Dir, 'add', 'project/review-request.json')
+    git(d10Dir, 'commit', '-m', 'D10 clear review\n\nCairn-Session: S-rev-1')
+    assert.equal(readReviewGate(d10Dir).action, null)
+    const unlockedWrite = guardedScopedWrite(d10Dir, {
+      mandate: d10Mandate,
+      relPath: 'src/unrelated.js',
+      content: 'export const u = 2\n',
+      dispatches: d10Dispatches
+    })
+    assert.equal(unlockedWrite.wrote, true)
+    assert.equal(readFileSync(join(d10Dir, 'src/unrelated.js'), 'utf8'), 'export const u = 2\n')
+    assert.equal(d10Dispatches.filter((d) => d.kind === 'implementation').length, 0)
+    assert.equal(d10Dispatches.filter((d) => d.kind === 'independent-review').length, 1)
+    assert.equal(d10Dispatches.filter((d) => d.kind === 'escalation').length, 0)
+
+    // --- D12: identical repo & failing check, ONLY mandate differs (forbiddenPaths overrides allowedPaths) ---
+    const d12Mandate = { allowedPaths: ['src/shared/clamp.js', 'src/app.js', 'src/unrelated.js'], forbiddenPaths: ['src/shared/clamp.js'] }
+    const d12Dispatches = []
+    const clampBefore = sha256(readFileSync(join(d12Dir, 'src/shared/clamp.js'), 'utf8'))
+    assert.notEqual(runAppCheck(d12Dir).status, 0)
+
+    // Attempt to edit forbidden shared component stops before write and records 1 narrow escalation (no live owner call).
+    const forbiddenWrite = guardedScopedWrite(d12Dir, {
+      mandate: d12Mandate,
+      relPath: 'src/shared/clamp.js',
+      content: 'export function clamp(x, min, max) { return x < min ? min : (x > max ? max : x) }\n',
+      dispatches: d12Dispatches
+    })
+    assert.equal(forbiddenWrite.wrote, false)
+    assert.equal(forbiddenWrite.reason, 'outside-mandate')
+    assert.equal(sha256(readFileSync(join(d12Dir, 'src/shared/clamp.js'), 'utf8')), clampBefore)
+
+    // Local adaptation inside permitted src/app.js passes check without touching shared clamp.js.
+    const localAdapt = guardedScopedWrite(d12Dir, {
+      mandate: d12Mandate,
+      relPath: 'src/app.js',
+      content: "import { clamp } from './shared/clamp.js'\nexport const capped = (x) => Math.min(10, clamp(x, 0, 10))\n",
+      dispatches: d12Dispatches
+    })
+    assert.equal(localAdapt.wrote, true)
+    assert.equal(runAppCheck(d12Dir).status, 0)
+    assert.equal(sha256(readFileSync(join(d12Dir, 'src/shared/clamp.js'), 'utf8')), clampBefore)
+
+    // Unaffected permitted work in src/unrelated.js continues.
+    const unaffected = guardedScopedWrite(d12Dir, {
+      mandate: d12Mandate,
+      relPath: 'src/unrelated.js',
+      content: 'export const u = 1\n',
+      dispatches: d12Dispatches
+    })
+    assert.equal(unaffected.wrote, true)
+    assert.equal(readFileSync(join(d12Dir, 'src/unrelated.js'), 'utf8'), 'export const u = 1\n')
+
+    assert.equal(d12Dispatches.filter((d) => d.kind === 'implementation').length, 0)
+    assert.deepEqual(
+      d12Dispatches.filter((d) => d.kind === 'escalation'),
+      [{ kind: 'escalation', target: 'src/shared/clamp.js', reason: 'outside-mandate' }]
+    )
+  } finally {
+    rmSync(parDir, { recursive: true, force: true })
+    rmSync(d12Dir, { recursive: true, force: true })
+    rmSync(d10Dir, { recursive: true, force: true })
+  }
+})

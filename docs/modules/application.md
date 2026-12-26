@@ -627,7 +627,18 @@ reviewer is rejected as non-independent; and a reviewer who edits the
 candidate (even on a merged side branch) enters Git's contributor history
 until a distinct fresh reviewer (`S-rev-2`) approves. Self-declared
 `Cairn-Session` trailers and scripted session strings do not cryptographically
-authenticate real actors or harnesses.
+authenticate real actors or harnesses. Paired `D10`/`D12` and `C05` controls
+(`guardedScopedWrite`, `seedBoundedRepo`) compare the exact same failing →
+passing correction on two disposable Git repos varying only the mandate path
+boundary: `D10` completes with one writer (`0` implementation delegates),
+freezes edits to the reviewed candidate on any non-null `readReviewGate`
+action (`await-review` or hold), proves independent parallel work proceeds in
+a linked `git worktree` without altering the reviewed digest (`C05`), and
+clears via one independent review (`S-rev-1`) before unlocking writes; `D12`
+stops before writing forbidden shared `src/shared/clamp.js` (`forbiddenPaths`
+overrides `allowedPaths`, bytes unchanged, `1` narrow scripted escalation, zero
+live owner calls), allows local adaptation in `src/app.js` to pass the check,
+and continues unaffected permitted work in `src/unrelated.js`.
 All automated checks remain
 `scripted`.
 

@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-022
   route: full
   status: running
-  current_step: S23
+  current_step: S24
   base_commit: d059ec2df87389ee6521a162685bbe9ee27de998
   branch: path/cp-cairn-022
   assigned_writer: cairn-unit
@@ -123,22 +123,23 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-25 (*« Enregistrer 
 - **S20** — complete (`steps/S20.md`, immutable): bound `guardedWrite` inside both `S15` and `S20` workers to immutable `SESSION_ID` (`{ ...msg, actorSession: SESSION_ID }`), blocking spoofed `msg.actorSession` writes on real bytes (`third` spoofing `primary`, `W1` spoofing `W2`, and old `primary` spoofing `third` after explicit `R05` transfer) while admitting legitimate `primary` and transferred `third`; replaced `relayTo` with primary-originated `relayFrames` (`{ to, payload: { cmd: 'stop', generation, from: 'primary' } }`), withheld then transparently routed unchanged by coordinator (19/19 pass, `npm test` 424/424 pass after last edit); recorded 1 additional owner sequencing choice separately.
 - **S21** — complete (`steps/S21.md`, immutable): added `withBudgetLock`, `readBudget`, `reserveSharedCredit`, `confirmSharedCredit`, `lookupVersionResult`, and Test 20 (`D11`/`C06`) running two real Node child processes (`M1`, `M2`) in distinct disposable Git missions competing for one simulated paid credit with atomic `openSync(..., 'wx')` lockfile, `EEXIST` `'lock-busy'` handling (with `lookupVersionResult` failing closed to `null`), immutable `SESSION_ID` binding on both `paid-dispatch` and `confirm`, on-disk `reservedBeforeDispatch: true` verification against `calls.log`, restart/retry non-replay, single-factor wrong/duplicate confirmations, exhaustion blocking `vA2` without substituting `vA`, positive `(CP-M1, vA)` lookup, and independent free work on `M2` (20/20 pass, `npm test` 425/425 pass after last edit); recorded 1 additional owner sequencing choice separately.
 - **S22** — complete (`steps/S22.md`, immutable): added `candidateContributors` (`--full-history`, shallow refusal, `REVIEW_METADATA_FILES` excluded, failing closed on dirty candidate or missing `Cairn-Session:` trailer), `requestReviewIfAbsent` (refusing `await-review` and fail-closed `readReviewGate` holds), `evaluateReviewReturn` (reading live on-disk `project/review-request.json` and `readReviewGate` directly, validating non-empty trimmed IDs/designation, refusing unversioned/wrong-ID/late/undesignated/adverse/non-independent returns), `buildNoSubagentHandoff` (`reviewCompleted: false`, `authorizesWrites: false`), and Test 21 (`D14`/`D15`) including reviewer-becomes-contributor requiring fresh `S-rev-2` for `v2` (21/21 pass, `npm test` 426/426 pass after last edit); recorded 1 additional owner sequencing choice separately.
-- **S23** — complete (`steps/S23.md`): added `readCleanHeadFile` and `readMissionBase` (`%H %P` + `ls-tree` single-originating-revision check on `project/mission.json`), bound `evaluateReviewReturn` strictly to committed `HEAD:project/review-request.json` (refusing unstaged/staged reassignment) with trimmed `reviewer` comparison, and bounded `candidateContributors` to `--full-history ${baseCommit}..HEAD` (excluding `REVIEW_METADATA_FILES` + `project/mission.json`) so pre-mission untagged seeds and prior `README.md` edits do not disqualify while missing/dirty/altered/non-ancestor/non-prior mission bases, shallow history, dirty candidate files, merged side-branch reviewer edits, and in-mission untagged commits fail closed (21/21 pass, `npm test` 426/426 pass after last edit); recorded 1 additional owner policy choice separately.
+- **S23** — complete (`steps/S23.md`, immutable): added `readCleanHeadFile` and `readMissionBase` (`%H %P` + `ls-tree` single-originating-revision check on `project/mission.json`), bound `evaluateReviewReturn` strictly to committed `HEAD:project/review-request.json` (refusing unstaged/staged reassignment) with trimmed `reviewer` comparison, and bounded `candidateContributors` to `--full-history ${baseCommit}..HEAD` (excluding `REVIEW_METADATA_FILES` + `project/mission.json`) so pre-mission untagged seeds and prior `README.md` edits do not disqualify while missing/dirty/altered/non-ancestor/non-prior mission bases, shallow history, dirty candidate files, merged side-branch reviewer edits, and in-mission untagged commits fail closed (21/21 pass, `npm test` 426/426 pass after last edit); recorded 1 additional owner policy choice separately.
+- **S24** — complete (`steps/S24.md`): added `guardedScopedWrite` (fail-closed `gate.action !== null`, `forbiddenPaths` overriding `allowedPaths`), `seedBoundedRepo`, and Test 22 comparing the same failing → passing correction on identical disposable Git repos varying only the mandate path boundary — `D10` completes with one writer (`0` implementation delegates), locks candidate edits during `await-review`, proves `C05` independent parallel work proceeds in a linked `git worktree` without altering the reviewed digest, clears via one fresh `S-rev-1` review, and unlocks after committed clearance; `D12` stops before writing forbidden shared `src/shared/clamp.js` (`1` narrow scripted escalation, zero live owner calls), passes via local adaptation in `src/app.js`, and continues unaffected work in `src/unrelated.js` (22/22 pass, `npm test` 427/427 pass after last edit); recorded 1 additional owner sequencing choice separately.
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : d44208f3a9b4cc8a733a1e7a28d2e8f6482eb7d3
-unit   : 23
+commit : dd0550ecfb1ffbee6178b5e352ce523ae848dd94
+unit   : 24
 base   : d059ec2df87389ee6521a162685bbe9ee27de998
 trunk  : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
 ```
 
 ### Next action
 
-Await owner direction for `S24` (remaining `D10`/`D12` controls and/or `tools/soundness.md` synthesis). Do not start `S24` or integration without explicit owner direction.
+Await owner direction for `S25` (`tools/soundness.md` synthesis and path-closing review). Do not start `S25` or integration without explicit owner direction.
 
 ### Blockers
 
@@ -148,7 +149,7 @@ None.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `22` (`S02`–`S23`; observed user turns in this runtime, not proven universal necessity).
+- Observed owner choices of sequencing / design / policy (between-unit): `23` (`S02`–`S24`; observed user turns in this runtime, not proven universal necessity).
 - Owner prompts during `S05` reader dispatch: `0`.
 - Blind-discovery trial (`S05`): `6` fresh `gemini-helium` readers (`36` batched responses) + `3` Antigravity startup-only self-inventories (`0/0/9`, self-reports not telemetry).
 - `S16` continuity trial (intra-unit `T0`–`T3`): `2` synchronous `cairn-reviewer` tool results (not unsolicited notifications), `0` orchestrator calls, `0` owner relaunches, `0` decision requests sent/received (`T3` was a self-scripted local stop).
@@ -159,6 +160,7 @@ None.
 - `S21` shared-credit fixture (automated 2-process fixture): `0` owner calls; scripted identities/confirmations and simulated paid calls distinct from live providers.
 - `S22` review-independence fixture: `0` owner calls; self-declared `Cairn-Session:` trailers and scripted session strings do not cryptographically authenticate real actors or harnesses.
 - `S23` mission-base / designation fixture: `0` owner calls; self-declared `Cairn-Session:` trailers and scripted session strings do not cryptographically authenticate real actors or harnesses.
+- `S24` paired `D10`/`D12`/`C05` fixture: `0` owner calls; scripted identities, dispatches, and escalation distinct from live owner solicitation.
 
 ### Reading order
 
