@@ -521,7 +521,7 @@ all automated actors are `scripted`/`simulated`.
 
 ## Experimental coordination fixture (`tools/cairn-coord.test.mjs`)
 
-[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `24` automated
+[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `25` automated
 tests on disposable Git repositories outside `package.json`'s `"files"` delivery
 list. Active kit tools (`tools/cairn-check.mjs`, `tools/cairn.mjs`), installed
 skills, workflows, ADRs, and specification remain untouched.
@@ -541,7 +541,8 @@ skills, workflows, ADRs, and specification remain untouched.
   unavailable local method; `D08` (`applyExperimentalUpdate`) updates only
   proven pristine managed files under `skills/` (unknown baseline or
   project-owned paths preserved byte-for-byte; guarantees credited only from
-  currently `resolved` providers) — distinct from the unchanged
+  currently `resolved` kit providers or explicitly authorized, scoped project
+  supplements) — distinct from the unchanged
   `tools/cairn.mjs` installer; `D09` proposes improvements without installing.
 
 ### Action eligibility, causal review evidence, and consultation (`D01`–`D04`, `D14`–`D15`, `R04`, `R06`)
@@ -643,7 +644,19 @@ skills, workflows, ADRs, and specification remain untouched.
   `candidateContributors(repoDir, targetRef)` evaluates reviewer independence
   at each approval commit while still checking cleanliness and attribution at
   `HEAD`.
-- **Open findings retained for later:** `D06`, `D08`–`D10`, `M02`, and
+- **Positive guarantee coverage & enforced update validation holds (`S31`, `D06`/`D08`):**
+  `entryResolution` requires positive `guarantees:` coverage of mandatory
+  project-override floors (`cairn-unit` requires `independent-review`) and
+  never trusts absence of `drops_guarantees`. `applyExperimentalUpdate` derives
+  new requirements directly from incoming kit frontmatter vs pre-update on-disk
+  `SKILL.md` frontmatter, preserves customized and unmanaged files
+  byte-for-byte, separates `declaredCapabilities` from `checksPerformed` (`[]`),
+  credits only resolved kit providers or explicitly authorized, scoped,
+  currently resolved project supplement providers, and persists merged
+  `project/validation-holds.json`. `authorizeAction` enforces active holds on
+  affected `product-edit` while unaffected work proceeds and independent
+  review remains required after supplement restoration.
+- **Open findings retained for later:** `D09`, `D10`, `M02`, and
   documentation duplication findings remain open.
 
 ### Observed fresh-session & runtime trials (distinct from scripted fixtures)
@@ -674,8 +687,8 @@ skills, workflows, ADRs, and specification remain untouched.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `29`
-  (`S02`–`S30`; observed user turns in this runtime, not proven universal
+- Observed owner choices of sequencing / design / policy (between-unit): `30`
+  (`S02`–`S31`; observed user turns in this runtime, not proven universal
   necessity).
 - **Declared vs proven guarantees:** Safeguards above are **prototype-only**
   inside `tools/cairn-coord.test.mjs`; active `tools/cairn.mjs`,

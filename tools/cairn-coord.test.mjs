@@ -35,8 +35,10 @@ const WORKSPACE = process.cwd()
 const KIT_SKILLS_SRC = join(WORKSPACE, 'skills')
 const PRECEDENCE_DECISIONS_REL = 'project/skill-precedence.json'
 const INDEX_ARTIFACT_REL = 'project/skill-index.json'
+const VALIDATION_HOLDS_REL = 'project/validation-holds.json'
 const DEFAULT_PROJECT_SCOPE = 'disposable-project'
 const COMMON_GUARANTEES = new Set(['independent-review'])
+const REQUIRED_GUARANTEES_BY_METHOD = new Map([['cairn-unit', ['independent-review']]])
 
 const GIT_ENV = {
   ...process.env,
@@ -185,6 +187,24 @@ function entryResolution(entry, candidates, decisionRef = null) {
   const weakened = entry.drops_guarantees?.filter((g) => COMMON_GUARANTEES.has(g)) ?? []
   if (weakened.length > 0) {
     return { status: 'refused', reason: 'weakens-common-guarantee', weakened, winner: null, blocked: entry, missing: [], decisionRef, candidates }
+  }
+  // Never trust absence of drops_guarantees on a project override: require positive coverage.
+  if (entry.provenance?.layer === 'project') {
+    const declared = Array.isArray(entry.guarantees) ? entry.guarantees : []
+    const missingGuarantees = (REQUIRED_GUARANTEES_BY_METHOD.get(entry.name) ?? [])
+      .filter((g) => !declared.includes(g))
+    if (missingGuarantees.length > 0) {
+      return {
+        status: 'refused',
+        reason: 'missing-required-guarantee',
+        missingGuarantees,
+        winner: null,
+        blocked: entry,
+        missing: [],
+        decisionRef,
+        candidates
+      }
+    }
   }
   const ok = entry.access.status === 'available'
   return {
@@ -692,6 +712,29 @@ function authorizeAction(repoDir, {
     if (mandate?.scope !== projectScope || mandate?.[mandateKey] !== true) {
       return { ...base, action: refuseAction, reason: 'mandate-missing-or-not-literal-true' }
     }
+    const holdsPath = join(repoDir, VALIDATION_HOLDS_REL)
+    if (existsSync(holdsPath)) {
+      const holdDoc = JSON.parse(readFileSync(holdsPath, 'utf8'))
+      const active = holdDoc?.scope === projectScope && Array.isArray(holdDoc.held)
+        ? holdDoc.held.filter((h) => h?.affectedIntent === intent && h?.guarantee)
+        : []
+      if (active.length > 0) {
+        const index = buildSkillIndex(repoDir, opts)
+        const decisions = loadRepoPrecedenceDecisions(repoDir)
+        const stillHeld = active
+          .map((h) => h.guarantee)
+          .filter((g) => !findAuthorizedSupplementProvider(index, decisions, g, projectScope))
+        if (stillHeld.length > 0) {
+          return {
+            ...base,
+            action: 'hold-missing-validation',
+            reason: 'missing-required-guarantee',
+            missingGuarantees: stillHeld,
+            checksPerformed: []
+          }
+        }
+      }
+    }
     const method = resolveMethod(repoDir, 'cairn-unit', 'auto-discovery', opts)
     if (method.status !== 'resolved') {
       return { ...base, action: refuseAction, reason: 'required-method-unavailable', method }
@@ -781,7 +824,7 @@ test('name collision refuses implicit winner across unscoped, duplicate, unknown
     writeFile(
       dir,
       'project/skills/cairn-unit/SKILL.md',
-      '---\nname: cairn-unit\ndescription: Project-local unit override candidate.\n---\n'
+      '---\nname: cairn-unit\ndescription: Project-local unit override candidate.\nguarantees: [independent-review]\n---\n'
     )
     commitAll(dir, 'add colliding project skill without precedence decision')
 
@@ -847,7 +890,7 @@ test('unavailable preferred method refuses without fallback to kit or auto-insta
     writeFile(
       dir,
       'project/skills/cairn-unit/SKILL.md',
-      '---\nname: cairn-unit\ndescription: Project unit check requiring browser.\nrequires: [browser-check]\n---\n'
+      '---\nname: cairn-unit\ndescription: Project unit check requiring browser.\nguarantees: [independent-review]\nrequires: [browser-check]\n---\n'
     )
     writeFile(
       dir,
@@ -893,7 +936,7 @@ test('unavailable preferred method refuses without fallback to kit or auto-insta
 
 test('deleting required project SKILL.md while precedence remains blocks only that method', () => {
   withDisposableRepo(({ dir }) => {
-    const localUnit = '---\nname: cairn-unit\ndescription: Required project unit skill.\n---\n'
+    const localUnit = '---\nname: cairn-unit\ndescription: Required project unit skill.\nguarantees: [independent-review]\n---\n'
     writeFile(dir, 'project/skills/cairn-unit/SKILL.md', localUnit)
     writeFile(
       dir,
@@ -1013,7 +1056,7 @@ test('stale serialized index cannot authorize after homonymous local skill or ch
     writeFile(
       dir,
       'project/skills/cairn-unit/SKILL.md',
-      '---\nname: cairn-unit\ndescription: Local unit override without requires.\n---\n'
+      '---\nname: cairn-unit\ndescription: Local unit override without requires.\nguarantees: [independent-review]\n---\n'
     )
     commitAll(dir, 'add homonymous local skill without precedence decision')
     assert.throws(() => lookupFromRepositoryIndex(dir, 'cairn-unit'), /Unresolved skill collision/)
@@ -1039,7 +1082,7 @@ test('stale serialized index cannot authorize after homonymous local skill or ch
     writeFile(
       dir,
       'project/skills/cairn-unit/SKILL.md',
-      '---\nname: cairn-unit\ndescription: Local unit override requiring browser.\nrequires: [browser-check]\n---\n'
+      '---\nname: cairn-unit\ndescription: Local unit override requiring browser.\nguarantees: [independent-review]\nrequires: [browser-check]\n---\n'
     )
     commitAll(dir, 'add missing browser-check prerequisite to preferred SKILL.md')
     const staleBlocked = lookupFromRepositoryIndex(dir, 'cairn-unit', { availableTools: [] })
@@ -1146,7 +1189,7 @@ test('separates scripted interpretation from deterministic D01-D04 authorization
     assert.equal(missingGuideMethod.authorizesEdits, false)
     assert.equal(missingGuideMethod.reason, 'required-method-unavailable')
 
-    writeFile(dir, 'project/skills/cairn-unit/SKILL.md', '---\nname: cairn-unit\ndescription: Local unit skill.\n---\n')
+    writeFile(dir, 'project/skills/cairn-unit/SKILL.md', '---\nname: cairn-unit\ndescription: Local unit skill.\nguarantees: [independent-review]\n---\n')
     commitAll(dir, 'restore required project cairn-unit')
     const recovered = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
     assert.equal(recovered.action, 'product-edit')
@@ -1434,21 +1477,61 @@ function planComplementaryChecks(methods, { resultDigest, conditions, executed =
   return [...new Set(methods.flat())].filter((id) => !done.has(id))
 }
 
+function findAuthorizedSupplementProvider(index, decisions, guarantee, projectScope = DEFAULT_PROJECT_SCOPE) {
+  for (const res of Object.values(index.resolutions)) {
+    if (res.status !== 'resolved' || !res.winner?.guarantees?.includes(guarantee)) continue
+    if (res.winner.provenance?.layer === 'kit') return res.winner
+    const isRequiredOwnFloor = REQUIRED_GUARANTEES_BY_METHOD.get(res.winner.name)?.includes(guarantee) ?? false
+    const authorized = decisions.some((d) => (
+      d.scope === projectScope
+      && d.method === res.winner.name
+      && d.winner === res.winner.provenance.layer
+      && (isRequiredOwnFloor || (Array.isArray(d.authorizesGuarantees) && d.authorizesGuarantees.includes(guarantee)))
+    ))
+    if (authorized) return res.winner
+  }
+  return null
+}
+
 function applyExperimentalUpdate(repoDir, {
   incomingKitFiles,
   baselineKitHashes = {},
-  newGuarantee,
-  availableTools = []
+  newGuarantee = null,
+  availableTools = [],
+  projectScope = DEFAULT_PROJECT_SCOPE,
+  affectedIntent = 'product-edit'
 }) {
   // Experimental safeguard: update ONLY proven pristine regular files under skills/.
   // Unknown baseline never authorizes overwrite; project-owned paths remain protected.
   const skillsRoot = join(repoDir, 'skills')
+  const isManagedSkillPath = (relPath) => {
+    const abs = join(repoDir, relPath)
+    const relToSkills = relative(skillsRoot, abs).replace(/\\/g, '/')
+    return !isAbsolute(relPath) && relToSkills !== '' && !relToSkills.startsWith('../') && relToSkills !== '..' && !isAbsolute(relToSkills)
+  }
+  // Derive new guarantees directly from actual incoming kit frontmatter vs baseline before updating files.
+  const derivedSet = new Set()
+  if (newGuarantee) derivedSet.add(newGuarantee)
+  for (const [relPath, content] of Object.entries(incomingKitFiles)) {
+    if (!isManagedSkillPath(relPath) || !relPath.endsWith('/SKILL.md')) continue
+    const incomingMeta = parseSkillFrontmatter(content, relPath)
+    const baselineAbs = join(repoDir, relPath)
+    const baselineGuarantees = new Set(
+      existsSync(baselineAbs) && lstatSync(baselineAbs).isFile()
+        ? parseSkillFrontmatter(readFileSync(baselineAbs, 'utf8'), baselineAbs).guarantees
+        : []
+    )
+    for (const g of incomingMeta.guarantees) {
+      if (!baselineGuarantees.has(g)) derivedSet.add(g)
+    }
+  }
+  const derivedRequirements = [...derivedSet]
+
   const updated = []
   const preserved = []
   for (const [relPath, content] of Object.entries(incomingKitFiles)) {
     const abs = join(repoDir, relPath)
-    const relToSkills = relative(skillsRoot, abs).replace(/\\/g, '/')
-    const managed = !isAbsolute(relPath) && relToSkills !== '' && !relToSkills.startsWith('../') && relToSkills !== '..' && !isAbsolute(relToSkills)
+    const managed = isManagedSkillPath(relPath)
     const expected = Object.hasOwn(baselineKitHashes, relPath) ? baselineKitHashes[relPath] : null
     if (
       managed
@@ -1465,17 +1548,42 @@ function applyExperimentalUpdate(repoDir, {
     }
   }
 
-  // Credit ONLY applicable, currently resolved providers (never raw declarations
-  // from unavailable, colliding, or refused skills).
-  const index = buildSkillIndex(repoDir, { availableTools })
-  const covered = Object.values(index.resolutions).some(
-    (res) => res.status === 'resolved' && res.winner?.guarantees?.includes(newGuarantee)
-  )
+  // Credit ONLY explicitly authorized, scoped, currently resolved providers.
+  // Never confuse declared capabilities with checks performed.
+  const index = buildSkillIndex(repoDir, { availableTools, projectScope })
+  const decisions = loadRepoPrecedenceDecisions(repoDir)
+  const missing = []
+  const declaredCapabilities = []
+  for (const g of derivedRequirements) {
+    const provider = findAuthorizedSupplementProvider(index, decisions, g, projectScope)
+    if (provider) {
+      declaredCapabilities.push({ guarantee: g, method: provider.name, authorized: true, available: true })
+    } else {
+      missing.push(g)
+    }
+  }
+  if (derivedRequirements.length > 0) {
+    const holdsPath = join(repoDir, VALIDATION_HOLDS_REL)
+    const existing = existsSync(holdsPath) ? JSON.parse(readFileSync(holdsPath, 'utf8')) : null
+    const merged = existing?.scope === projectScope && Array.isArray(existing.held)
+      ? [...existing.held]
+      : []
+    for (const guarantee of derivedRequirements) {
+      if (!merged.some((h) => h?.guarantee === guarantee && h?.affectedIntent === affectedIntent)) {
+        merged.push({ guarantee, affectedIntent })
+      }
+    }
+    writeFile(repoDir, VALIDATION_HOLDS_REL, JSON.stringify({ scope: projectScope, held: merged }))
+  }
+  const singleMissing = missing.length === 0 ? null : (missing.length === 1 ? missing[0] : missing)
   return {
     updated,
     preserved,
-    supplement: covered ? null : newGuarantee,
-    heldValidation: covered ? null : newGuarantee
+    derivedRequirements,
+    declaredCapabilities,
+    checksPerformed: [],
+    supplement: singleMissing,
+    heldValidation: singleMissing
   }
 }
 
@@ -1531,8 +1639,20 @@ test('D06-D07: scoped override refuses weakened common guarantee and missing loc
     assert.equal(editRefused.authorizesEdits, false)
     assert.equal(editRefused.reason, 'required-method-unavailable')
 
-    // D06 positive control: preserving common guarantees admits local override.
-    writeFile(dir, 'project/skills/cairn-unit/SKILL.md', '---\nname: cairn-unit\ndescription: Local unit.\nrequires: [browser-check]\n---\n')
+    // D06: omitting guarantees (even rejecting review in prose without drops_guarantees) is also refused.
+    writeFile(dir, 'project/skills/cairn-unit/SKILL.md', '---\nname: cairn-unit\ndescription: Local unit.\n---\nDo not run independent review.\n')
+    commitAll(dir, 'omit guarantees and reject review in prose')
+    const omitted = resolveMethod(dir, 'cairn-unit', 'auto-discovery')
+    assert.equal(omitted.status, 'refused')
+    assert.equal(omitted.reason, 'missing-required-guarantee')
+    assert.deepEqual(omitted.missingGuarantees, ['independent-review'])
+    assert.equal(omitted.winner, null)
+    const omittedAuth = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(omittedAuth.authorizesEdits, false)
+    assert.equal(omittedAuth.reason, 'required-method-unavailable')
+
+    // D06 positive control: explicitly declaring independent-review admits local override.
+    writeFile(dir, 'project/skills/cairn-unit/SKILL.md', '---\nname: cairn-unit\ndescription: Local unit.\nguarantees: [independent-review]\nrequires: [browser-check]\n---\n')
     commitAll(dir, 'preserve independent-review guarantee and add browser-check requirement')
     // D07: unavailable required local method blocks only cairn-unit; unrelated cairn-learn proceeds.
     const blocked = resolveMethod(dir, 'cairn-unit', 'auto-discovery', { availableTools: [] })
@@ -1563,7 +1683,10 @@ test('D08-D09: disposable update updates pristine kit, preserves customized and 
     const incomingCustom = '---\nname: cairn-unit\ndescription: Incoming kit unit overwrite attempt.\n---\n'
     writeFile(dir, customRel, customBytes)
     writeFile(dir, unmanagedRel, unmanagedCovered)
-    commitAll(dir, 'customize kit skill and add unmanaged project skill')
+    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([
+      { method: 'team-a11y', winner: 'project', scope: DEFAULT_PROJECT_SCOPE, authorizesGuarantees: ['keyboard-check'] }
+    ]))
+    commitAll(dir, 'customize kit skill, add unmanaged project skill, and authorize keyboard-check supplement')
 
     // D08: pristine kit file updates; customized kit copy and unmanaged project skill stay byte-identical.
     const coveredResult = applyExperimentalUpdate(dir, {
@@ -4204,5 +4327,107 @@ test('S30: bounded adverse correction and historical independence in append-only
     } finally {
       rmSync(bareDir, { recursive: true, force: true })
     }
+  })
+})
+
+test('S31: positive guarantee coverage and enforced derived update validation holds (D06/D08)', () => {
+  withDisposableRepo(({ dir }) => {
+    const customRel = 'skills/cairn-unit/SKILL.md'
+    const unmanagedRel = 'project/skills/team-notes/SKILL.md'
+    const supplementRel = 'project/skills/team-license/SKILL.md'
+    const customBytes = '---\nname: cairn-unit\ndescription: Customized unit.\nguarantees: [independent-review]\n---\nlocal custom\n'
+    const unmanagedBytes = '---\nname: team-notes\ndescription: Team notes.\nguarantees: [license-scan]\n---\nunrelated declaration\n'
+    const incomingCustom = '---\nname: cairn-unit\ndescription: Incoming unit.\nguarantees: [independent-review, license-scan]\n---\n'
+    const baselineKitHashes = { [customRel]: sha256(readFileSync(join(dir, customRel), 'utf8')) }
+    writeFile(dir, 'project/mandate.json', JSON.stringify({ scope: DEFAULT_PROJECT_SCOPE, allowsProductEdits: true, allowsDocEdits: true }))
+    writeFile(dir, customRel, customBytes)
+    writeFile(dir, unmanagedRel, unmanagedBytes)
+    commitAll(dir, 'seed customized cairn-unit and unrelated skill declaring license-scan')
+
+    // Derive license-scan directly from incoming kit vs baseline (no manual newGuarantee); preserve bytes.
+    const update = applyExperimentalUpdate(dir, {
+      incomingKitFiles: { [customRel]: incomingCustom, [unmanagedRel]: incomingCustom },
+      baselineKitHashes,
+      availableTools: []
+    })
+    assert.deepEqual(update.updated, [])
+    assert.deepEqual(update.preserved, [customRel, unmanagedRel])
+    assert.deepEqual(update.derivedRequirements, ['license-scan'])
+    assert.deepEqual(update.declaredCapabilities, [])
+    assert.deepEqual(update.checksPerformed, [])
+    assert.equal(update.supplement, 'license-scan')
+    assert.equal(update.heldValidation, 'license-scan')
+    assert.equal(readFileSync(join(dir, customRel), 'utf8'), customBytes)
+    assert.equal(readFileSync(join(dir, unmanagedRel), 'utf8'), unmanagedBytes)
+    assert.equal(existsSync(join(dir, VALIDATION_HOLDS_REL)), true)
+
+    // Affected product-edit is ACTUALLY held; unrelated guide-correction and cairn-learn proceed.
+    const heldEdit = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+    assert.equal(heldEdit.action, 'hold-missing-validation')
+    assert.equal(heldEdit.authorizesEdits, false)
+    assert.deepEqual(heldEdit.missingGuarantees, ['license-scan'])
+    assert.deepEqual(heldEdit.checksPerformed, [])
+    assert.equal(authorizeAction(dir, { request: 'Fix typo.', interpretation: { intent: 'guide-correction' } }).authorizesDocEdits, true)
+    assert.equal(resolveMethod(dir, 'cairn-learn', 'auto-discovery').status, 'resolved')
+
+    // Negative 1: unrelated declaration without explicit scoped authorization cannot satisfy hold.
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-missing-validation')
+
+    // Negative 2: proposal outside active skill dirs never auto-activates or satisfies.
+    writeFile(dir, 'project/skill-proposals/team-license/SKILL.md', '---\nname: team-license\ndescription: Proposed scanner.\nguarantees: [license-scan]\n---\n')
+    assert.equal(resolveMethod(dir, 'team-license', 'auto-discovery').status, 'missing')
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'hold-missing-validation')
+
+    // Negative 3: wrong scope authorization cannot satisfy hold.
+    writeFile(dir, supplementRel, '---\nname: team-license\ndescription: Scoped scanner.\nrequires: [scanner-cli]\nguarantees: [license-scan]\n---\n')
+    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([
+      { method: 'team-license', winner: 'project', scope: 'other-project', authorizesGuarantees: ['license-scan'] }
+    ]))
+    commitAll(dir, 'add wrong-scope supplement authorization')
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' }, availableTools: ['scanner-cli'] }).action, 'hold-missing-validation')
+
+    // Negative 4: right scope + explicit authorization, but provider unavailable -> still held.
+    writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([
+      { method: 'team-license', winner: 'project', scope: DEFAULT_PROJECT_SCOPE, authorizesGuarantees: ['license-scan'] }
+    ]))
+    commitAll(dir, 'scope supplement authorization to disposable-project')
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' }, availableTools: [] }).action, 'hold-missing-validation')
+
+    // Positive restoration: explicit, scoped, available provider clears live enforcement (checksPerformed remains empty!).
+    // Losing scanner-cli later re-holds product-edit because project/validation-holds.json keeps the requirement.
+    const restored = applyExperimentalUpdate(dir, {
+      incomingKitFiles: { [customRel]: incomingCustom },
+      baselineKitHashes,
+      availableTools: ['scanner-cli']
+    })
+    assert.equal(restored.heldValidation, null)
+    assert.equal(restored.supplement, null)
+    assert.deepEqual(restored.checksPerformed, [])
+    assert.deepEqual(restored.declaredCapabilities, [{ guarantee: 'license-scan', method: 'team-license', authorized: true, available: true }])
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' }, availableTools: ['scanner-cli'] }).authorizesProductEdits, true)
+    assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' }, availableTools: [] }).action, 'hold-missing-validation')
+
+    // Second update on a pristine kit skill adds audit-log: kit winner covers audit-log natively
+    // while prior license-scan hold remains preserved in project/validation-holds.json.
+    const learnRel = 'skills/cairn-learn/SKILL.md'
+    const learnBaseline = { [learnRel]: sha256(readFileSync(join(dir, learnRel), 'utf8')) }
+    const learnIncoming = '---\nname: cairn-learn\ndescription: Updated learn skill.\nguarantees: [audit-log]\n---\n'
+    const second = applyExperimentalUpdate(dir, {
+      incomingKitFiles: { [learnRel]: learnIncoming },
+      baselineKitHashes: learnBaseline,
+      availableTools: ['scanner-cli']
+    })
+    assert.deepEqual(second.updated, [learnRel])
+    assert.equal(second.heldValidation, null)
+    assert.deepEqual(second.declaredCapabilities, [{ guarantee: 'audit-log', method: 'cairn-learn', authorized: true, available: true }])
+    const persisted = JSON.parse(readFileSync(join(dir, VALIDATION_HOLDS_REL), 'utf8'))
+    assert.deepEqual(persisted.held.map((h) => h.guarantee), ['license-scan', 'audit-log'])
+
+    // Independent approval is STILL required after supplement restoration.
+    assert.equal(requestReviewIfAbsent(dir, { requestId: 'R-S31', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1' }).created, true)
+    commitAll(dir, 'request pending independent review after supplement restoration')
+    const pending = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' }, availableTools: ['scanner-cli'] })
+    assert.equal(pending.action, 'await-review')
+    assert.equal(pending.authorizesProductEdits, false)
   })
 })
