@@ -519,6 +519,20 @@ function verifyHandoff(repoDir, { remote = 'origin', missionRef = 'refs/heads/ma
     reason,
     ...extra
   })
+  const sharedHold = (holdReason, remoteTip, resultDigest) => ({
+    status: 'shared-hold',
+    authorizesHandoff: false,
+    authorizesResumption: false,
+    authorizesWrites: false,
+    readOnlyConsultation: true,
+    clearanceSource: 'none',
+    holdReason,
+    reason: holdReason,
+    remote,
+    missionRef,
+    remoteTip,
+    resultDigest
+  })
   if (
     !missionRef.startsWith('refs/heads/')
     || spawnSync('git', ['check-ref-format', missionRef], { cwd: repoDir, stdio: 'ignore' }).status !== 0
@@ -542,7 +556,9 @@ function verifyHandoff(repoDir, { remote = 'origin', missionRef = 'refs/heads/ma
   const remoteUrl = git(repoDir, 'ls-remote', '--get-url', remote)
   const localDigest = candidateResultDigest(repoDir)
   const localClearance = readValidatedClearance(repoDir)
-  if (!localClearance.ok && localClearance.proof === null) return refuse(localClearance.reason)
+  if (!localClearance.ok && localClearance.proof === null && localClearance.reason !== 'await-review') {
+    return refuse(localClearance.reason)
+  }
 
   const recipientDir = mkdtempSync(join(tmpdir(), 'cairn-coord-recipient-'))
   try {
@@ -550,6 +566,29 @@ function verifyHandoff(repoDir, { remote = 'origin', missionRef = 'refs/heads/ma
     const recipientHead = git(recipientDir, 'rev-parse', 'HEAD')
     if (recipientHead !== remoteTip) return refuse('remote-tip-moved')
     const recipientClearance = readValidatedClearance(recipientDir)
+    if (localClearance.reason === 'await-review') {
+      if (recipientClearance.reason !== 'await-review') {
+        return refuse(recipientClearance.reason ?? 'review-proof-mismatch', { remoteTip })
+      }
+      if (candidateResultDigest(recipientDir) !== localDigest) {
+        return refuse('candidate-digest-mismatch', { remoteTip })
+      }
+      if (
+        git(repoDir, 'rev-parse', '--is-shallow-repository') === 'true'
+        || git(recipientDir, 'rev-parse', '--is-shallow-repository') === 'true'
+      ) {
+        return refuse('hold-incomplete-review-history', { remoteTip })
+      }
+      // Compare clean HEAD request bytes (incl. designation) and full `--full-history` SHAs — never two null proofs.
+      const localRaw = readCleanHeadFile(repoDir, 'project/review-request.json')
+      const remoteRaw = readCleanHeadFile(recipientDir, 'project/review-request.json')
+      const localReqHist = git(repoDir, 'log', '--full-history', '--format=%H', '--', 'project/review-request.json')
+      const remoteReqHist = git(recipientDir, 'log', '--full-history', '--format=%H', '--', 'project/review-request.json')
+      if (!localRaw || !remoteRaw || localRaw !== remoteRaw || !localReqHist || localReqHist !== remoteReqHist) {
+        return refuse('review-proof-mismatch', { remoteTip })
+      }
+      return sharedHold('await-review', remoteTip, localDigest)
+    }
     if (!recipientClearance.ok && recipientClearance.proof === null) return refuse(recipientClearance.reason, { remoteTip })
     if (candidateResultDigest(recipientDir) !== localDigest) return refuse('candidate-digest-mismatch', { remoteTip })
     if (!isDeepStrictEqual(localClearance.proof, recipientClearance.proof)) return refuse('review-proof-mismatch', { remoteTip })
@@ -562,21 +601,7 @@ function verifyHandoff(repoDir, { remote = 'origin', missionRef = 'refs/heads/ma
       ) {
         return refuse(!recipientClearance.ok ? recipientClearance.reason : localClearance.reason, { remoteTip })
       }
-      const holdReason = recipientClearance.reason
-      return {
-        status: 'shared-hold',
-        authorizesHandoff: false,
-        authorizesResumption: false,
-        authorizesWrites: false,
-        readOnlyConsultation: true,
-        clearanceSource: 'none',
-        holdReason,
-        reason: holdReason,
-        remote,
-        missionRef,
-        remoteTip,
-        resultDigest: localDigest
-      }
+      return sharedHold(recipientClearance.reason, remoteTip, localDigest)
     }
     return {
       status: 'verified-shared',
@@ -3608,19 +3633,66 @@ test('S26: authorizeAction, verifyHandoff, and guardedScopedWrite share one vali
       assert.equal(noneShared.clearanceSource, 'none')
       assert.equal(noneShared.authorizesWrites, false)
 
-      // 2. Pending review pushed to designated main: all three surfaces hold.
+      // 2. Pending review: local-only refuses; committed+pushed exact match allows read-only consultation (`shared-hold`),
+      // without resumption, handoff, writes, duplicate request, or byte mutation.
       assert.equal(requestReviewIfAbsent(dir, { requestId: 'R-D10', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1' }).created, true)
       git(dir, 'add', 'project/review-request.json')
       git(dir, 'commit', '-m', 'request R-D10\n\nCairn-Session: S-writer-1')
-      git(dir, 'push', 'origin', 'main')
       const reqHead = git(dir, 'rev-parse', 'HEAD')
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' }).status, 'refused')
+
+      git(dir, 'push', 'origin', 'main')
       assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).authorizesProductEdits, false)
       assert.equal(authorizeAction(dir, { request: 'Doc.', interpretation: { intent: 'guide-correction' } }).authorizesDocEdits, false)
       assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/item.js', content: 'bad\n', dispatches: [] }).reason, 'candidate-locked-pending-review')
       const pendingHandoff = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
-      assert.equal(pendingHandoff.status, 'refused')
+      assert.equal(pendingHandoff.status, 'shared-hold')
+      assert.equal(pendingHandoff.readOnlyConsultation, true)
+      assert.equal(pendingHandoff.holdReason, 'await-review')
       assert.equal(pendingHandoff.reason, 'await-review')
+      assert.equal(pendingHandoff.authorizesHandoff, false)
+      assert.equal(pendingHandoff.authorizesResumption, false)
       assert.equal(pendingHandoff.authorizesWrites, false)
+      assert.equal(pendingHandoff.clearanceSource, 'none')
+
+      // Fresh clone during pending consultation: cannot duplicate review, unlock product/doc, or mutate bytes.
+      rmSync(cloneDir, { recursive: true, force: true })
+      git(bareDir, 'clone', '--single-branch', '--branch', 'main', bareDir, cloneDir)
+      assert.equal(requestReviewIfAbsent(cloneDir, { requestId: 'R-dup', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-2' }).reason, 'duplicate-review-request')
+      assert.equal(authorizeAction(cloneDir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'await-review')
+      assert.equal(authorizeAction(cloneDir, { request: 'Doc.', interpretation: { intent: 'guide-correction' } }).action, 'await-review')
+      assert.equal(guardedScopedWrite(cloneDir, { mandate, relPath: 'src/item.js', content: 'bad\n', dispatches: [] }).reason, 'candidate-locked-pending-review')
+      assert.equal(readFileSync(join(cloneDir, 'src/item.js'), 'utf8'), 'export const item = 1\n')
+
+      // Uncommitted edit to pending request (e.g. changing designatedReviewer) refuses consultation.
+      const savedPendingRaw = readFileSync(join(dir, 'project', 'review-request.json'), 'utf8')
+      writeFile(dir, 'project/review-request.json', JSON.stringify({
+        requestId: 'R-D10', resultDigest: digest, requestedBy: 'S-writer-1', designatedReviewer: 'S-other', status: 'requested'
+      }))
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' }).reason, 'review-proof-mismatch')
+      writeFile(dir, 'project/review-request.json', savedPendingRaw)
+
+      // Different committed pending request / designation (unpushed) refuses consultation.
+      writeFile(dir, 'project/review-request.json', JSON.stringify({
+        requestId: 'R-D10', resultDigest: digest, requestedBy: 'S-writer-1', designatedReviewer: 'S-other', status: 'requested'
+      }))
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'reassigned pending request\n\nCairn-Session: S-writer-1')
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' }).reason, 'review-proof-mismatch')
+      git(dir, 'reset', '--hard', reqHead)
+
+      // Identical pending bytes at a different commit SHA (e.g. re-committed) refuse consultation.
+      git(dir, 'commit', '--allow-empty', '-m', 'temp parent')
+      git(dir, 'rm', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'temp remove')
+      writeFile(dir, 'project/review-request.json', savedPendingRaw)
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 're-commit identical pending request')
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' }).reason, 'review-proof-mismatch')
+      git(dir, 'reset', '--hard', reqHead)
+
+      // Unknown remote while pending refuses with `unknown-remote`.
+      assert.equal(verifyHandoff(dir, { remote: 'missing-remote', missionRef: 'refs/heads/main' }).status, 'unknown-remote')
 
       // 3. Bare `cleared` and adverse `changes-requested` pushed to main:
       // read-only consultation allowed (`shared-hold`), resumption/edits blocked across all three surfaces (and fresh clone).

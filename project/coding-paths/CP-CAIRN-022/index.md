@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-022
   route: full
   status: running
-  current_step: S26
+  current_step: S27
   base_commit: d059ec2df87389ee6521a162685bbe9ee27de998
   branch: path/cp-cairn-022
   assigned_writer: cairn-unit
@@ -126,22 +126,23 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-25 (*« Enregistrer 
 - **S23** — complete (`steps/S23.md`, immutable): added `readCleanHeadFile` and `readMissionBase` (`%H %P` + `ls-tree` single-originating-revision check on `project/mission.json`), bound `evaluateReviewReturn` strictly to committed `HEAD:project/review-request.json` (refusing unstaged/staged reassignment) with trimmed `reviewer` comparison, and bounded `candidateContributors` to `--full-history ${baseCommit}..HEAD` (excluding `REVIEW_METADATA_FILES` + `project/mission.json`) so pre-mission untagged seeds and prior `README.md` edits do not disqualify while missing/dirty/altered/non-ancestor/non-prior mission bases, shallow history, dirty candidate files, merged side-branch reviewer edits, and in-mission untagged commits fail closed (21/21 pass, `npm test` 426/426 pass after last edit); recorded 1 additional owner policy choice separately.
 - **S24** — complete (`steps/S24.md`, immutable): added `guardedScopedWrite` (fail-closed `gate.action !== null`, `forbiddenPaths` overriding `allowedPaths`), `seedBoundedRepo`, and Test 22 comparing the same failing → passing correction on identical disposable Git repos varying only the mandate path boundary — `D10` completes with one writer (`0` implementation delegates), locks candidate edits during `await-review`, proves `C05` independent parallel work proceeds in a linked `git worktree` without altering the reviewed digest, clears via one fresh `S-rev-1` review, and unlocks after committed clearance; `D12` stops before writing forbidden shared `src/shared/clamp.js` (`1` narrow scripted escalation, zero live owner calls), passes via local adaptation in `src/app.js`, and continues unaffected work in `src/unrelated.js` (22/22 pass, `npm test` 427/427 pass after last edit); recorded 1 additional owner sequencing choice separately.
 - **S25** — complete (`steps/S25.md`, immutable): added `readValidatedClearance` layered on `readReviewGate` (no parallel gate) inspecting every originating `requested`/`cleared` pair in Git history (including merge-reopened requests), rejecting bare `cleared`, initial/subsequent `changes-requested`, wrong reviewer, conflicting designation, orphan clearance, deletion-after-invalid-clearance, and uncommitted approvals (verified on fresh clones), while tagging clean non-mission records without review fields as `legacy-simulated`; added invocation-boundary wrappers `dispatchImplementation` (discriminating nonzero control) and `dispatchIndependentReview` (22/22 pass, `npm test` 427/427 pass after last edit); recorded 1 additional owner choice separately.
-- **S26** — complete (`steps/S26.md`): unified `authorizeAction`, `verifyHandoff`, and `guardedScopedWrite` on the single `readValidatedClearance` decision — bare `cleared` and `changes-requested` block product/doc edits and guarded writes (including on fresh remote clones) while `verifyHandoff` permits read-only consultation (`status: 'shared-hold'`, `readOnlyConsultation: true`, `authorizesHandoff: false`, `authorizesResumption: false`, `authorizesWrites: false`, `clearanceSource: 'none'`); validated favorable approval yields `verified-shared`/`proven-shared` with `authorizesWrites: false` (23/23 pass, `npm test` 428/428 pass after last edit); recorded 1 additional owner policy choice separately.
+- **S26** — complete (`steps/S26.md`, immutable): unified `authorizeAction`, `verifyHandoff`, and `guardedScopedWrite` on the single `readValidatedClearance` decision — bare `cleared` and `changes-requested` block product/doc edits and guarded writes (including on fresh remote clones) while `verifyHandoff` permits read-only consultation (`status: 'shared-hold'`, `readOnlyConsultation: true`, `authorizesHandoff: false`, `authorizesResumption: false`, `authorizesWrites: false`, `clearanceSource: 'none'`); validated favorable approval yields `verified-shared`/`proven-shared` with `authorizesWrites: false` (23/23 pass, `npm test` 428/428 pass after last edit); recorded 1 additional owner policy choice separately.
+- **S27** — complete (`steps/S27.md`): updated `verifyHandoff` with `sharedHold` helper so exactly matching committed+pushed pending reviews (`await-review`, non-shallow history, clean `HEAD:project/review-request.json` bytes including designation, and matching `--full-history` request SHAs — never equating two `null` proofs) permit read-only consultation (`status: 'shared-hold'`, `readOnlyConsultation: true`, `holdReason: 'await-review'`, no resumption/handoff/writes) while preserving refusal for local-only, uncommitted, reassigned, same-bytes/different-SHA, stale, unknown-remote, and newly pending remote vs cleared local, and blocking duplicate requests/edits/byte mutations on fresh clones (23/23 pass, `npm test` 428/428 pass after last edit); recorded 1 additional owner choice separately.
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 3376d388586dac0855112629878e6180562faa3a
-unit   : 26
+commit : 3b0180d8aa34e5d472334b1de941abe4344d9907
+unit   : 27
 base   : d059ec2df87389ee6521a162685bbe9ee27de998
 trunk  : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
 ```
 
 ### Next action
 
-Await owner direction for `S27` (`tools/soundness.md` synthesis and path-closing review). Do not start `S27` or integration without explicit owner direction.
+Await owner direction for `S28` (`tools/soundness.md` synthesis and path-closing review). Do not start `S28` or integration without explicit owner direction.
 
 ### Blockers
 
@@ -151,7 +152,7 @@ None.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `25` (`S02`–`S26`; observed user turns in this runtime, not proven universal necessity).
+- Observed owner choices of sequencing / design / policy (between-unit): `26` (`S02`–`S27`; observed user turns in this runtime, not proven universal necessity).
 - Owner prompts during `S05` reader dispatch: `0`.
 - Blind-discovery trial (`S05`): `6` fresh `gemini-helium` readers (`36` batched responses) + `3` Antigravity startup-only self-inventories (`0/0/9`, self-reports not telemetry).
 - `S16` continuity trial (intra-unit `T0`–`T3`): `2` synchronous `cairn-reviewer` tool results (not unsolicited notifications), `0` orchestrator calls, `0` owner relaunches, `0` decision requests sent/received (`T3` was a self-scripted local stop).
@@ -165,6 +166,7 @@ None.
 - `S24` paired `D10`/`D12`/`C05` fixture: `0` owner calls; scripted identities, dispatches, and escalation distinct from live owner solicitation.
 - `S25` validated-clearance / dispatch fixture: `0` owner calls; scripted identities and dispatches distinct from live owner solicitation or cryptographic authentication.
 - `S26` unified-clearance / `shared-hold` fixture: `0` owner calls; scripted identities and dispatches distinct from live owner solicitation or cryptographic authentication.
+- `S27` pending-consultation fixture: `0` owner calls; scripted identities and dispatches distinct from live owner solicitation or cryptographic authentication.
 
 ### Reading order
 

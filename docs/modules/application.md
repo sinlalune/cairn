@@ -644,10 +644,16 @@ after fresh clone recovery or deletion of `project/review-request.json`, while
 legacy non-mission fixtures with clean `HEAD` and no review fields anywhere in
 history are explicitly tagged `legacy-simulated`. `authorizeAction`, `verifyHandoff`, and
 `guardedScopedWrite` all reuse this single `readValidatedClearance` decision:
-matching shared records carrying incomplete or adverse evidence permit
-read-only consultation (`status: 'shared-hold'`, `readOnlyConsultation: true`,
+matching shared records carrying incomplete, adverse, or exactly matching
+committed pending evidence (`await-review`, verified by clean
+`HEAD:project/review-request.json` bytes including designation, non-shallow
+history, and full `--full-history` request commit SHAs — never equating two
+`null` proofs) permit read-only
+consultation (`status: 'shared-hold'`, `readOnlyConsultation: true`,
 `clearanceSource: 'none'`, explicit `holdReason`) while blocking handoff,
-resumption, and product/doc edits (including on fresh remote clones); for
+resumption, duplicate requests, and product/doc edits (including on fresh
+remote clones); local-only, uncommitted, reassigned, stale, or mismatched
+pending records refuse cleanly; for
 mission/review-field records, only validated favorable evidence yields
 `proven-shared` / `verified-shared` (never-requested stays `verified-shared`
 with `clearanceSource: 'none'`, legacy non-mission fixtures stay tagged
