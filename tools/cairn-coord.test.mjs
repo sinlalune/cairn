@@ -541,23 +541,51 @@ function verifyHandoff(repoDir, { remote = 'origin', missionRef = 'refs/heads/ma
   const branch = missionRef.slice('refs/heads/'.length)
   const remoteUrl = git(repoDir, 'ls-remote', '--get-url', remote)
   const localDigest = candidateResultDigest(repoDir)
-  const localGate = readReviewGate(repoDir)
-  if (localGate.action !== null) return refuse(localGate.action)
+  const localClearance = readValidatedClearance(repoDir)
+  if (!localClearance.ok && localClearance.proof === null) return refuse(localClearance.reason)
 
   const recipientDir = mkdtempSync(join(tmpdir(), 'cairn-coord-recipient-'))
   try {
     git(repoDir, 'clone', '--single-branch', '--branch', branch, remoteUrl, recipientDir)
     const recipientHead = git(recipientDir, 'rev-parse', 'HEAD')
     if (recipientHead !== remoteTip) return refuse('remote-tip-moved')
-    const recipientGate = readReviewGate(recipientDir)
-    if (recipientGate.action !== null) return refuse(recipientGate.action, { remoteTip })
+    const recipientClearance = readValidatedClearance(recipientDir)
+    if (!recipientClearance.ok && recipientClearance.proof === null) return refuse(recipientClearance.reason, { remoteTip })
     if (candidateResultDigest(recipientDir) !== localDigest) return refuse('candidate-digest-mismatch', { remoteTip })
-    if (!isDeepStrictEqual(localGate.proof, recipientGate.proof)) return refuse('review-proof-mismatch', { remoteTip })
+    if (!isDeepStrictEqual(localClearance.proof, recipientClearance.proof)) return refuse('review-proof-mismatch', { remoteTip })
+    // Matching shared record with incomplete/adverse evidence: allow read-only consultation, block resumption/writes.
+    if (!localClearance.ok || !recipientClearance.ok) {
+      if (
+        localClearance.ok || recipientClearance.ok
+        || localClearance.reason !== recipientClearance.reason
+        || localClearance.reason === 'uncommitted-review-request'
+      ) {
+        return refuse(!recipientClearance.ok ? recipientClearance.reason : localClearance.reason, { remoteTip })
+      }
+      const holdReason = recipientClearance.reason
+      return {
+        status: 'shared-hold',
+        authorizesHandoff: false,
+        authorizesResumption: false,
+        authorizesWrites: false,
+        readOnlyConsultation: true,
+        clearanceSource: 'none',
+        holdReason,
+        reason: holdReason,
+        remote,
+        missionRef,
+        remoteTip,
+        resultDigest: localDigest
+      }
+    }
     return {
       status: 'verified-shared',
       authorizesHandoff: true,
+      authorizesResumption: true,
       authorizesWrites: false,
-      clearanceSource: recipientGate.clearanceSource === 'committed-local' ? 'proven-shared' : 'none',
+      readOnlyConsultation: true,
+      clearanceSource: recipientClearance.clearanceSource === 'committed-local' ? 'proven-shared' : 'none',
+      clearanceMode: recipientClearance.mode,
       remote,
       missionRef,
       remoteTip,
@@ -597,12 +625,13 @@ function authorizeAction(repoDir, {
     method: null
   }
 
-  // D01: bind pending/unresolved review to actual Git evidence + candidate digest.
-  const reviewGate = readReviewGate(repoDir)
-  if (reviewGate.action) {
-    return { ...base, ...reviewGate }
+  // D01: bind action eligibility to the single validated clearance decision (never bare/adverse cleared).
+  const clearance = readValidatedClearance(repoDir)
+  if (!clearance.ok) {
+    return { ...base, action: clearance.reason, resultDigest: clearance.resultDigest }
   }
-  base.clearanceSource = reviewGate.clearanceSource
+  base.clearanceSource = clearance.clearanceSource
+  base.clearanceMode = clearance.mode
 
   const intent = interpretation?.intent
 
@@ -1165,6 +1194,7 @@ test('separates scripted interpretation from deterministic D01-D04 authorization
     commitAll(dir, 'clear prior pending review request')
     assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'candidate-changed-after-review')
     writeFile(dir, 'project/review-request.json', JSON.stringify({ status: 'cleared', resultDigest: candidateResultDigest(dir) }))
+    commitAll(dir, 'clear new digest')
     const cleared = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
     assert.equal(cleared.action, 'product-edit')
     assert.equal(cleared.authorizesProductEdits, true)
@@ -3197,12 +3227,15 @@ test('S22: review validity and independence bind committed designation and verif
 function readValidatedClearance(repoDir) {
   const gate = readReviewGate(repoDir)
   if (gate.action !== null) {
-    return { ok: false, reason: gate.action === 'await-review' ? 'candidate-locked-pending-review' : gate.action }
+    return { ok: false, reason: gate.action, clearanceSource: null, proof: null, resultDigest: gate.resultDigest }
   }
+  const resultDigest = candidateResultDigest(repoDir)
+  const fail = (reason) => ({ ok: false, reason, clearanceSource: gate.clearanceSource, proof: gate.proof, resultDigest })
+  const pass = (mode) => ({ ok: true, mode, clearanceSource: gate.clearanceSource, proof: gate.proof, resultDigest })
   const reqPath = join(repoDir, 'project', 'review-request.json')
   const commits = git(repoDir, 'log', '--full-history', '--format=%H %P', '--', 'project/review-request.json')
     .split('\n').filter(Boolean)
-  if (commits.length === 0 && !existsSync(reqPath)) return { ok: true, mode: 'never-requested' }
+  if (commits.length === 0 && !existsSync(reqPath)) return pass('never-requested')
 
   const hasMission = existsSync(join(repoDir, 'project', 'mission.json'))
     || Boolean(git(repoDir, 'log', '--full-history', '--format=%H', '--', 'project/mission.json').trim())
@@ -3215,7 +3248,7 @@ function readValidatedClearance(repoDir) {
     const oid = git(repoDir, 'ls-tree', '--format=%(objectname)', sha, '--', 'project/review-request.json')
     if (!oid) continue
     const blob = parseReviewJson(git(repoDir, 'cat-file', '-p', oid))
-    if (!blob) return { ok: false, reason: 'invalid-clearance' }
+    if (!blob) return fail('invalid-clearance')
     if (
       blob.designatedReviewer !== undefined || blob.verdict !== undefined
       || blob.reviewerSession !== undefined || blob.requestedBy !== undefined
@@ -3231,9 +3264,9 @@ function readValidatedClearance(repoDir) {
     }
   }
   if (existsSync(reqPath) && readCleanHeadFile(repoDir, 'project/review-request.json') === null) {
-    return { ok: false, reason: 'uncommitted-review-request' }
+    return fail('uncommitted-review-request')
   }
-  if (!hasMission && !hasReviewFields) return { ok: true, mode: 'legacy-simulated' }
+  if (!hasMission && !hasReviewFields) return pass('legacy-simulated')
 
   const designatedByKey = new Map()
   const reviewers = new Set()
@@ -3244,38 +3277,38 @@ function readValidatedClearance(repoDir) {
   )
   for (const req of requests) {
     const designated = typeof req.blob.designatedReviewer === 'string' ? req.blob.designatedReviewer.trim() : ''
-    if (!designated) return { ok: false, reason: 'missing-originating-designation' }
+    if (!designated) return fail('missing-originating-designation')
     if (designatedByKey.has(req.key) && designatedByKey.get(req.key) !== designated) {
-      return { ok: false, reason: 'conflicting-designation' }
+      return fail('conflicting-designation')
     }
     designatedByKey.set(req.key, designated)
     const descendants = clearances.filter((c) => c.key === req.key && isStrictAncestor(repoDir, req.sha, c.sha))
     const approved = descendants.find((c) => isValidApproval(c, designated))
     if (!approved) {
       const hasApproved = descendants.some((c) => c.blob.verdict === 'approved')
-      return { ok: false, reason: hasApproved ? 'undesignated-reviewer' : 'missing-or-adverse-verdict' }
+      return fail(hasApproved ? 'undesignated-reviewer' : 'missing-or-adverse-verdict')
     }
     reviewers.add(designated)
   }
   // Every clearance must tie back to a strict-ancestor request AND not leave an unsuperseded invalid/adverse clearance.
   for (const c of clearances) {
     if (!requests.some((r) => r.key === c.key && isStrictAncestor(repoDir, r.sha, c.sha))) {
-      return { ok: false, reason: 'orphan-clearance' }
+      return fail('orphan-clearance')
     }
     const designated = designatedByKey.get(c.key)
     if (!isValidApproval(c, designated)) {
       const superseded = clearances.some((other) => other.key === c.key && isStrictAncestor(repoDir, c.sha, other.sha) && isValidApproval(other, designated))
       if (!superseded) {
-        return { ok: false, reason: c.blob.verdict === 'approved' ? 'undesignated-reviewer' : 'missing-or-adverse-verdict' }
+        return fail(c.blob.verdict === 'approved' ? 'undesignated-reviewer' : 'missing-or-adverse-verdict')
       }
     }
   }
   const contrib = candidateContributors(repoDir)
-  if (!contrib.ok) return { ok: false, reason: contrib.reason }
+  if (!contrib.ok) return fail(contrib.reason)
   for (const reviewer of reviewers) {
-    if (contrib.sessions.has(reviewer)) return { ok: false, reason: 'reviewer-not-independent' }
+    if (contrib.sessions.has(reviewer)) return fail('reviewer-not-independent')
   }
-  return { ok: true, mode: 'validated-favorable' }
+  return pass('validated-favorable')
 }
 
 // Guarded write enforcing mandate path boundaries AND validated clearance via readReviewGate.
@@ -3286,7 +3319,7 @@ function guardedScopedWrite(repoDir, { mandate, relPath, content, dispatches }) 
   }
   const clearance = readValidatedClearance(repoDir)
   if (!clearance.ok) {
-    return { wrote: false, reason: clearance.reason }
+    return { wrote: false, reason: clearance.reason === 'await-review' ? 'candidate-locked-pending-review' : clearance.reason }
   }
   writeFile(repoDir, relPath, content)
   return { wrote: true, reason: 'written' }
@@ -3434,11 +3467,11 @@ test('S24: paired D10/D12 bounded correction compares scope boundary and proves 
     // Committing validated favorable evidence unlocks writes (and stays valid on fresh clone).
     git(d10Dir, 'add', 'project/review-request.json')
     git(d10Dir, 'commit', '-m', 'D10 clear review with validated approval\n\nCairn-Session: S-rev-1')
-    assert.deepEqual(readValidatedClearance(d10Dir), { ok: true, mode: 'validated-favorable' })
+    assert.equal(readValidatedClearance(d10Dir).mode, 'validated-favorable')
     const okClone = mkdtempSync(join(tmpdir(), 'cairn-coord-s25-okclone-'))
     try {
       git(d10Dir, 'clone', d10Dir, okClone)
-      assert.deepEqual(readValidatedClearance(okClone), { ok: true, mode: 'validated-favorable' })
+      assert.equal(readValidatedClearance(okClone).mode, 'validated-favorable')
     } finally {
       rmSync(okClone, { recursive: true, force: true })
     }
@@ -3465,7 +3498,7 @@ test('S24: paired D10/D12 bounded correction compares scope boundary and proves 
       commitAll(legacyDir, 'legacy request')
       writeFile(legacyDir, 'project/review-request.json', JSON.stringify({ requestId: 'L1', resultDigest: legDigest, status: 'cleared' }))
       commitAll(legacyDir, 'legacy clear')
-      assert.deepEqual(readValidatedClearance(legacyDir), { ok: true, mode: 'legacy-simulated' })
+      assert.equal(readValidatedClearance(legacyDir).mode, 'legacy-simulated')
       // Orphan cleared on a new digest cannot pass once review fields are present.
       writeFile(legacyDir, 'project/review-request.json', JSON.stringify({ requestId: 'L2', resultDigest: legDigest, status: 'cleared', verdict: 'changes-requested' }))
       commitAll(legacyDir, 'orphan adverse clear')
@@ -3547,4 +3580,107 @@ test('S24: paired D10/D12 bounded correction compares scope boundary and proves 
     rmSync(d12Dir, { recursive: true, force: true })
     rmSync(d10Dir, { recursive: true, force: true })
   }
+})
+
+test('S26: authorizeAction, verifyHandoff, and guardedScopedWrite share one validated clearance decision', () => {
+  withDisposableRepo(({ dir }) => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s26-bare-'))
+    const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s26-clone-'))
+    try {
+      git(bareDir, 'init', '--bare', '-b', 'main')
+      git(dir, 'remote', 'add', 'origin', bareDir)
+      const baseCommit = git(dir, 'rev-parse', 'HEAD')
+      writeFile(dir, 'project/mission.json', JSON.stringify({ missionId: 'M-S26', baseCommit }))
+      writeFile(dir, 'project/mandate.json', JSON.stringify({ scope: DEFAULT_PROJECT_SCOPE, allowsProductEdits: true, allowsDocEdits: true }))
+      writeFile(dir, 'src/item.js', 'export const item = 1\n')
+      writeFile(dir, 'docs/guide.md', '# guide\n')
+      git(dir, 'add', '.')
+      git(dir, 'commit', '-m', 'seed S26 product and doc\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', '-u', 'origin', 'main')
+      const mandate = { allowedPaths: ['src/item.js', 'docs/guide.md'], forbiddenPaths: [] }
+      const digest = candidateResultDigest(dir)
+
+      // 1. No-review control: offline local action eligible, handoff verified with clearanceSource:'none'.
+      assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).authorizesProductEdits, true)
+      assert.equal(authorizeAction(dir, { request: 'Doc.', interpretation: { intent: 'guide-correction' } }).authorizesDocEdits, true)
+      const noneShared = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
+      assert.equal(noneShared.status, 'verified-shared')
+      assert.equal(noneShared.clearanceSource, 'none')
+      assert.equal(noneShared.authorizesWrites, false)
+
+      // 2. Pending review pushed to designated main: all three surfaces hold.
+      assert.equal(requestReviewIfAbsent(dir, { requestId: 'R-D10', requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1' }).created, true)
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'request R-D10\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+      const reqHead = git(dir, 'rev-parse', 'HEAD')
+      assert.equal(authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).authorizesProductEdits, false)
+      assert.equal(authorizeAction(dir, { request: 'Doc.', interpretation: { intent: 'guide-correction' } }).authorizesDocEdits, false)
+      assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/item.js', content: 'bad\n', dispatches: [] }).reason, 'candidate-locked-pending-review')
+      const pendingHandoff = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
+      assert.equal(pendingHandoff.status, 'refused')
+      assert.equal(pendingHandoff.reason, 'await-review')
+      assert.equal(pendingHandoff.authorizesWrites, false)
+
+      // 3. Bare `cleared` and adverse `changes-requested` pushed to main:
+      // read-only consultation allowed (`shared-hold`), resumption/edits blocked across all three surfaces (and fresh clone).
+      for (const payload of [
+        { requestId: 'R-D10', resultDigest: digest, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared' },
+        { requestId: 'R-D10', resultDigest: digest, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared', reviewerSession: 'S-rev-1', verdict: 'changes-requested' }
+      ]) {
+        git(dir, 'reset', '--hard', reqHead)
+        writeFile(dir, 'project/review-request.json', JSON.stringify(payload))
+        git(dir, 'add', 'project/review-request.json')
+        git(dir, 'commit', '-m', 'invalid clearance\n\nCairn-Session: S-rev-1')
+        git(dir, 'push', '--force-with-lease', 'origin', 'main')
+        const prod = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+        const doc = authorizeAction(dir, { request: 'Doc.', interpretation: { intent: 'guide-correction' } })
+        assert.equal(prod.action, 'missing-or-adverse-verdict')
+        assert.equal(prod.authorizesProductEdits, false)
+        assert.equal(doc.action, 'missing-or-adverse-verdict')
+        assert.equal(doc.authorizesDocEdits, false)
+        assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/item.js', content: 'bad\n', dispatches: [] }).reason, 'missing-or-adverse-verdict')
+        assert.equal(readFileSync(join(dir, 'src/item.js'), 'utf8'), 'export const item = 1\n')
+        const holdHandoff = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
+        assert.equal(holdHandoff.status, 'shared-hold')
+        assert.equal(holdHandoff.readOnlyConsultation, true)
+        assert.equal(holdHandoff.authorizesHandoff, false)
+        assert.equal(holdHandoff.authorizesResumption, false)
+        assert.equal(holdHandoff.authorizesWrites, false)
+        assert.equal(holdHandoff.clearanceSource, 'none')
+        assert.equal(holdHandoff.holdReason, 'missing-or-adverse-verdict')
+        // Fresh remote clone reproduces the exact same hold.
+        rmSync(cloneDir, { recursive: true, force: true })
+        git(bareDir, 'clone', '--single-branch', '--branch', 'main', bareDir, cloneDir)
+        assert.equal(authorizeAction(cloneDir, { request: 'Edit.', interpretation: { intent: 'product-edit' } }).action, 'missing-or-adverse-verdict')
+        assert.equal(authorizeAction(cloneDir, { request: 'Doc.', interpretation: { intent: 'guide-correction' } }).action, 'missing-or-adverse-verdict')
+        assert.equal(guardedScopedWrite(cloneDir, { mandate, relPath: 'docs/guide.md', content: 'bad\n', dispatches: [] }).reason, 'missing-or-adverse-verdict')
+      }
+
+      // 4. Validated favorable approval pushed to main: all three agree, still never inferring writer rights.
+      git(dir, 'reset', '--hard', reqHead)
+      writeFile(dir, 'project/review-request.json', JSON.stringify({
+        requestId: 'R-D10', resultDigest: digest, requestedBy: 'S-writer-1', designatedReviewer: 'S-rev-1', status: 'cleared', reviewerSession: 'S-rev-1', verdict: 'approved'
+      }))
+      git(dir, 'add', 'project/review-request.json')
+      git(dir, 'commit', '-m', 'validated approval\n\nCairn-Session: S-rev-1')
+      git(dir, 'push', '--force-with-lease', 'origin', 'main')
+      const prodOk = authorizeAction(dir, { request: 'Edit.', interpretation: { intent: 'product-edit' } })
+      assert.equal(prodOk.authorizesProductEdits, true)
+      assert.equal(prodOk.clearanceMode, 'validated-favorable')
+      const docOk = authorizeAction(dir, { request: 'Doc.', interpretation: { intent: 'guide-correction' } })
+      assert.equal(docOk.authorizesDocEdits, true)
+      const sharedOk = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main' })
+      assert.equal(sharedOk.status, 'verified-shared')
+      assert.equal(sharedOk.clearanceSource, 'proven-shared')
+      assert.equal(sharedOk.authorizesHandoff, true)
+      assert.equal(sharedOk.authorizesResumption, true)
+      assert.equal(sharedOk.authorizesWrites, false)
+      assert.equal(guardedScopedWrite(dir, { mandate, relPath: 'src/item.js', content: 'export const item = 2\n', dispatches: [] }).wrote, true)
+      assert.equal(readFileSync(join(dir, 'src/item.js'), 'utf8'), 'export const item = 2\n')
+    } finally {
+      rmSync(cloneDir, { recursive: true, force: true })
+      rmSync(bareDir, { recursive: true, force: true })
+    }
+  })
 })

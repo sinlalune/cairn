@@ -642,7 +642,16 @@ merge-reopened requests), rejecting bare `status: 'cleared'`, adverse
 conflicting designations, orphan clearances, and uncommitted approvals even
 after fresh clone recovery or deletion of `project/review-request.json`, while
 legacy non-mission fixtures with clean `HEAD` and no review fields anywhere in
-history are explicitly tagged `legacy-simulated`. Dispatch counts are recorded at real invocation boundaries
+history are explicitly tagged `legacy-simulated`. `authorizeAction`, `verifyHandoff`, and
+`guardedScopedWrite` all reuse this single `readValidatedClearance` decision:
+matching shared records carrying incomplete or adverse evidence permit
+read-only consultation (`status: 'shared-hold'`, `readOnlyConsultation: true`,
+`clearanceSource: 'none'`, explicit `holdReason`) while blocking handoff,
+resumption, and product/doc edits (including on fresh remote clones); for
+mission/review-field records, only validated favorable evidence yields
+`proven-shared` / `verified-shared` (never-requested stays `verified-shared`
+with `clearanceSource: 'none'`, legacy non-mission fixtures stay tagged
+`legacy-simulated`), and never infers writer rights. Dispatch counts are recorded at real invocation boundaries
 (`dispatchImplementation` discriminating nonzero control and
 `dispatchIndependentReview` refusing duplicates). `D12` stops before writing
 forbidden shared `src/shared/clamp.js` (`forbiddenPaths` overrides
