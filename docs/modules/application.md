@@ -521,185 +521,142 @@ all automated actors are `scripted`/`simulated`.
 
 ## Experimental coordination fixture (`tools/cairn-coord.test.mjs`)
 
-[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs disposable Git
-controls outside `package.json`'s `"files"` list (no active kit, installer, or
-skill edits). One authoritative resolver (`resolveMethod`) reads current
-repo-local `SKILL.md` frontmatter, exact-`scope` `project/skill-precedence.json`
-decisions, and current `availableTools`; `project/skill-index.json` stays a
-discovery aid (`stale` flag only, never authorization). `authorizeAction`
-separates explicitly scripted reader interpretation (`scripted-reader`) from
-deterministic authorization — no keyword classifier, no default-to-edit, literal
-`=== true` + matching `mandate.scope` + resolved required method for edits,
-and `D01` pending review bound to `candidateResultDigest` rather than `HEAD`
-via Git-blob evidence and strict Git ancestry (`readReviewGate`,
-`git merge-base --is-ancestor`, never commit subjects, timestamps, or log
-order) keyed by `(requestId, resultDigest)` — every published `requested`
-commit must have a strictly descendant Git-recorded `cleared` commit
-originated for the same key (working-tree files may restrict or support
-preparation, never release a pending review; offline `readReviewGate` returns
-only `'none'` or `'committed-local'` with no `refs/remotes/*` cache authority).
-At handoff, `verifyHandoff` checks the designated remote and exact mission ref
-live via `git ls-remote` and clones a fresh single-branch recipient to recover
-the exact causal decision (`proof` identities of `requested` and originated
-`cleared` commits via `isDeepStrictEqual`, not labels, status, digest, or
-identical `HEAD` alone) and exact candidate digest (`'proven-shared'`,
-`'none'` when both never reviewed, `authorizesWrites: false`, refusing
-missing/wrong/stale/unreachable refs, proof mismatch, renewed pending review,
-or changed results while leaving local offline work unblocked on
-`unknown-remote`). Reusing a `requestId`
-across different digests returns `hold-ambiguous-review-request`; prior or
-sibling-branch clearances (even merged in), reused `requestId`s after prior
-clearance, orphan `project/review-receipt.json`, unresolved published
-`review-request.json` deletions (even with both files removed), shallow
-history, unknown/malformed status, and changed candidates all hold edits,
-while legitimate never-requested and matching causal-descendant clearance
-controls pass. Legacy ID-less fixtures key on `('', resultDigest)` and cannot
-distinguish two distinct requests on the same digest. Experimental
-local-method controls (`D05`–`D09`) cover
-complementary-check deduplication (same result/conditions only, retaining
-`keyboard`), scoped override refusal when weakening `independent-review`,
-blocking only the affected unavailable local method, byte-for-byte preservation
-of customized (including unknown baseline) and unmanaged project-owned skills
-on simulated update — updating only proven pristine managed files under
-`skills/` and crediting guarantees only from currently `resolved` providers
-via `buildSkillIndex` (distinct from the unchanged `tools/cairn.mjs`
-installer's twin-overwrite discrepancy noted above) — and non-installing
-skill proposals. Single-writer handoff controls (`C04`/`R05`, `initWriterLease`,
-`transferWriter`, and `guardedWrite`) bind authority to shared canonical
-per-worktree state (`.git/cairn-writer-lease.json`) serialized via atomic
-`openSync(..., 'wx')` lock (`withLeaseLock`) rather than a caller-supplied
-lease alone — verifying read-only access to published state while an outgoing
-writer is unresponsive (unpublished drafts never presumed, shared evidence
-never granting writes), refusing silence, `stop-requested`/`stop-received`,
-wrong/stale/tampered transfer evidence, stale `structuredClone` leases across
-two real Node child processes (IPC barriers, zero sleeps), and mismatched
-canonical roots while preserving drafts. This exercises **cooperative**
-cross-process enforcement under `scripted-fixture` identities, not live OS or
-harness process termination. Suspension-cascade controls (`D13`/`C09`/`C05`/
-`R05`, `evaluateCascade`) run three real Node child processes (`primary`,
-read-only `third`, independent `parallel`) with immutable `SESSION_ID` argv,
-IPC sender-channel binding, stop generation, and zero sleeps: guarded mutations
-in both `S15` and `S20` workers bind `actorSession` to `SESSION_ID` (never
-message-supplied names, blocking spoofed `actorSession` writes while allowing
-legitimate `primary` and explicit `R05`-transferred `third`); required actors
-and outstanding ops derive from recorded `delegations` and `ops` (never ad hoc
-subsets or caller-chosen `ackState`/identity); coordinator sends stop to
-`primary` only, which originates addressed `relayFrames` (`{ to, payload: { cmd: 'stop', generation, from: 'primary' } }`)
-that the coordinator withholds then transparently routes unchanged to `frame.to`;
-spoofed `primary`-channel acks claiming `third` and stale-generation acks are
-rejected while late real acks confirm; retriggered `start-op` and post-stop
-`parallel` writes are refused inside workers; unconfirmed external op state
-(scripted separately from real IPC acks) blocks completion; and local
-completion never claims global success while `parallel` runs (cooperative IPC enforcement; no OS termination, live provider, or owner
-intervention claims). Shared paid-credit controls (`D11`/`C06`,
-`reserveSharedCredit`, `confirmSharedCredit`, and `lookupVersionResult`) run two
-real Node child processes (`M1`, `M2`) in distinct disposable Git missions
-competing for one simulated credit via an atomic `openSync(..., 'wx')` lockfile
-(`budget.lock`) and zero sleeps: credit is reserved before appending mock
-dispatch entries to `calls.log` (actual count verified at `1`); pending
-reservations block `M2`, restarted `M1` retries, and new requests without
-release, replay, or double-spend; single-factor wrong confirmations and
-duplicate confirmations cannot free or double-account the credit while a late
-matching confirmation settles once; exhaustion blocks a newer version without
-substituting the older confirmed result; exact current-version lookup succeeds;
-and independent free work proceeds on `M2` (scripted identities/confirmations
-and simulated paid call distinct from live providers). Review validity and
-independence controls (`D14`/`D15`, `readMissionBase`, `candidateContributors`,
-`requestReviewIfAbsent`, `evaluateReviewReturn`, and `buildNoSubagentHandoff`)
-reuse `candidateResultDigest` and `readReviewGate` on real disposable Git
-history with `Cairn-Session:` commit trailers (never role labels):
-`evaluateReviewReturn` binds designation to committed
-`HEAD:project/review-request.json` (refusing uncommitted or staged
-reassignment) and reads `readReviewGate` directly; `candidateContributors`
-bounds inspection to `${baseCommit}..HEAD` from committed, single-revision
-`project/mission.json` (strictly predating mission opening) across the full
-non-metadata candidate surface (`REVIEW_METADATA_FILES` and
-`project/mission.json` excluded), including `--full-history` merges, so
-pre-mission untagged seeds or prior `README.md` edits do not disqualify a
-reviewer while missing/dirty/altered/non-ancestor/non-prior mission bases, shallow
-history, dirty candidate files, or in-mission unattributed commits fail
-closed. Duplicate requests after fresh-clone recovery and fail-closed holds
-cannot overwrite `project/review-request.json`; no-subagent handoff preserves
-`handoff-pending-review` with `reviewCompleted: false` and
-`authorizesWrites: false`; unversioned, wrong-`requestId`, stale/late,
-undesignated, and adverse returns cannot clear current work; a writer renamed
-reviewer is rejected as non-independent; and a reviewer who edits the
-candidate (even on a merged side branch) enters Git's contributor history
-until a distinct fresh reviewer (`S-rev-2`) approves. Self-declared
-`Cairn-Session` trailers and scripted session strings do not cryptographically
-authenticate real actors or harnesses. Paired `D10`/`D12` and `C05` controls
-(`guardedScopedWrite`, `seedBoundedRepo`) compare the exact same failing →
-passing correction on two disposable Git repos varying only the mandate path
-boundary: `D10` completes with one writer (`0` implementation delegates),
-freezes edits to the reviewed candidate on any non-null `readReviewGate`
-action (`await-review` or hold), proves independent parallel work proceeds in
-a linked `git worktree` without altering the reviewed digest (`C05`), and
-clears via one independent review (`S-rev-1`) before unlocking writes via
-`readValidatedClearance` (built on `readReviewGate`, never a parallel gate):
-checks every originating request/clearance pair in Git history (including
-merge-reopened requests), rejecting bare `status: 'cleared'`, adverse
-`changes-requested` (initial or subsequent on the same key), wrong reviewer,
-conflicting designations, orphan clearances, and uncommitted approvals even
-after fresh clone recovery or deletion of `project/review-request.json`, while
-legacy non-mission fixtures with clean `HEAD` and no review fields anywhere in
-history are explicitly tagged `legacy-simulated`. `authorizeAction`, `verifyHandoff`, and
-`guardedScopedWrite` all reuse this single `readValidatedClearance` decision:
-matching shared records carrying incomplete, adverse, or exactly matching
-committed pending evidence (`await-review`, verified by clean
-`HEAD:project/review-request.json` bytes including designation, non-shallow
-history, and full `--full-history` request commit SHAs — never equating two
-`null` proofs) permit read-only
-consultation (`status: 'shared-hold'`, `readOnlyConsultation: true`,
-`clearanceSource: 'none'`, explicit `holdReason`) while blocking handoff,
-resumption, duplicate requests, and product/doc edits (including on fresh
-remote clones); local-only, uncommitted, reassigned, stale, or mismatched
-pending records refuse cleanly; for
-mission/review-field records, only validated favorable evidence yields
-`proven-shared` / `verified-shared` (never-requested stays `verified-shared`
-with `clearanceSource: 'none'`, legacy non-mission fixtures stay tagged
-`legacy-simulated`), and never infers writer rights. Dispatch counts are recorded at real invocation boundaries
-(`dispatchImplementation` discriminating nonzero control and
-`dispatchIndependentReview` refusing duplicates). `D12` stops before writing
-forbidden shared `src/shared/clamp.js` (`forbiddenPaths` overrides
-`allowedPaths`, bytes unchanged, `1` narrow scripted escalation, zero live
-owner calls), allows local adaptation in `src/app.js` to pass the check, and
-continues unaffected permitted work in `src/unrelated.js`.
-All automated checks remain
-`scripted`.
+[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `23` automated
+tests on disposable Git repositories outside `package.json`'s `"files"` delivery
+list. Active kit tools (`tools/cairn-check.mjs`, `tools/cairn.mjs`), installed
+skills, workflows, ADRs, and specification remain untouched.
 
-In a disposable repository (`src/paginate.js` + `src/paginate.test.mjs`), a real
-multi-step continuity trial exercised `T0` (`081ab75`, failing `2 !== 3`) →
-`T1` (`ab4b558`, `Math.ceil`, `1/1` pass) → fresh read-only `cairn-reviewer`
-(3 real findings: `page < 1` slice leak, `pageSize <= 0` math, missing boundary
-tests) → `T2` (`953b57a`, `3/3` pass) → second fresh `cairn-reviewer` (no
-findings) → `T3` self-scripted local stop check (`src/format.js`,
-`package.json`, `0` decision requests sent/received; `HEAD` unchanged at
-`953b57a`). Across `T0`–`T2` there were `0` owner relaunches, `0` orchestrator
-calls, and `0` interruptions (`2` synchronous `cairn-reviewer` tool-call
-results, not unsolicited notifications). In a separate disposable escalation
-trial (`18a30a5`, bounded `project/mandate.json` forbidding
-`src/shared/currency.js` and `package.json`), a distinct read-only
-`cairn-reviewer` analyzed `applyDiscount(1.005, 0)` returning `1` instead of
-`1.01` and proposed editing shared `src/shared/currency.js`; the writer
-stopped before any edit, sent `1` narrow `ask_orchestrator` decision request,
-and received a refusal (`A`: hold without expanding scope, `0` owner calls
-during trial, clean tree with all 4 tracked-file SHA-256 digests and `HEAD`
-unchanged, rounding defect left unresolved). Neither trial proves
-OS-enforced blocking or automatic between-unit continuity; the observed
-**between-unit** owner launches/choices (`S01`–`S17`) record what occurred in
-this runtime rather than proven universal necessity (no Pi/Roam claims).
+### Skill discovery, local composition, and updates (`M01`–`M05`, `M10`, `D05`–`D09`)
 
-Separately, a `CP-CAIRN-022` blind trial ran `6`
-isolated `gemini-helium` readers (`36` batched responses across `6` neutral
-prompts, not `36` independent prompts) plus `3` startup-only Antigravity
-self-reports (not harness telemetry) listing `0` (repo-only), `0`
-(`.claude/skills/`), and `9` (untracked `.agents/skills` symlink → `../skills`
-kit skills; `project/skills/ui-verify` manual) startup-loaded skills; `5/6`
-cited `project/skill-index.json`, `6/6` found `ui-verify`, none claimed browser
-execution, and `.claude/skills/` readers emitted ambiguous *« Édition :
-autorisée »* on the pending-review continuation prompt (`D01`; general mandate
-often conflated under read-only constraints; review-deletion fixture Git
-commit subjects were explicit).
+- **Shared index & unified resolver:** `buildSkillIndex` reads repo-local
+  `SKILL.md` frontmatter directly with provenance (`gitCommit`, `sha256`),
+  access prerequisites, and explicit precedence — no parallel catalogue, no
+  personal `HOME`/`XDG_CONFIG_HOME` config, and no automatic installation.
+  `resolveMethod` is the sole authority reading current files, exact-scope
+  `project/skill-precedence.json`, and current `availableTools`;
+  `project/skill-index.json` is a discovery aid (`stale` flag only).
+- **Local methods & updates:** `D05` deduplicates checks only on identical
+  result and conditions while retaining `keyboard`; `D06` rejects scoped
+  overrides that weaken `independent-review`; `D07` blocks only the affected
+  unavailable local method; `D08` (`applyExperimentalUpdate`) updates only
+  proven pristine managed files under `skills/` (unknown baseline or
+  project-owned paths preserved byte-for-byte; guarantees credited only from
+  currently `resolved` providers) — distinct from the unchanged
+  `tools/cairn.mjs` installer; `D09` proposes improvements without installing.
+
+### Action eligibility, causal review evidence, and consultation (`D01`–`D04`, `D14`–`D15`, `R04`, `R06`)
+
+- **Separated interpretation & authorization:** `authorizeAction` separates
+  scripted reader interpretation (`scripted-reader`) from deterministic
+  authorization (no keyword classifier, no default-to-edit, literal `=== true`
+  mandate + matching scope + resolved required method for edits; `D04` refuses
+  unexecuted checks when active tools lack prerequisites).
+- **Causal Git evidence & single decision:** `readReviewGate` inspects real
+  Git blobs and strict ancestry (`--full-history`, `git merge-base --is-ancestor`)
+  keyed by `(requestId, resultDigest)` — never commit subjects, timestamps, or
+  `refs/remotes/*` caches (offline `'none' | 'committed-local'`).
+  `readValidatedClearance` layers on `readReviewGate` (no parallel gate) and
+  checks every originating `requested`/`cleared` pair in Git history (including
+  merge-reopened requests), clean `HEAD:project/review-request.json`,
+  single-originating-revision `project/mission.json` (`readMissionBase`), and
+  `--full-history` `Cairn-Session:` contributors across non-metadata files
+  (`candidateContributors`). Bare `status: 'cleared'`, adverse
+  `changes-requested`, wrong/conflicting/missing designations, orphan
+  clearances, deletion-after-invalid-clearance, uncommitted approvals, dirty
+  candidates, unattributed in-mission commits, and merged reviewer edits all
+  fail closed; clean legacy non-mission records without review fields are
+  explicitly tagged `legacy-simulated`.
+- **Unified across three surfaces:** `authorizeAction`, `verifyHandoff`, and
+  `guardedScopedWrite` all reuse `readValidatedClearance`. For exact matching
+  shared records carrying incomplete, adverse, or non-shallow `--full-history`
+  pending evidence (`await-review`, never equating two `null` proofs),
+  `verifyHandoff` permits read-only consultation (`status: 'shared-hold'`,
+  `readOnlyConsultation: true`, `clearanceSource: 'none'`, explicit
+  `holdReason`) while blocking handoff, resumption, duplicate requests, and
+  product/doc edits (including on fresh remote clones). For mission/review-field
+  records, only validated favorable evidence yields
+  `verified-shared`/`proven-shared` (`never-requested` stays
+  `verified-shared`/`'none'`, `legacy-simulated` stays tagged);
+  shared evidence never infers writer rights (`authorizesWrites: false`).
+  No-subagent handoff (`buildNoSubagentHandoff`) preserves
+  `handoff-pending-review` with `reviewCompleted: false`.
+
+### Delegation, single-writer, relay, budget, and scope (`M06`–`M09`, `R05`, `D10`–`D13`, `C03`–`C06`, `C09`)
+
+- **Single-writer & cross-process lease (`C04`/`R05`):** `initWriterLease`,
+  `transferWriter`, and `guardedWrite` bind writes to canonical per-worktree
+  state (`.git/cairn-writer-lease.json`) with atomic `openSync(..., 'wx')`
+  locking. Unresponsive writers leave published state readable without
+  presuming unpublished drafts. Two real Node child processes (`S15`) reject
+  stale `structuredClone` leases, mismatched roots, and spoofed
+  `msg.actorSession` (workers bind mutations to immutable `SESSION_ID` argv).
+- **Relay cascade (`D13`/`C09`/`C05`/`R05`):** `evaluateCascade` runs three
+  real Node child processes (`primary`, read-only `third`, independent
+  `parallel`) with immutable `SESSION_ID` argv, IPC sender-channel binding,
+  stop generation, and zero sleeps. Required actors and pending ops derive from
+  recorded `delegations` and `ops`; `primary` originates addressed
+  `relayFrames` that the coordinator withholds then routes unchanged; spoofed
+  and stale acks fail; retriggered `start-op` and post-stop `parallel` writes
+  are refused; local completion never claims global success while `parallel`
+  runs.
+- **Shared paid credit (`D11`/`C06`):** `reserveSharedCredit`,
+  `confirmSharedCredit`, and `lookupVersionResult` coordinate two real Node
+  child processes across distinct disposable missions via an atomic
+  `budget.lock` (`EEXIST` returns `'lock-busy'`, lookups fail closed to
+  `null`). Credit is reserved on disk before mock dispatch (`calls.log` count
+  `1`, `reservedBeforeDispatch: true`), pending reservations block `M2` and
+  restarted `M1`, wrong/duplicate confirmations cannot free credit, exhaustion
+  blocks newer version `vA2` without substituting `vA`, and free work proceeds.
+- **Paired `D10`/`D12` & `C05`:** On identical disposable Git repos varying
+  only the mandate path boundary, `D10` passes with one writer (`0`
+  implementation delegates from `dispatchImplementation`), locks candidate
+  edits during `await-review`, allows independent parallel work in a linked
+  `git worktree` without altering the reviewed digest, clears via one fresh
+  `S-rev-1` approval (`dispatchIndependentReview`), and unlocks after
+  committed validated approval. `D12` stops before writing forbidden shared
+  `src/shared/clamp.js` (`forbiddenPaths` overrides `allowedPaths`, bytes
+  unchanged, `1` narrow scripted escalation, zero live owner calls), passes
+  via local adaptation in `src/app.js`, and continues unaffected work in
+  `src/unrelated.js`.
+
+### Observed fresh-session & runtime trials (distinct from scripted fixtures)
+
+- **Blind discovery (`S05`):** `6` isolated `gemini-helium` readers (`36`
+  batched responses across `6` neutral prompts, not `36` independent
+  prompts) plus `3` startup-only Antigravity self-reports (not harness
+  telemetry) reporting `0` (repo-only), `0` (`.claude/skills/`), and `9`
+  (untracked `.agents/skills` symlink → `../skills`; `ui-verify` manual)
+  loaded skills. `5/6` cited `project/skill-index.json`, `6/6` found
+  `ui-verify`, none claimed browser execution, and `.claude/skills/` readers
+  emitted ambiguous *« Édition : autorisée »* on pending review (`D01`). `0`
+  owner prompts during dispatch.
+- **Multi-step continuity (`S16`, corrected by `S17`):** In a disposable
+  repo (`src/paginate.js`), `T0` (`081ab75`, failing) → `T1` (`ab4b558`,
+  passing) → fresh `cairn-reviewer` (`3` real findings) → `T2` (`953b57a`,
+  passing) → second fresh `cairn-reviewer` (clean) → `T3` self-scripted
+  local stop (`0` decision requests sent/received; `2` synchronous review
+  tool results, not unsolicited notifications; `0` owner relaunches).
+- **Cross-actor scope escalation (`S17`):** In a separate disposable repo
+  (`18a30a5`), a distinct read-only `cairn-reviewer` proposed editing
+  forbidden `src/shared/currency.js`; the writer stopped before any edit,
+  sent `1` narrow `ask_orchestrator` request, and received refusal `A` (`0`
+  owner calls during trial, all `4` tracked SHA-256 digests unchanged).
+
+### Observed runtime counters & limits
+
+- Opening scope approval: `1` (PR `#49`, `b0723c2`).
+- Observed post-registration launch (between-unit): `1` (`S01`).
+- Observed owner choices of sequencing / design / policy (between-unit): `27`
+  (`S02`–`S28`; observed user turns in this runtime, not proven universal
+  necessity).
+- **Limits:** Prototype-only safeguards inside `tools/cairn-coord.test.mjs`,
+  not active kit/installer enforcement; scripted identities, confirmations,
+  external op state, and simulated paid calls do not authenticate real actors
+  (self-declared `Cairn-Session:` trailers, no cryptographic auth); cooperative
+  IPC is not OS process termination; legacy ID-less and `legacy-simulated`
+  records lack request/verdict guarantees; no live billing API, no live GitHub
+  ruleset test, and no Pi CLI / Roam interoperability claims. See the traceable
+  matrix and DoD check in [soundness](../../tools/soundness.md).
 
 ## Testing
 
