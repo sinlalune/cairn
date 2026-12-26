@@ -589,8 +589,15 @@ function runObservedValidationCheck(repoDir, {
   provider,
   command,
   args = [],
-  supersedesFailureSha = null
+  supersedesFailureSha = null,
+  supersedesFailureShas = null
 }) {
+  if (supersedesFailureSha !== null && supersedesFailureShas !== null) {
+    throw new Error('Conflicting failure links: pass either supersedesFailureSha or supersedesFailureShas, not both')
+  }
+  if (supersedesFailureShas !== null && !Array.isArray(supersedesFailureShas)) {
+    throw new Error('Invalid supersedesFailureShas: array required')
+  }
   const resultDigest = candidateResultDigest(repoDir)
   const res = spawnSync(command, args, { cwd: repoDir, encoding: 'utf8' })
   const stdout = res.stdout ?? ''
@@ -611,7 +618,9 @@ function runObservedValidationCheck(repoDir, {
     exitCode,
     outputSha256,
     provenance: 'cooperative-local-subprocess',
-    ...(supersedesFailureSha ? { supersedesFailureSha } : {})
+    ...(Array.isArray(supersedesFailureShas)
+      ? { supersedesFailureShas }
+      : (supersedesFailureSha ? { supersedesFailureSha } : {}))
   }
   list.push(record)
   writeFile(repoDir, VALIDATION_CHECKS_REL, JSON.stringify(list))
@@ -740,13 +749,29 @@ function evaluateAffectedValidation(repoDir, { availableTools = [], projectScope
     }
 
     // Reject replayed/duplicated runIds (within a commit or across originating commits)
-    // and require any pass after failures to be strictly newer AND link every leaf failure.
+    // and require any pass after failures to be strictly newer AND cite the exact leaf-failure set.
+    const linkedFailures = (r) => {
+      if (r.supersedesFailureSha !== undefined && r.supersedesFailureShas !== undefined) return null
+      if (r.supersedesFailureShas !== undefined) {
+        return Array.isArray(r.supersedesFailureShas) && r.supersedesFailureShas.every((s) => typeof s === 'string' && s)
+          ? r.supersedesFailureShas
+          : null
+      }
+      if (r.supersedesFailureSha !== undefined) {
+        return typeof r.supersedesFailureSha === 'string' && r.supersedesFailureSha ? [r.supersedesFailureSha] : null
+      }
+      return []
+    }
     const leafFailures = exactFailures.filter((f) => !exactFailures.some((other) => isStrictAncestor(repoDir, f.sha, other.sha)))
+    const leafSet = new Set(leafFailures.map((f) => f.sha))
     const validPass = exactPasses.find(({ sha, rec }) => {
       if ((seenRunIds.get(rec.runId) ?? 0) !== 1) return false
-      if (exactFailures.length === 0) return true
+      const cited = linkedFailures(rec)
+      if (cited === null) return false
+      if (exactFailures.length === 0) return cited.length === 0
       return exactFailures.every((f) => isStrictAncestor(repoDir, f.sha, sha))
-        && leafFailures.every((f) => rec.supersedesFailureSha === f.sha)
+        && cited.length === leafSet.size
+        && [...leafSet].every((s) => cited.includes(s))
     })
     if (!validPass) {
       missingGuarantees.push(g)
@@ -4977,6 +5002,141 @@ test('S33: persistent obligations across deletion/empty replacement and non-repl
       assert.equal(evaluateAffectedValidation(cloneDir, { availableTools: ['scanner-cli'] }).ok, true)
     } finally {
       rmSync(cloneDir, { recursive: true, force: true })
+      rmSync(bareDir, { recursive: true, force: true })
+    }
+  })
+})
+
+test('S34: single observed rerun clears merged concurrent failures citing exact leaf-failure set', () => {
+  withDisposableRepo(({ dir }) => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s34-bare-'))
+    const ruleDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s34-rule-'))
+    const cloneDir = mkdtempSync(join(tmpdir(), 'cairn-coord-s34-clone-'))
+    try {
+      const rulePath = join(ruleDir, 'license-rule.json')
+      const countPath = join(ruleDir, 'executions.log')
+      // Real Node subprocess: reads src/app.js from repo, compares against external disposable rule JSON,
+      // and logs each invocation to executions.log so we count executions at the boundary.
+      const checkScript = [
+        "const fs = require('node:fs')",
+        `fs.appendFileSync(${JSON.stringify(countPath)}, 'run\\n')`,
+        "const src = fs.readFileSync('src/app.js', 'utf8')",
+        "const m = src.match(/license\\s*=\\s*'([^']+)'/)",
+        `const rule = JSON.parse(fs.readFileSync(${JSON.stringify(rulePath)}, 'utf8'))`,
+        "const lic = m ? m[1] : 'UNKNOWN'",
+        "if (rule.allowed.includes(lic)) { process.stdout.write('ALLOWED:' + lic); process.exit(0) }",
+        "process.stderr.write('DISALLOWED:' + lic); process.exit(1)"
+      ].join(';')
+      const readExecCount = () => existsSync(countPath)
+        ? readFileSync(countPath, 'utf8').split('\n').filter(Boolean).length
+        : 0
+
+      git(bareDir, 'init', '--bare', '-b', 'main')
+      git(dir, 'remote', 'add', 'origin', bareDir)
+      const baseCommit = git(dir, 'rev-parse', 'HEAD')
+      writeFile(dir, 'project/mission.json', JSON.stringify({ missionId: 'M-S34', baseCommit }))
+      writeFile(dir, 'project/mandate.json', JSON.stringify({ scope: DEFAULT_PROJECT_SCOPE, allowsProductEdits: true, allowsDocEdits: true }))
+      writeFile(dir, 'src/app.js', "export const license = 'GPL-3.0'\n")
+      writeFile(dir, 'project/skills/team-license/SKILL.md', '---\nname: team-license\ndescription: License scanner.\nrequires: [scanner-cli]\nguarantees: [license-scan]\n---\n')
+      writeFile(dir, PRECEDENCE_DECISIONS_REL, JSON.stringify([
+        { method: 'team-license', winner: 'project', scope: DEFAULT_PROJECT_SCOPE, authorizesGuarantees: ['license-scan'] }
+      ]))
+      writeFile(dir, VALIDATION_HOLDS_REL, JSON.stringify({
+        scope: DEFAULT_PROJECT_SCOPE,
+        held: [{ guarantee: 'license-scan', affectedIntent: 'product-edit' }]
+      }))
+      git(dir, 'add', '.')
+      git(dir, 'commit', '-m', 'seed S34 product and hold\n\nCairn-Session: S-writer-1')
+      const seedSha = git(dir, 'rev-parse', 'HEAD')
+      git(dir, 'push', '-u', 'origin', 'main')
+      const d1 = candidateResultDigest(dir)
+
+      // Sibling A fails against external rule allowing only MIT.
+      writeFile(ruleDir, 'license-rule.json', JSON.stringify({ allowed: ['MIT'] }))
+      const failA = runObservedValidationCheck(dir, {
+        guarantee: 'license-scan', provider: 'team-license', command: process.execPath, args: ['-e', checkScript]
+      })
+      assert.equal(failA.exitCode, 1)
+      assert.match(failA.stderr, /DISALLOWED:GPL-3\.0/)
+      git(dir, 'add', VALIDATION_CHECKS_REL)
+      git(dir, 'commit', '-m', 'sibling A failure\n\nCairn-Session: S-writer-1')
+      const failASha = git(dir, 'rev-parse', 'HEAD')
+
+      // Sibling B branches from seedSha and fails independently against external rule allowing only Apache-2.0.
+      git(dir, 'checkout', '-b', 'sibling-b', seedSha)
+      writeFile(ruleDir, 'license-rule.json', JSON.stringify({ allowed: ['Apache-2.0'] }))
+      const failB = runObservedValidationCheck(dir, {
+        guarantee: 'license-scan', provider: 'team-license', command: process.execPath, args: ['-e', checkScript]
+      })
+      assert.equal(failB.exitCode, 1)
+      assert.match(failB.stderr, /DISALLOWED:GPL-3\.0/)
+      git(dir, 'add', VALIDATION_CHECKS_REL)
+      git(dir, 'commit', '-m', 'sibling B failure\n\nCairn-Session: S-writer-2')
+      const failBSha = git(dir, 'rev-parse', 'HEAD')
+
+      // Conflicting mixed supersedesFailureSha + supersedesFailureShas fails closed at helper boundary.
+      assert.throws(() => runObservedValidationCheck(dir, {
+        guarantee: 'license-scan', provider: 'team-license', command: process.execPath, args: ['-e', checkScript],
+        supersedesFailureSha: failASha, supersedesFailureShas: [failASha, failBSha]
+      }), /Conflicting failure links/)
+
+      // Chain a second failure on main after failA so failA is a non-leaf ancestor (leaves are failA2Sha, failBSha).
+      git(dir, 'checkout', 'main')
+      writeFile(ruleDir, 'license-rule.json', JSON.stringify({ allowed: ['BSD-3-Clause'] }))
+      const failA2 = runObservedValidationCheck(dir, {
+        guarantee: 'license-scan', provider: 'team-license', command: process.execPath, args: ['-e', checkScript]
+      })
+      assert.equal(failA2.exitCode, 1)
+      git(dir, 'add', VALIDATION_CHECKS_REL)
+      git(dir, 'commit', '-m', 'chained sibling A failure 2\n\nCairn-Session: S-writer-1')
+      const failA2Sha = git(dir, 'rev-parse', 'HEAD')
+
+      // Merge sibling-b into main, inheriting main's validation-checks.json file (-X ours).
+      git(dir, 'merge', '--no-ff', '-X', 'ours', '-m', 'merge sibling-b keeping main evidence file', 'sibling-b')
+      git(dir, 'push', 'origin', 'main')
+      assert.equal(candidateResultDigest(dir), d1)
+      assert.equal(readExecCount(), 3)
+      assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] }).holdReason, 'failed-validation-proof')
+
+      // Negatives after merge: missing, partial, duplicate, non-leaf ancestor, and foreign failure references ALL stay held.
+      writeFile(ruleDir, 'license-rule.json', JSON.stringify({ allowed: ['GPL-3.0'] }))
+      for (const badRefs of [[], [failA2Sha], [failA2Sha, failA2Sha, failBSha], [failASha, failA2Sha, failBSha], [failA2Sha, failBSha, baseCommit]]) {
+        const neg = runObservedValidationCheck(dir, {
+          guarantee: 'license-scan', provider: 'team-license', command: process.execPath, args: ['-e', checkScript],
+          supersedesFailureShas: badRefs
+        })
+        assert.equal(neg.exitCode, 0)
+        assert.match(neg.stdout, /ALLOWED:GPL-3\.0/)
+        git(dir, 'add', VALIDATION_CHECKS_REL)
+        git(dir, 'commit', '-m', 'negative pass with bad failure refs\n\nCairn-Session: S-writer-1')
+        git(dir, 'push', 'origin', 'main')
+        assert.equal(verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] }).holdReason, 'failed-validation-proof')
+      }
+
+      // Exactly ONE new execution citing BOTH leaf failures clears local AND fresh clone (same d1!).
+      const beforeRecovery = readExecCount()
+      const passMerged = runObservedValidationCheck(dir, {
+        guarantee: 'license-scan', provider: 'team-license', command: process.execPath, args: ['-e', checkScript],
+        supersedesFailureShas: [failA2Sha, failBSha]
+      })
+      assert.equal(readExecCount(), beforeRecovery + 1)
+      assert.equal(passMerged.exitCode, 0)
+      assert.match(passMerged.stdout, /ALLOWED:GPL-3\.0/)
+      git(dir, 'add', VALIDATION_CHECKS_REL)
+      git(dir, 'commit', '-m', 'single pass citing both merged leaf failures\n\nCairn-Session: S-writer-1')
+      git(dir, 'push', 'origin', 'main')
+      assert.equal(candidateResultDigest(dir), d1)
+
+      const cleared = verifyHandoff(dir, { remote: 'origin', missionRef: 'refs/heads/main', availableTools: ['scanner-cli'] })
+      assert.equal(cleared.status, 'verified-shared')
+      assert.equal(cleared.checksPerformed.length, 1)
+      assert.equal(cleared.checksPerformed[0].runId, passMerged.record.runId)
+      assert.equal(cleared.checksPerformed[0].provenance, 'cooperative-local-subprocess')
+      git(bareDir, 'clone', '--single-branch', '--branch', 'main', bareDir, cloneDir)
+      assert.equal(evaluateAffectedValidation(cloneDir, { availableTools: ['scanner-cli'] }).ok, true)
+    } finally {
+      rmSync(cloneDir, { recursive: true, force: true })
+      rmSync(ruleDir, { recursive: true, force: true })
       rmSync(bareDir, { recursive: true, force: true })
     }
   })

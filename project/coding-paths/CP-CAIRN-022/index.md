@@ -8,7 +8,7 @@ cairn:
   id: CP-CAIRN-022
   route: full
   status: running
-  current_step: S33
+  current_step: S34
   base_commit: d059ec2df87389ee6521a162685bbe9ee27de998
   branch: path/cp-cairn-022
   assigned_writer: cairn-unit
@@ -134,21 +134,22 @@ Reviewed and accepted by `sinlalune` in the chat on 2026-12-25 (*« Enregistrer 
 - **S31** — complete (`steps/S31.md`): implementation unit for `D06`/`D08` (*"Compléter la méthode sans l’écraser"*) requiring positive `guarantees:` coverage on project overrides (`entryResolution`), deriving new requirements from incoming kit frontmatter vs pre-update on-disk `SKILL.md` frontmatter (`applyExperimentalUpdate`), preserving customized/unmanaged bytes, separating `declaredCapabilities` from `checksPerformed: []`, crediting only resolved kit providers, a scoped override's own required floor, or explicitly authorized, scoped, currently resolved project supplements, and persisting merged `project/validation-holds.json` enforced live in `authorizeAction` through recovery and tool loss (independent review still required); updated `docs/modules/application.md` and `tools/soundness.md` (`25/25` coord, `npm test` `430/430`), retained open `D09`, `D10`, `M02`, and documentation duplication findings, and recorded `30` owner choices (`S02`–`S31`).
 - **S32** — complete (`steps/S32.md`): implementation unit for `D06`/`D08` (*"Bloquer uniquement la validation concernée"*) excluding `project/validation-holds.json` and `project/validation-checks.json` from `candidateResultDigest`, letting in-mandate preparation proceed consistently across `authorizeAction` and `guardedScopedWrite` with `validationStatus: 'held'`, enforcing the real validation boundary (`evaluateAffectedValidation` wired into `verifyHandoff` across local and fresh clones) with `HEAD`+working-tree hold union, `affectedIntent` filtering, latest-entry proof matching (`observed === true && status === 'passed'` on exact `resultDigest`), and permitting explicitly authorized, scoped, available composition (`composedBy`, never on `drops_guarantees` or as approval); updated `docs/modules/application.md` and `tools/soundness.md` (`26/26` coord, `npm test` `431/431`), retained open `D09`, `D10`, `M02`, and documentation duplication findings, and recorded `31` owner choices (`S02`–`S32`).
 - **S33** — complete (`steps/S33.md`): implementation unit for `D08` (*"Corriger et éprouver les deux cas en S33"*) preserving validation obligations from full Git history across committed deletion or empty replacement (`held: []`), failing closed on shallow history and corrupt hold JSON, running real deterministic local subprocess checks (`runObservedValidationCheck` with `randomUUID()`, `exitCode`, `outputSha256`, `supersedesFailureSha`, and `provenance: 'cooperative-local-subprocess'` explicitly distinct from cryptographic auth), preventing bare scripted `{ observed: true }`, duplicate/replayed `runId`s, and restored prior `passed` blobs after failure (requiring causal ancestry and leaf-failure linking), verified across append-only pushes and fresh clones; updated `docs/modules/application.md` and `tools/soundness.md` (`27/27` coord, `npm test` `432/432`), retained open `D09`, `D10`, `M02`, and documentation duplication findings, and recorded `32` owner choices (`S02`–`S33`).
+- **S34** — complete (`steps/S34.md`): implementation unit for `D08` (*"Une seule nouvelle exécution après fusion"*) extending `runObservedValidationCheck` with optional `supersedesFailureShas` (preserving scalar `supersedesFailureSha` compatibility and rejecting conflicting mixed/invalid inputs) and requiring exact, duplicate-free leaf-failure set equality + strict ancestry of all exact failures in `evaluateAffectedValidation`; verified in a real Git merge (`failA -> failA2` merged with `failB`, `-X ours`) using a real Node subprocess comparing `src/app.js` against an external disposable rule JSON with boundary execution counting across local and fresh clones; updated `docs/modules/application.md` and `tools/soundness.md` (`28/28` coord, `npm test` `433/433`), retained open `D09`, `D10`, `M02`, and documentation duplication findings, and recorded `33` owner choices (`S02`–`S34`).
 
 ## Resume
 
 ### Checkpoint
 
 ```text
-commit : 04a66fe0339dfd61fb37c338c935a94b40cfcb01
-unit   : 33
+commit : 2fe9bdcebc3507736b80f0034ad3df6d0f9776ea
+unit   : 34
 base   : d059ec2df87389ee6521a162685bbe9ee27de998
 trunk  : b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645
 ```
 
 ### Next action
 
-Present the verified `S33` commit for owner review. Retain open `D09`, `D10`, `M02`, and documentation duplication findings for later. Do not transition to `ready`, open a closing PR, integrate, or start another unit without explicit owner direction.
+Present the verified `S34` commit for owner review. Retain open `D09`, `D10`, `M02`, and documentation duplication findings for later. Do not transition to `ready`, open a closing PR, integrate, or start another unit without explicit owner direction.
 
 ### Blockers
 
@@ -158,7 +159,7 @@ None.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2e7b45984ad8b5bdc9f0c6dab18d4a6645`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `32` (`S02`–`S33`; observed user turns in this runtime, not proven universal necessity).
+- Observed owner choices of sequencing / design / policy (between-unit): `33` (`S02`–`S34`; observed user turns in this runtime, not proven universal necessity).
 - Owner prompts during `S05` reader dispatch: `0`.
 - Blind-discovery trial (`S05`): `6` fresh `gemini-helium` readers (`36` batched responses) + `3` Antigravity startup-only self-inventories (`0/0/9`, self-reports not telemetry).
 - `S16` continuity trial (intra-unit `T0`–`T3`): `2` synchronous `cairn-reviewer` tool results (not unsolicited notifications), `0` orchestrator calls, `0` owner relaunches, `0` decision requests sent/received (`T3` was a self-scripted local stop).

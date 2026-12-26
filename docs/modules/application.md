@@ -521,7 +521,7 @@ all automated actors are `scripted`/`simulated`.
 
 ## Experimental coordination fixture (`tools/cairn-coord.test.mjs`)
 
-[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `27` automated
+[`cairn-coord.test.mjs`](../../tools/cairn-coord.test.mjs) runs `28` automated
 tests on disposable Git repositories outside `package.json`'s `"files"` delivery
 list. Active kit tools (`tools/cairn-check.mjs`, `tools/cairn.mjs`), installed
 skills, workflows, ADRs, and specification remain untouched.
@@ -682,6 +682,16 @@ skills, workflows, ADRs, and specification remain untouched.
   replayed `runId`s, and restored prior `passed` blobs after a failure are
   refused until a genuinely newer observed passing run links to the failure
   commit.
+- **Single rerun clearing merged concurrent failures (`S34`, `D08`):**
+  `runObservedValidationCheck` accepts optional `supersedesFailureShas`
+  alongside scalar `supersedesFailureSha` (single-link compatible; conflicting
+  mixed usage fails closed). `evaluateAffectedValidation` requires strict
+  ancestry of all exact failures and exact, duplicate-free set equality
+  against all `leafFailures` (rejecting missing, partial, duplicate, or foreign
+  references). Verified in a real Git merge inheriting one evidence file
+  (`-X ours`), using a real Node subprocess comparing `src/app.js` against an
+  external disposable rule JSON with boundary execution counting across local
+  and fresh clones. Cooperative provenance limits remain unchanged.
 - **Open findings retained for later:** `D09`, `D10`, `M02`, and
   documentation duplication findings remain open.
 
@@ -713,8 +723,8 @@ skills, workflows, ADRs, and specification remain untouched.
 
 - Opening scope approval: `1` (PR `#49`, `b0723c2`).
 - Observed post-registration launch (between-unit): `1` (`S01`).
-- Observed owner choices of sequencing / design / policy (between-unit): `32`
-  (`S02`–`S33`; observed user turns in this runtime, not proven universal
+- Observed owner choices of sequencing / design / policy (between-unit): `33`
+  (`S02`–`S34`; observed user turns in this runtime, not proven universal
   necessity).
 - **Declared vs proven guarantees:** Safeguards above are **prototype-only**
   inside `tools/cairn-coord.test.mjs`; active `tools/cairn.mjs`,
